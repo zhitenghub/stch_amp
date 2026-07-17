@@ -1,0 +1,123 @@
+{
+  "project_root": "..",
+  "pipeline": {
+    "output_dir": "outputs/full_repro_20260716/smoke",
+    "prediction_cache": "outputs/full_repro_20260716/smoke/predictions.sqlite",
+    "cache_namespace": "full-repro-smoke-20260716__official-predictors-model1",
+    "require_solrnn_in_domain": true,
+    "update_vae": true,
+    "allow_nonstandard_generations": false
+  },
+  "stopping": {
+    "min_cycles": 2,
+    "max_cycles": 2,
+    "patience": 3,
+    "monitor_sample_count": 32,
+    "monitor_seed": 131,
+    "min_monitor_qualified_fraction_gain": 0.01,
+    "min_archive_hypervolume_gain": 0.01,
+    "min_final_candidates": 1
+  },
+  "vae": {
+    "encoder_path": "outputs/full_repro_20260716/pretrain_uniref/train/encoder.keras",
+    "decoder_path": "outputs/full_repro_20260716/pretrain_uniref/train/decoder.keras",
+    "uniref_csv": "data/uniref-cropped.csv",
+    "sequence_column": "sequence",
+    "latent_dim": 64,
+    "temperature": 0.85,
+    "oversample_factor": 2,
+    "replay_pool_size": 128
+  },
+  "predictors": {
+    "mic": {
+      "model_path": "outputs/full_repro_20260716/mic_cnn/mic_cnn.keras",
+      "metadata_path": "outputs/full_repro_20260716/mic_cnn/metadata.json"
+    },
+    "hemopi2": {
+      "tool_dir": "external/hemopi2",
+      "python_executable": "<redacted-local-path>",
+      "batch_size": 64,
+      "timeout_seconds": 900,
+      "max_length": 40
+    },
+    "solrnn": {
+      "model_dir": "external/peptide_dashboard/sol-rnn",
+      "batch_size": 64,
+      "verify_checksums": true
+    },
+    "toxinpred3": {
+      "tool_dir": "external/toxinpred3",
+      "python_executable": "<redacted-local-path>",
+      "threshold": 0.38,
+      "model": 1,
+      "batch_size": 64,
+      "timeout_seconds": 900
+    }
+  },
+  "constraints": {
+    "min_length": 19,
+    "max_length": 40,
+    "min_unique_residues": 6,
+    "max_dominant_fraction": 0.4,
+    "max_run_length": 4,
+    "min_normalized_entropy": 0.55,
+    "max_dipeptide_fraction": 0.35,
+    "min_hydrophobic_fraction": 0.15,
+    "max_hydrophobic_fraction": 0.75,
+    "min_net_charge": -2.0,
+    "max_net_charge": 12.0,
+    "repair_rounds": 12
+  },
+  "nsga2": {
+    "population_size": 8,
+    "generations": 10,
+    "crossover_probability": 0.9,
+    "mutation_probability": 0.85,
+    "substitution_probability": 0.08,
+    "insertion_probability": 0.25,
+    "deletion_probability": 0.25,
+    "seed": 12025,
+    "constraint_tolerance": 1e-12,
+    "offspring_attempts_per_candidate": 80,
+    "archive_max_size": 32
+  },
+  "update_gate": {
+    "min_pareto_size": 1,
+    "min_qualified_size": 1,
+    "min_qualified_fraction": 0.0,
+    "min_broad_mic_score": -10.0,
+    "min_hc50_um": 0.001,
+    "min_p_soluble": 0.0,
+    "min_unique_fraction": 0.0,
+    "min_median_edit_distance": 0.0,
+    "min_cluster_fraction": 0.0,
+    "cluster_identity_threshold": 0.8,
+    "min_hypervolume_improvement": -1.0,
+    "max_low_complexity_fraction": 1.0,
+    "max_out_of_domain_fraction": 0.0
+  },
+  "vae_update": {
+    "max_length": 60,
+    "beta": 0.05,
+    "learning_rate": 0.00001,
+    "epochs": 1,
+    "batch_size": 16,
+    "elite_fraction": 0.2,
+    "min_training_size": 64,
+    "validation_fraction": 0.1,
+    "seed": 123,
+    "temperature": 0.85,
+    "diagnostic_samples": 32,
+    "max_reconstruction_degradation": 1.0,
+    "max_unique_fraction_degradation": 1.0,
+    "max_low_complexity_increase": 1.0
+  },
+  "promotion_gate": {
+    "sample_count": 32,
+    "seed": 129,
+    "min_qualified_fraction_gain": -1.0,
+    "max_qualified_fraction_drop": 1.0,
+    "min_relative_hypervolume_gain": -1.0,
+    "max_relative_hypervolume_drop": 1.0
+  }
+}

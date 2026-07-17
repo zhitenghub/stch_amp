@@ -1,0 +1,63 @@
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+*.egg-info/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Generated outputs and logs
+outputs/
+logs/
+.cache/
+wandb/
+*.log
+*.pid
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Generated model files
+*.keras
+*.ckpt
+*.pt
+*.pth
+*.pkl
+*.joblib
+*.sav
+
+# Large UniRef pretraining data
+data/uniref-cropped.csv
+
+# External predictors downloaded by setup_external_predictors.py
+external/hemopi2/
+external/toxinpred3/
+external/peptide_dashboard/
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.rar
