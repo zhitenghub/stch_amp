@@ -31,7 +31,7 @@ UniRef-cropped ──→ 预训练 VAE ──→ 生成候选序列
 `outputs/` 只保存可重新生成的运行结果，不存放项目源码。
 
 ```text
-amp_iterative_gen/
+./
 ├── run.sh                         # 一键执行完整流程
 ├── run_stage.sh                   # 分步执行 VAE、MIC 或生成阶段
 ├── train.py                       # UniRef VAE 预训练入口
@@ -92,6 +92,7 @@ ToxinPred3 和基本序列规则用于过滤，不作为第四个优化目标。
 
 - `data/uniref-cropped.csv`：约 450 万条、长度 11–48 aa 的短蛋白片段，
   用于 VAE 无监督预训练；该数据已完成质量审计，正常复现时不必重复审计。
+  该文件体积超过 GitHub 单文件限制，不随仓库上传，运行前需自行放到此路径。
 - `data/{EC,EF,ES,KP,PA,SA}.csv`：用于训练菌种条件化 MIC-CNN。
   其中 `Activity` 按“越大表示抗菌效力越强”的 pMIC-like 标签处理。
   原始数据缺少统一实验单位和完整菌株信息，因此 MIC-CNN 主要用于相对排序。
@@ -108,29 +109,27 @@ configs/
 
 ## 环境准备
 
-从仓库根目录执行：
+进入克隆后的仓库根目录，再执行：
 
 ```bash
-cd <redacted-local-path>
-
-conda run -n iter python -m pip install -r amp_iterative_gen/requirements-iter.txt
+conda run -n iter python -m pip install -r ./requirements-iter.txt
 
 # 首次运行时下载并校验 HemoPI2、ToxinPred3 和 Sol-RNN，
 # 同时创建两个版本隔离的预测环境
 conda run -n iter python \
-  amp_iterative_gen/external/setup_external_predictors.py --create-venvs
+  ./external/setup_external_predictors.py --create-venvs
 ```
 
 HemoPI2 与 ToxinPred3 的官方模型依赖不同版本的 scikit-learn，因此通过独立
 Python 子进程运行。首次安装需要网络；安装脚本会固定并校验源码、模型和依赖
-版本。第三方来源与许可证见 `THIRD_PARTY_NOTICES.md`。
+版本。第三方来源与许可证见 `external/THIRD_PARTY_NOTICES.md`。
 
 下载并校验后的官方权重位于：
 
 ```text
-amp_iterative_gen/external/hemopi2/Model/HemoPI2_reg.sav
-amp_iterative_gen/external/peptide_dashboard/sol-rnn/model_weights.h5
-amp_iterative_gen/external/toxinpred3/model/toxinpred3.0_model.pkl
+./external/hemopi2/Model/HemoPI2_reg.sav
+./external/peptide_dashboard/sol-rnn/model_weights.h5
+./external/toxinpred3/model/toxinpred3.0_model.pkl
 ```
 
 ## 一键完整运行
@@ -139,26 +138,25 @@ amp_iterative_gen/external/toxinpred3/model/toxinpred3.0_model.pkl
 并保存依赖清单、输入校验值和配置快照：
 
 ```bash
-cd <redacted-local-path>
-amp_iterative_gen/run.sh
+./run.sh
 ```
 
-运行前必须保证 `amp_iterative_gen/outputs/full_repro_20260716/` 不存在或为空。
+运行前必须保证 `./outputs/full_repro_20260716/` 不存在或为空。
 脚本不会覆盖或混用旧结果。
 
 可选参数：
 
 ```bash
 # 只显示将执行的命令，不开始训练
-amp_iterative_gen/run.sh --dry-run
+./run.sh --dry-run
 
 # 按需增加测试、两周期 Smoke 或 UniRef 审计
-amp_iterative_gen/run.sh --with-tests
-amp_iterative_gen/run.sh --with-smoke
-amp_iterative_gen/run.sh --with-audit
+./run.sh --with-tests
+./run.sh --with-smoke
+./run.sh --with-audit
 
 # 示例：指定物理 GPU 1
-CUDA_VISIBLE_DEVICES=1 amp_iterative_gen/run.sh
+CUDA_VISIBLE_DEVICES=1 ./run.sh
 ```
 
 测试、Smoke 和重复审计都不是正式训练的必需步骤。多个可选参数可以组合使用。
@@ -168,16 +166,14 @@ CUDA_VISIBLE_DEVICES=1 amp_iterative_gen/run.sh
 需要逐步观察结果时，按顺序执行：
 
 ```bash
-cd <redacted-local-path>
-
 # 1. 使用 UniRef 预训练 VAE
-amp_iterative_gen/run_stage.sh vae
+./run_stage.sh vae
 
 # 2. 使用六类菌种数据训练 MIC-CNN
-amp_iterative_gen/run_stage.sh mic
+./run_stage.sh mic
 
 # 3. 运行 VAE + NSGA-II 迭代生成
-amp_iterative_gen/run_stage.sh generate
+./run_stage.sh generate
 ```
 
 `run_stage.sh` 会自动使用 `iter` 环境，并在 Python 启动前设置固定随机性所需的
@@ -275,5 +271,5 @@ outputs/full_repro_20260716/
 - 不同 GPU、CUDA 或 TensorFlow 版本之间不保证模型文件逐字节一致。
 - 如果运行中断，应先将不完整的 `outputs/full_repro_20260716/` 改名保存或清空，
   再重新开始；程序会拒绝在非空正式目录中继续运行。
-- 可选单元测试入口为 `amp_iterative_gen/validation/run_tests.sh`。
-- UniRef 数据需要重新核实时，可使用 `run.sh --with-audit`；正常训练无需重复审计。
+- 可选单元测试入口为 `./validation/run_tests.sh`。
+- UniRef 数据需要重新核实时，可使用 `./run.sh --with-audit`；正常训练无需重复审计。
