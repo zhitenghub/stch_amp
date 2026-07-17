@@ -1,0 +1,26 @@
+{
+  "project_root": "..",
+  "data": {
+    "pretrain_csv": "data/uniref-cropped.csv",
+    "sequence_column": "sequence",
+    "strict_standard_amino_acids": true,
+    "max_sequences": null
+  },
+  "model": {
+    "max_length": 60,
+    "latent_dim": 64,
+    "embedding_dim": 32,
+    "encoder_units": 96,
+    "decoder_units": 128,
+    "beta": 0.05,
+    "dropout": 0.1
+  },
+  "training": {
+    "epochs": 30,
+    "batch_size": 512,
+    "learning_rate": 0.0003,
+    "validation_fraction": 0.02,
+    "seed": 7,
+    "output_dir": "outputs/full_repro_20260716/pretrain_uniref/train"
+  }
+}
