@@ -1,11 +1,13 @@
 {
   "project_root": "..",
   "pipeline": {
-    "output_dir": "outputs/full_repro_20260716/nsga2",
-    "prediction_cache": "outputs/full_repro_20260716/nsga2/predictions.sqlite",
-    "cache_namespace": "full-repro-20260716__official-predictors-model1",
+    "output_dir": "${AMP_OUTPUT_ROOT}/generation",
+    "intermediate_dir": "${AMP_OUTPUT_ROOT}/intermediate",
+    "prediction_cache": "${AMP_OUTPUT_ROOT}/intermediate/predictions.sqlite",
+    "cache_namespace": "transformer-property-aware__official-predictors-model1",
     "require_solrnn_in_domain": true,
     "update_vae": true,
+    "show_progress": true,
     "allow_nonstandard_generations": false
   },
   "stopping": {
@@ -14,24 +16,26 @@
     "patience": 3,
     "monitor_sample_count": 256,
     "monitor_seed": 31,
-    "min_monitor_qualified_fraction_gain": 0.01,
+    "min_monitor_target_fraction_gain": 0.01,
     "min_archive_hypervolume_gain": 0.01,
     "min_final_candidates": 12
   },
   "vae": {
-    "encoder_path": "outputs/full_repro_20260716/pretrain_uniref/train/encoder.keras",
-    "decoder_path": "outputs/full_repro_20260716/pretrain_uniref/train/decoder.keras",
+    "encoder_path": "${AMP_OUTPUT_ROOT}/training/vae/encoder.keras",
+    "decoder_path": "${AMP_OUTPUT_ROOT}/training/vae/decoder.keras",
     "uniref_csv": "data/uniref-cropped.csv",
     "sequence_column": "sequence",
     "latent_dim": 64,
     "temperature": 0.85,
     "oversample_factor": 3,
-    "replay_pool_size": 4096
+    "replay_pool_size": 4096,
+    "local_fraction": 0.7,
+    "local_scale": 0.35
   },
   "predictors": {
     "mic": {
-      "model_path": "outputs/full_repro_20260716/mic_cnn/mic_cnn.keras",
-      "metadata_path": "outputs/full_repro_20260716/mic_cnn/metadata.json"
+      "model_path": "${AMP_OUTPUT_ROOT}/training/mic/mic_cnn.keras",
+      "metadata_path": "${AMP_OUTPUT_ROOT}/training/mic/metadata.json"
     },
     "hemopi2": {
       "tool_dir": "external/hemopi2",
@@ -79,30 +83,35 @@
     "seed": 2025,
     "constraint_tolerance": 1e-12,
     "offspring_attempts_per_candidate": 80,
-    "archive_max_size": 256
+    "archive_max_size": 256,
+    "show_progress": true
   },
-  "update_gate": {
+  "elite_selection": {
     "min_pareto_size": 12,
-    "min_qualified_size": 12,
-    "min_qualified_fraction": 0.3,
+    "min_elite_size": 12,
+    "min_elite_fraction": 0.3,
     "min_broad_mic_score": 0.0,
     "min_hc50_um": 100.0,
     "min_p_soluble": 0.5,
+    "near_mic_margin": 0.25,
+    "near_log10_hc50_margin": 0.3,
+    "near_solubility_margin": 0.1,
     "min_unique_fraction": 0.8,
-    "min_median_edit_distance": 0.25,
-    "min_cluster_fraction": 0.3,
+    "min_median_edit_distance": 0.2,
+    "min_cluster_fraction": 0.25,
     "cluster_identity_threshold": 0.8,
-    "min_hypervolume_improvement": 0.01,
+    "min_hypervolume_improvement": 0.0,
     "max_low_complexity_fraction": 0.1,
     "max_out_of_domain_fraction": 0.0
   },
   "vae_update": {
     "max_length": 60,
     "beta": 0.05,
+    "property_loss_weight": 0.2,
     "learning_rate": 0.00003,
     "epochs": 3,
     "batch_size": 128,
-    "elite_fraction": 0.2,
+    "elite_fraction": 0.4,
     "min_training_size": 1024,
     "validation_fraction": 0.1,
     "seed": 23,
@@ -110,14 +119,41 @@
     "diagnostic_samples": 256,
     "max_reconstruction_degradation": 0.05,
     "max_unique_fraction_degradation": 0.05,
-    "max_low_complexity_increase": 0.05
+    "max_low_complexity_increase": 0.05,
+    "max_median_edit_distance_degradation": 0.05,
+    "max_cluster_fraction_degradation": 0.05,
+    "min_kl_per_dimension": 0.0001,
+    "max_relative_kl_drop": 0.6,
+    "gradient_clip_norm": 1.0,
+    "show_progress": true
   },
-  "promotion_gate": {
+  "property_surrogate": {
+    "hidden_dim": 128,
+    "bottleneck_dim": 64,
+    "dropout": 0.1,
+    "learning_rate": 0.0003,
+    "pretrain_epochs": 40,
+    "batch_size": 128,
+    "validation_fraction": 0.2,
+    "early_stopping_patience": 8,
+    "min_samples": 64,
+    "max_samples": 4096,
+    "similarity_kmer_size": 3,
+    "similarity_jaccard_threshold": 0.5,
+    "min_mean_spearman": 0.1,
+    "max_mean_normalized_rmse": 1.1,
+    "seed": 41,
+    "show_progress": true
+  },
+  "model_comparison": {
     "sample_count": 256,
     "seed": 29,
-    "min_qualified_fraction_gain": 0.01,
-    "max_qualified_fraction_drop": 0.02,
+    "min_target_quality_fraction_gain": 0.01,
+    "max_target_quality_fraction_drop": 0.02,
     "min_relative_hypervolume_gain": 0.01,
-    "max_relative_hypervolume_drop": 0.05
+    "max_relative_hypervolume_drop": 0.05,
+    "max_median_edit_distance_drop": 0.05,
+    "max_cluster_fraction_drop": 0.05,
+    "max_novelty_drop": 0.05
   }
 }

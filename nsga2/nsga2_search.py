@@ -37,6 +37,7 @@ class NSGA2Config:
     constraint_tolerance: float = 1e-12
     offspring_attempts_per_candidate: int = 80
     archive_max_size: int | None = None
+    show_progress: bool = False
     constraints: ConstraintConfig = field(default_factory=ConstraintConfig)
 
     def __post_init__(self) -> None:
@@ -94,6 +95,14 @@ class NSGA2Result:
     history: tuple[GenerationStats, ...]
     generations_completed: int
     evaluation_count: int
+    evaluated_sequences: tuple[str, ...] = ()
+    evaluated_objectives: np.ndarray = field(
+        default_factory=lambda: np.empty((0, 3), dtype=np.float64)
+    )
+    evaluated_constraint_violation: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
+    evaluated_records: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -573,7 +582,23 @@ class DiscreteNSGA2:
             self._stats(0, population, objectives, violations, archive)
         ]
 
-        for generation in range(1, self.config.generations + 1):
+        generations = range(1, self.config.generations + 1)
+        if self.config.show_progress:
+            try:
+                from tqdm.auto import tqdm
+            except ModuleNotFoundError as exc:  # pragma: no cover - dependency failure
+                raise ModuleNotFoundError(
+                    "tqdm is required when nsga2.show_progress is enabled."
+                ) from exc
+            generations = tqdm(
+                generations,
+                total=self.config.generations,
+                desc="NSGA-II generations",
+                unit="generation",
+                leave=False,
+            )
+
+        for generation in generations:
             offspring = self._offspring(population, objectives, violations)
             offspring_objectives, offspring_violations, _ = self._evaluate(offspring)
             combined = [*population, *offspring]
@@ -608,6 +633,10 @@ class DiscreteNSGA2:
             tolerance=self.config.constraint_tolerance,
         )
         archive_objectives, _, archive_records = self._evaluate(archive)
+        evaluated_sequences = tuple(self._cache)
+        evaluated_objectives, evaluated_violations, evaluated_records = self._evaluate(
+            evaluated_sequences
+        )
         return NSGA2Result(
             population=tuple(population),
             objectives=objectives,
@@ -625,6 +654,10 @@ class DiscreteNSGA2:
             history=tuple(history),
             generations_completed=self.config.generations,
             evaluation_count=len(self._cache),
+            evaluated_sequences=evaluated_sequences,
+            evaluated_objectives=evaluated_objectives,
+            evaluated_constraint_violation=evaluated_violations,
+            evaluated_records=evaluated_records,
         )
 
 

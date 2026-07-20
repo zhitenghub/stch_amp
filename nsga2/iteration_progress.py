@@ -36,7 +36,7 @@ class IterationStopConfig:
     patience: int = 3
     monitor_sample_count: int = 256
     monitor_seed: int = 31
-    min_monitor_qualified_fraction_gain: float = 0.01
+    min_monitor_target_fraction_gain: float = 0.01
     min_archive_hypervolume_gain: float = 0.01
     min_final_candidates: int = 12
 
@@ -51,8 +51,8 @@ class IterationStopConfig:
         )
         _require_integer("monitor_seed", self.monitor_seed, minimum=0)
         _require_fraction(
-            "min_monitor_qualified_fraction_gain",
-            self.min_monitor_qualified_fraction_gain,
+            "min_monitor_target_fraction_gain",
+            self.min_monitor_target_fraction_gain,
         )
         if (
             not math.isfinite(float(self.min_archive_hypervolume_gain))
@@ -80,7 +80,7 @@ def _validated_objectives(
 
 @dataclass(frozen=True)
 class CandidateArchive:
-    """Unique, qualified, feasible candidates on the minimization Pareto front."""
+    """Unique broad elites retained from feasible minimization Pareto fronts."""
 
     sequences: tuple[str, ...]
     objectives: np.ndarray
@@ -112,7 +112,7 @@ class CandidateArchive:
         objectives: np.ndarray,
         records: Sequence[Any],
     ) -> CandidateArchive:
-        """Merge already-qualified feasible candidates into the archive.
+        """Merge already-selected feasible elites into the archive.
 
         The first occurrence of a duplicate sequence is retained. Existing archive
         entries therefore take precedence over repeated entries from a new cycle.
@@ -252,8 +252,8 @@ class IterationStopDecision:
 def assess_iteration_stop(
     *,
     completed_cycles: int,
-    previous_monitor_qualified_fraction: float | None,
-    current_monitor_qualified_fraction: float,
+    previous_monitor_target_fraction: float | None,
+    current_monitor_target_fraction: float,
     archive_hypervolume_gain: float,
     final_candidate_count: int,
     vae_promoted: bool,
@@ -265,13 +265,13 @@ def assess_iteration_stop(
     config = config or IterationStopConfig()
     _require_integer("completed_cycles", completed_cycles, minimum=1)
     _require_fraction(
-        "current_monitor_qualified_fraction",
-        current_monitor_qualified_fraction,
+        "current_monitor_target_fraction",
+        current_monitor_target_fraction,
     )
-    if previous_monitor_qualified_fraction is not None:
+    if previous_monitor_target_fraction is not None:
         _require_fraction(
-            "previous_monitor_qualified_fraction",
-            previous_monitor_qualified_fraction,
+            "previous_monitor_target_fraction",
+            previous_monitor_target_fraction,
         )
     if not math.isfinite(float(archive_hypervolume_gain)):
         raise ValueError("archive_hypervolume_gain must be finite.")
@@ -284,16 +284,16 @@ def assess_iteration_stop(
 
     monitor_gain = (
         None
-        if previous_monitor_qualified_fraction is None
+        if previous_monitor_target_fraction is None
         else float(
-            current_monitor_qualified_fraction
-            - previous_monitor_qualified_fraction
+            current_monitor_target_fraction
+            - previous_monitor_target_fraction
         )
     )
     monitor_improved = bool(
         monitor_gain is not None
         and monitor_gain + 1e-12
-        >= config.min_monitor_qualified_fraction_gain
+        >= config.min_monitor_target_fraction_gain
     )
     archive_improved = bool(
         archive_hypervolume_gain + 1e-12
@@ -324,15 +324,15 @@ def assess_iteration_stop(
 
     metrics: dict[str, JsonMetric] = {
         "completed_cycles": int(completed_cycles),
-        "previous_monitor_qualified_fraction": (
+        "previous_monitor_target_fraction": (
             None
-            if previous_monitor_qualified_fraction is None
-            else float(previous_monitor_qualified_fraction)
+            if previous_monitor_target_fraction is None
+            else float(previous_monitor_target_fraction)
         ),
-        "current_monitor_qualified_fraction": float(
-            current_monitor_qualified_fraction
+        "current_monitor_target_fraction": float(
+            current_monitor_target_fraction
         ),
-        "monitor_qualified_fraction_gain": monitor_gain,
+        "monitor_target_fraction_gain": monitor_gain,
         "archive_hypervolume_gain": float(archive_hypervolume_gain),
         "monitor_improved": monitor_improved,
         "archive_improved": archive_improved,

@@ -9,18 +9,22 @@
   "model": {
     "max_length": 60,
     "latent_dim": 64,
-    "embedding_dim": 32,
-    "encoder_units": 96,
-    "decoder_units": 128,
+    "model_dim": 64,
+    "num_heads": 4,
+    "feed_forward_dim": 256,
+    "num_encoder_blocks": 2,
+    "num_decoder_blocks": 2,
     "beta": 0.05,
     "dropout": 0.1
   },
   "training": {
     "epochs": 30,
     "batch_size": 512,
+    "early_stopping_patience": 5,
+    "early_stopping_min_delta": 0.001,
     "learning_rate": 0.0003,
     "validation_fraction": 0.02,
     "seed": 7,
-    "output_dir": "outputs/full_repro_20260716/pretrain_uniref/train"
+    "output_dir": "${AMP_OUTPUT_ROOT}/training/vae"
   }
 }

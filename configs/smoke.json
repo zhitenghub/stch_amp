@@ -1,11 +1,13 @@
 {
   "project_root": "..",
   "pipeline": {
-    "output_dir": "outputs/full_repro_20260716/smoke",
-    "prediction_cache": "outputs/full_repro_20260716/smoke/predictions.sqlite",
-    "cache_namespace": "full-repro-smoke-20260716__official-predictors-model1",
+    "output_dir": "${AMP_OUTPUT_ROOT}/intermediate/smoke/generation",
+    "intermediate_dir": "${AMP_OUTPUT_ROOT}/intermediate/smoke/work",
+    "prediction_cache": "${AMP_OUTPUT_ROOT}/intermediate/smoke/work/predictions.sqlite",
+    "cache_namespace": "transformer-property-aware-smoke__official-predictors-model1",
     "require_solrnn_in_domain": true,
     "update_vae": true,
+    "show_progress": true,
     "allow_nonstandard_generations": false
   },
   "stopping": {
@@ -14,24 +16,26 @@
     "patience": 3,
     "monitor_sample_count": 32,
     "monitor_seed": 131,
-    "min_monitor_qualified_fraction_gain": 0.01,
+    "min_monitor_target_fraction_gain": 0.01,
     "min_archive_hypervolume_gain": 0.01,
     "min_final_candidates": 1
   },
   "vae": {
-    "encoder_path": "outputs/full_repro_20260716/pretrain_uniref/train/encoder.keras",
-    "decoder_path": "outputs/full_repro_20260716/pretrain_uniref/train/decoder.keras",
+    "encoder_path": "${AMP_OUTPUT_ROOT}/training/vae/encoder.keras",
+    "decoder_path": "${AMP_OUTPUT_ROOT}/training/vae/decoder.keras",
     "uniref_csv": "data/uniref-cropped.csv",
     "sequence_column": "sequence",
     "latent_dim": 64,
     "temperature": 0.85,
     "oversample_factor": 2,
-    "replay_pool_size": 128
+    "replay_pool_size": 128,
+    "local_fraction": 0.7,
+    "local_scale": 0.35
   },
   "predictors": {
     "mic": {
-      "model_path": "outputs/full_repro_20260716/mic_cnn/mic_cnn.keras",
-      "metadata_path": "outputs/full_repro_20260716/mic_cnn/metadata.json"
+      "model_path": "${AMP_OUTPUT_ROOT}/training/mic/mic_cnn.keras",
+      "metadata_path": "${AMP_OUTPUT_ROOT}/training/mic/metadata.json"
     },
     "hemopi2": {
       "tool_dir": "external/hemopi2",
@@ -79,15 +83,19 @@
     "seed": 12025,
     "constraint_tolerance": 1e-12,
     "offspring_attempts_per_candidate": 80,
-    "archive_max_size": 32
+    "archive_max_size": 32,
+    "show_progress": true
   },
-  "update_gate": {
+  "elite_selection": {
     "min_pareto_size": 1,
-    "min_qualified_size": 1,
-    "min_qualified_fraction": 0.0,
+    "min_elite_size": 1,
+    "min_elite_fraction": 0.0,
     "min_broad_mic_score": -10.0,
     "min_hc50_um": 0.001,
     "min_p_soluble": 0.0,
+    "near_mic_margin": 0.25,
+    "near_log10_hc50_margin": 0.3,
+    "near_solubility_margin": 0.1,
     "min_unique_fraction": 0.0,
     "min_median_edit_distance": 0.0,
     "min_cluster_fraction": 0.0,
@@ -99,10 +107,11 @@
   "vae_update": {
     "max_length": 60,
     "beta": 0.05,
+    "property_loss_weight": 0.2,
     "learning_rate": 0.00001,
     "epochs": 1,
     "batch_size": 16,
-    "elite_fraction": 0.2,
+    "elite_fraction": 0.4,
     "min_training_size": 64,
     "validation_fraction": 0.1,
     "seed": 123,
@@ -110,14 +119,41 @@
     "diagnostic_samples": 32,
     "max_reconstruction_degradation": 1.0,
     "max_unique_fraction_degradation": 1.0,
-    "max_low_complexity_increase": 1.0
+    "max_low_complexity_increase": 1.0,
+    "max_median_edit_distance_degradation": 1.0,
+    "max_cluster_fraction_degradation": 1.0,
+    "min_kl_per_dimension": 0.0,
+    "max_relative_kl_drop": 1.0,
+    "gradient_clip_norm": 1.0,
+    "show_progress": true
   },
-  "promotion_gate": {
+  "property_surrogate": {
+    "hidden_dim": 16,
+    "bottleneck_dim": 8,
+    "dropout": 0.0,
+    "learning_rate": 0.001,
+    "pretrain_epochs": 1,
+    "batch_size": 16,
+    "validation_fraction": 0.25,
+    "early_stopping_patience": 1,
+    "min_samples": 4,
+    "max_samples": 64,
+    "similarity_kmer_size": 2,
+    "similarity_jaccard_threshold": 0.8,
+    "min_mean_spearman": -1.0,
+    "max_mean_normalized_rmse": 100.0,
+    "seed": 141,
+    "show_progress": true
+  },
+  "model_comparison": {
     "sample_count": 32,
     "seed": 129,
-    "min_qualified_fraction_gain": -1.0,
-    "max_qualified_fraction_drop": 1.0,
+    "min_target_quality_fraction_gain": -1.0,
+    "max_target_quality_fraction_drop": 1.0,
     "min_relative_hypervolume_gain": -1.0,
-    "max_relative_hypervolume_drop": 1.0
+    "max_relative_hypervolume_drop": 1.0,
+    "max_median_edit_distance_drop": 1.0,
+    "max_cluster_fraction_drop": 1.0,
+    "max_novelty_drop": 1.0
   }
 }

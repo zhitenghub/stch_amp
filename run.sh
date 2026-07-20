@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${SCRIPT_DIR}"
 REPOSITORY_DIR="$(cd -- "${PROJECT_DIR}/.." && pwd)"
-OUTPUT_ROOT="${PROJECT_DIR}/outputs/full_repro_20260716"
+OUTPUTS_DIR="${PROJECT_DIR}/outputs"
 VAE_CONFIG="${PROJECT_DIR}/configs/pretrain_uniref.json"
 MIC_CONFIG="${PROJECT_DIR}/configs/mic_cnn.json"
 SMOKE_CONFIG="${PROJECT_DIR}/configs/smoke.json"
@@ -14,17 +14,42 @@ RUN_TESTS=0
 RUN_SMOKE=0
 RUN_AUDIT=0
 DRY_RUN=0
+EXPERIMENT_NAME=""
 
 usage() {
   printf '%s\n' \
-    "Usage: $0 [--with-tests] [--with-smoke] [--with-audit] [--dry-run]" \
+    "Usage: $0 [--experiment NAME] [--with-tests] [--with-smoke] [--with-audit] [--dry-run]" \
     "" \
-    "Runs VAE pretraining, MIC-CNN training and the formal iterative" \
-    "NSGA-II workflow. Validation runs only when requested."
+    "Runs Transformer-VAE pretraining, MIC-CNN training and the formal iterative" \
+    "NSGA-II workflow. Without --experiment, the next experiment_NN is selected."
+}
+
+next_experiment_name() {
+  local path name suffix number
+  local max_number=0
+  for path in "${OUTPUTS_DIR}"/experiment_*; do
+    [[ -d "${path}" ]] || continue
+    name="${path##*/}"
+    [[ "${name}" =~ ^experiment_([0-9]+)$ ]] || continue
+    suffix="${BASH_REMATCH[1]}"
+    number=$((10#${suffix}))
+    if ((number > max_number)); then
+      max_number=${number}
+    fi
+  done
+  printf 'experiment_%02d' "$((max_number + 1))"
 }
 
 while (($#)); do
   case "$1" in
+    --experiment)
+      if (($# < 2)); then
+        printf '%s\n' '--experiment requires a name such as experiment_05.' >&2
+        exit 2
+      fi
+      EXPERIMENT_NAME="$2"
+      shift
+      ;;
     --with-tests)
       RUN_TESTS=1
       ;;
@@ -49,6 +74,17 @@ while (($#)); do
   esac
   shift
 done
+
+if [[ -z "${EXPERIMENT_NAME}" ]]; then
+  EXPERIMENT_NAME="$(next_experiment_name)"
+elif [[ ! "${EXPERIMENT_NAME}" =~ ^experiment_[0-9]+$ ]]; then
+  printf 'Invalid experiment name: %s\n' "${EXPERIMENT_NAME}" >&2
+  printf '%s\n' 'Use the form experiment_NN, for example experiment_05.' >&2
+  exit 2
+fi
+
+OUTPUT_ROOT="${OUTPUTS_DIR}/${EXPERIMENT_NAME}"
+export AMP_OUTPUT_ROOT="${OUTPUT_ROOT}"
 
 export PYTHONHASHSEED="${PYTHONHASHSEED:-20260716}"
 export TF_DETERMINISTIC_OPS="${TF_DETERMINISTIC_OPS:-1}"
@@ -81,10 +117,22 @@ if ((RUN_SMOKE == 1)) && [[ ! -f "${SMOKE_CONFIG}" ]]; then
   exit 1
 fi
 
-if ! command -v conda >/dev/null 2>&1; then
-  printf 'conda was not found on PATH.\n' >&2
+if [[ "${CONDA_DEFAULT_ENV:-}" != "iter" ]]; then
+  printf 'Activate the iter environment first: conda activate iter\n' >&2
   exit 1
 fi
+
+if ! command -v python >/dev/null 2>&1; then
+  printf 'python was not found in the active iter environment.\n' >&2
+  exit 1
+fi
+
+if ! command -v conda >/dev/null 2>&1; then
+  printf 'conda was not found; it is required to record the environment.\n' >&2
+  exit 1
+fi
+
+printf 'Experiment output: %s\n' "${OUTPUT_ROOT}"
 
 if ((DRY_RUN == 0)); then
   if [[ -d "${OUTPUT_ROOT}" ]] && [[ -n "$(find "${OUTPUT_ROOT}" -mindepth 1 -print -quit)" ]]; then
@@ -105,10 +153,14 @@ if ((DRY_RUN == 0)); then
     printf 'Output directory changed during validation: %s\n' "${OUTPUT_ROOT}" >&2
     exit 1
   fi
-  mkdir -p "${OUTPUT_ROOT}/reproducibility"
+  mkdir -p "${OUTPUT_ROOT}/intermediate/reproducibility"
+  printf '%s\n' "${EXPERIMENT_NAME}" > \
+    "${OUTPUT_ROOT}/intermediate/reproducibility/experiment_name.txt"
+  printf '%s\n' "${OUTPUT_ROOT}" > \
+    "${OUTPUT_ROOT}/intermediate/reproducibility/output_root.txt"
   cd "${PROJECT_DIR}"
-  conda list -n iter --json > \
-    "${OUTPUT_ROOT}/reproducibility/conda_packages.json"
+  conda list --json > \
+    "${OUTPUT_ROOT}/intermediate/reproducibility/conda_packages.json"
   checksum_inputs=(
     configs/pretrain_uniref.json
     configs/mic_cnn.json
@@ -120,8 +172,8 @@ if ((DRY_RUN == 0)); then
     checksum_inputs+=(configs/smoke.json)
   fi
   sha256sum "${checksum_inputs[@]}" > \
-    "${OUTPUT_ROOT}/reproducibility/input_checksums.sha256"
-  config_snapshot_dir="${OUTPUT_ROOT}/reproducibility/input_configs"
+    "${OUTPUT_ROOT}/intermediate/reproducibility/input_checksums.sha256"
+  config_snapshot_dir="${OUTPUT_ROOT}/intermediate/reproducibility/input_configs"
   mkdir -p "${config_snapshot_dir}"
   cp "${VAE_CONFIG}" "${config_snapshot_dir}/pretrain_uniref.json"
   cp "${MIC_CONFIG}" "${config_snapshot_dir}/mic_cnn.json"
@@ -133,22 +185,22 @@ if ((DRY_RUN == 0)); then
 fi
 
 if ((RUN_AUDIT == 1)); then
-  run_command conda run -n iter python -m amp_iterative_gen.validation.audit_uniref \
+  run_command python -m amp_iterative_gen.validation.audit_uniref \
     "${PROJECT_DIR}/data/uniref-cropped.csv" \
     --output "${OUTPUT_ROOT}/data_audit/uniref_quality.json"
 fi
 
-run_command conda run -n iter python -m amp_iterative_gen.train \
+run_command python -m amp_iterative_gen.train \
   --config "${VAE_CONFIG}"
 
-run_command conda run -n iter python -m amp_iterative_gen.train_mic \
+run_command python -m amp_iterative_gen.train_mic \
   --config "${MIC_CONFIG}"
 
 if ((RUN_SMOKE == 1)); then
   run_command "${PROJECT_DIR}/validation/run_smoke.sh" "${SMOKE_CONFIG}"
 fi
 
-run_command conda run -n iter python -m amp_iterative_gen.gen_iter \
+run_command python -m amp_iterative_gen.gen_iter \
   --config "${NSGA_CONFIG}"
 
 if ((DRY_RUN == 1)); then

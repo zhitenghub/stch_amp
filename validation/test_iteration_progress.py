@@ -32,7 +32,7 @@ def _archive(
         ({"patience": 0}, ValueError),
         ({"monitor_sample_count": 0}, ValueError),
         ({"monitor_seed": -1}, ValueError),
-        ({"min_monitor_qualified_fraction_gain": 1.1}, ValueError),
+        ({"min_monitor_target_fraction_gain": 1.1}, ValueError),
         ({"min_archive_hypervolume_gain": -0.1}, ValueError),
         ({"min_final_candidates": 0}, ValueError),
         ({"max_cycles": 10.0}, TypeError),
@@ -50,7 +50,7 @@ def test_stop_config_has_expected_defaults():
         patience=3,
         monitor_sample_count=256,
         monitor_seed=31,
-        min_monitor_qualified_fraction_gain=0.01,
+        min_monitor_target_fraction_gain=0.01,
         min_archive_hypervolume_gain=0.01,
         min_final_candidates=12,
     )
@@ -127,8 +127,8 @@ def _decision(
 ):
     return assess_iteration_stop(
         completed_cycles=completed_cycles,
-        previous_monitor_qualified_fraction=previous_monitor,
-        current_monitor_qualified_fraction=current_monitor,
+        previous_monitor_target_fraction=previous_monitor,
+        current_monitor_target_fraction=current_monitor,
         archive_hypervolume_gain=archive_gain,
         final_candidate_count=final_candidate_count,
         vae_promoted=vae_promoted,
