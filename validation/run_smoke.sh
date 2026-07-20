@@ -12,6 +12,11 @@ export TF_CUDNN_DETERMINISTIC="${TF_CUDNN_DETERMINISTIC:-1}"
 export CUBLAS_WORKSPACE_CONFIG="${CUBLAS_WORKSPACE_CONFIG:-:4096:8}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 
+if [[ "${CONDA_DEFAULT_ENV:-}" != "iter" ]]; then
+  printf 'Activate the iter environment first: conda activate iter\n' >&2
+  exit 1
+fi
+
 cd "${REPOSITORY_DIR}"
-conda run -n iter python -m amp_iterative_gen.gen_iter \
+python -m amp_iterative_gen.gen_iter \
   --config "${CONFIG_PATH}"

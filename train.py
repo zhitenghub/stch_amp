@@ -80,9 +80,11 @@ def main() -> None:
     vae, encoder, decoder = build_sequence_vae(
         max_length=max_length,
         latent_dim=int(model_config["latent_dim"]),
-        embedding_dim=int(model_config["embedding_dim"]),
-        encoder_units=int(model_config["encoder_units"]),
-        decoder_units=int(model_config["decoder_units"]),
+        model_dim=int(model_config["model_dim"]),
+        num_heads=int(model_config["num_heads"]),
+        feed_forward_dim=int(model_config["feed_forward_dim"]),
+        num_encoder_blocks=int(model_config["num_encoder_blocks"]),
+        num_decoder_blocks=int(model_config["num_decoder_blocks"]),
         beta=float(model_config["beta"]),
         dropout=float(model_config.get("dropout", 0.1)),
     )
@@ -90,8 +92,19 @@ def main() -> None:
 
     output_dir = resolve_path(base_dir, train_config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
+    early_stopping_patience = int(train_config["early_stopping_patience"])
+    early_stopping_min_delta = float(train_config["early_stopping_min_delta"])
+    if early_stopping_patience < 0:
+        raise ValueError("training.early_stopping_patience must be non-negative.")
+    if early_stopping_min_delta < 0.0:
+        raise ValueError("training.early_stopping_min_delta must be non-negative.")
     callbacks = [
-        keras.callbacks.EarlyStopping(monitor="val_loss", patience=20, restore_best_weights=True),
+        keras.callbacks.EarlyStopping(
+            monitor="val_loss",
+            patience=early_stopping_patience,
+            min_delta=early_stopping_min_delta,
+            restore_best_weights=True,
+        ),
         keras.callbacks.CSVLogger(str(output_dir / "vae_training_log.csv")),
     ]
 
@@ -116,8 +129,21 @@ def main() -> None:
         "num_sequences": len(sequences),
         "max_length": max_length,
         "latent_dim": int(model_config["latent_dim"]),
+        "model_type": "small_transformer_vae",
+        "model_dim": int(model_config["model_dim"]),
+        "num_heads": int(model_config["num_heads"]),
+        "feed_forward_dim": int(model_config["feed_forward_dim"]),
+        "num_encoder_blocks": int(model_config["num_encoder_blocks"]),
+        "num_decoder_blocks": int(model_config["num_decoder_blocks"]),
+        "beta": float(model_config["beta"]),
+        "encoder_parameters": int(encoder.count_params()),
+        "decoder_parameters": int(decoder.count_params()),
         "seed": seed,
         "tensorflow_deterministic_ops": True,
+        "epochs_requested": int(train_config["epochs"]),
+        "epochs_completed": int(len(history.history["loss"])),
+        "early_stopping_patience": early_stopping_patience,
+        "early_stopping_min_delta": early_stopping_min_delta,
         "final_loss": float(history.history["loss"][-1]),
         "final_val_loss": float(history.history["val_loss"][-1]),
     }

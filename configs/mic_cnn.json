@@ -31,7 +31,7 @@
     "early_stopping_patience": 12,
     "early_stopping_min_delta": 0.0001,
     "verbose": 1,
-    "output_dir": "outputs/full_repro_20260716/mic_cnn"
+    "output_dir": "${AMP_OUTPUT_ROOT}/training/mic"
   },
   "aggregation": {
     "mean_weight": 0.7,

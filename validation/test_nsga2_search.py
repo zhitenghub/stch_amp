@@ -158,6 +158,10 @@ def test_nsga2_runs_exactly_ten_generations_with_unique_feasible_population():
     assert len(set(result.initial_population)) == config.population_size
     assert evaluator.calls > 0
     assert result.evaluation_count >= config.population_size
+    assert len(result.evaluated_sequences) == result.evaluation_count
+    assert result.evaluated_objectives.shape == (result.evaluation_count, 3)
+    assert result.evaluated_constraint_violation.shape == (result.evaluation_count,)
+    assert len(result.evaluated_records) == result.evaluation_count
     assert all(
         evaluate_sequence(sequence, config.constraints).feasible
         for sequence in result.population

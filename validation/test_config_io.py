@@ -42,3 +42,19 @@ def test_invalid_explicit_project_root_is_rejected(tmp_path, value):
 
     with pytest.raises(ValueError, match="project_root"):
         load_config(config_path)
+
+
+def test_output_root_variable_is_resolved_from_environment(tmp_path, monkeypatch):
+    output_root = tmp_path / "outputs" / "experiment_03"
+    monkeypatch.setenv("AMP_OUTPUT_ROOT", str(output_root))
+
+    resolved = resolve_path(tmp_path, "${AMP_OUTPUT_ROOT}/training/vae")
+
+    assert resolved == output_root / "training" / "vae"
+
+
+def test_output_root_variable_requires_environment_value(tmp_path, monkeypatch):
+    monkeypatch.delenv("AMP_OUTPUT_ROOT", raising=False)
+
+    with pytest.raises(ValueError, match="AMP_OUTPUT_ROOT must be set"):
+        resolve_path(tmp_path, "${AMP_OUTPUT_ROOT}/training/vae")

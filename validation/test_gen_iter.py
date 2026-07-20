@@ -16,7 +16,8 @@ from amp_iterative_gen.gen_iter import (
 )
 from amp_iterative_gen.nsga2.candidate_evaluator import EvaluationBatch
 from amp_iterative_gen.nsga2.nsga2_search import NSGA2Result
-from amp_iterative_gen.vae.vae_update import VAEUpdateGateConfig, VAEUpdateResult
+from amp_iterative_gen.vae.seq_vae import build_sequence_vae
+from amp_iterative_gen.vae.vae_update import EliteSelectionConfig, VAEUpdateResult
 
 
 def test_vae_population_generation_uses_decoder(tmp_path):
@@ -109,6 +110,57 @@ def test_paired_sampling_shares_randomness_and_retains_duplicates(tmp_path):
     assert len(set(fixed)) == 1
 
 
+def test_population_can_mix_elite_centred_and_global_latent_samples(tmp_path):
+    _, encoder, decoder = build_sequence_vae(
+        max_length=10,
+        latent_dim=4,
+        model_dim=8,
+        num_heads=2,
+        feed_forward_dim=16,
+        num_encoder_blocks=1,
+        num_decoder_blocks=1,
+        dropout=0.0,
+    )
+    encoder_path = tmp_path / "encoder.keras"
+    decoder_path = tmp_path / "decoder.keras"
+    encoder.save(encoder_path)
+    decoder.save(decoder_path)
+
+    first = generate_vae_population(
+        decoder_path,
+        encoder_path=encoder_path,
+        latent_center_sequences=["ACDEFG", "HIKLMN"],
+        latent_dim=4,
+        population_size=4,
+        min_length=5,
+        max_length=8,
+        temperature=1.0,
+        oversample_factor=2,
+        local_fraction=0.75,
+        local_scale=0.25,
+        max_batches=2,
+        seed=19,
+    )
+    repeated = generate_vae_population(
+        decoder_path,
+        encoder_path=encoder_path,
+        latent_center_sequences=["ACDEFG", "HIKLMN"],
+        latent_dim=4,
+        population_size=4,
+        min_length=5,
+        max_length=8,
+        temperature=1.0,
+        oversample_factor=2,
+        local_fraction=0.75,
+        local_scale=0.25,
+        max_batches=2,
+        seed=19,
+    )
+
+    assert len(first) >= 4
+    assert first == repeated
+
+
 def test_raw_proposal_metrics_require_feasibility_and_write_scores(tmp_path):
     batch = EvaluationBatch(
         sequences=("ACDEFG", "HIKLMN", "PQRSTV"),
@@ -126,16 +178,16 @@ def test_raw_proposal_metrics_require_feasibility_and_write_scores(tmp_path):
     )
     output = tmp_path / "vae_proposals_scored.csv"
 
-    metrics = _write_scored_batch(output, batch, VAEUpdateGateConfig())
+    metrics = _write_scored_batch(output, batch, EliteSelectionConfig())
 
     assert metrics["proposal_count"] == 3
     assert metrics["feasible_count"] == 2
     assert metrics["feasible_fraction"] == pytest.approx(2 / 3)
-    assert metrics["qualified_count"] == 1
-    assert metrics["qualified_fraction"] == pytest.approx(1 / 3)
+    assert metrics["target_quality_count"] == 1
+    assert metrics["target_quality_fraction"] == pytest.approx(1 / 3)
     with output.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
-    assert [row["qualified_for_vae_update"] for row in rows] == [
+    assert [row["target_quality_candidate"] for row in rows] == [
         "True",
         "False",
         "False",
@@ -153,8 +205,9 @@ def test_pipeline_promotes_only_after_property_gate(
     candidate_encoder = tmp_path / "candidate_encoder.keras"
     config = {
         "pipeline": {
-            "output_dir": "output",
-            "prediction_cache": "output/predictions.sqlite",
+            "output_dir": "generation",
+            "intermediate_dir": "intermediate",
+            "prediction_cache": "intermediate/predictions.sqlite",
             "update_vae": True,
         },
         "stopping": {
@@ -174,17 +227,22 @@ def test_pipeline_promotes_only_after_property_gate(
         "predictors": {},
         "constraints": {},
         "nsga2": {"population_size": 4, "generations": 10},
-        "update_gate": {
+        "elite_selection": {
             "min_pareto_size": 1,
-            "min_qualified_size": 1,
-            "min_qualified_fraction": 0.0,
+            "min_elite_size": 1,
+            "min_elite_fraction": 0.0,
             "min_unique_fraction": 0.0,
             "min_median_edit_distance": 0.0,
             "min_cluster_fraction": 0.0,
             "min_hypervolume_improvement": -1.0,
             "max_low_complexity_fraction": 1.0,
         },
-        "promotion_gate": {"sample_count": 2},
+        "property_surrogate": {
+            "min_samples": 2,
+            "max_samples": 16,
+            "pretrain_epochs": 1,
+        },
+        "model_comparison": {"sample_count": 2},
     }
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -200,7 +258,15 @@ def test_pipeline_promotes_only_after_property_gate(
                 objective = [0.0, -2.0, 0.5]
             objectives = np.repeat([objective], len(sequences), axis=0)
             violations = np.zeros(len(sequences), dtype=float)
-            records = tuple({"solrnn_in_domain": True} for _ in sequences)
+            records = tuple(
+                {
+                    "solrnn_in_domain": True,
+                    "broad_mic_score": -float(objective[0]),
+                    "hc50_um": 10.0 ** (-float(objective[1])),
+                    "p_soluble": 1.0 - float(objective[2]),
+                }
+                for _ in sequences
+            )
             return EvaluationBatch(
                 tuple(sequences),
                 objectives,
@@ -236,6 +302,10 @@ def test_pipeline_promotes_only_after_property_gate(
         accepted=True,
         encoder_path=str(candidate_encoder),
         decoder_path=str(candidate_decoder),
+        surrogate_path=str(tmp_path / "candidate/property_surrogate.keras"),
+        surrogate_metadata_path=str(
+            tmp_path / "candidate/property_surrogate_metadata.json"
+        ),
         output_dir=str(tmp_path / "candidate"),
         metrics={},
     )
@@ -279,15 +349,22 @@ def test_pipeline_promotes_only_after_property_gate(
     assert summary["final_candidate_count"] == 1
     expected_decoder = candidate_decoder if candidate_improves else old_decoder
     assert summary["final_decoder"] == str(expected_decoder)
-    assert (tmp_path / "output/final_candidates.fasta").is_file()
-    assert (tmp_path / "output/final_candidates.csv").is_file()
+    assert (tmp_path / "generation/final_candidates.fasta").is_file()
+    assert (tmp_path / "generation/final_candidates.csv").is_file()
+    assert (tmp_path / "intermediate/resolved_config.json").is_file()
     persisted = json.loads(
-        (tmp_path / "output/cycle_000/vae_update_result.json").read_text()
+        (
+            tmp_path
+            / "intermediate/cycles/cycle_000/vae_update_result.json"
+        ).read_text()
     )
-    assert persisted["internal_safety_gate_accepted"] is True
+    assert persisted["candidate_checks_passed"] is True
     assert persisted["accepted"] is candidate_improves
     final_cycle_update = json.loads(
-        (tmp_path / "output/cycle_001/vae_update_result.json").read_text()
+        (
+            tmp_path
+            / "intermediate/cycles/cycle_001/vae_update_result.json"
+        ).read_text()
     )
     assert final_cycle_update["skipped"] is True
     assert final_cycle_update["reasons"] == [
