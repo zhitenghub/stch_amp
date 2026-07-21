@@ -261,7 +261,8 @@ class SequenceVAE(keras.Model):
         training: bool,
     ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor]:
         z_mean, z_log_var, z = self.encoder(data, training=training)
-        logits = self.decoder(z, training=training)
+        decoder_latent = z if training else z_mean
+        logits = self.decoder(decoder_latent, training=training)
         reconstruction_loss = masked_sparse_ce(data, logits)
         kl_loss = kl_divergence(z_mean, z_log_var)
         total_loss = reconstruction_loss + self.beta * kl_loss

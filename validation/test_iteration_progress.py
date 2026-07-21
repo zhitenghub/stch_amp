@@ -122,7 +122,7 @@ def _decision(
     current_monitor: float = 0.2,
     archive_gain: float = 0.0,
     final_candidate_count: int = 12,
-    vae_promoted: bool = False,
+    vae_updated: bool = False,
     config: IterationStopConfig | None = None,
 ):
     return assess_iteration_stop(
@@ -131,7 +131,7 @@ def _decision(
         current_monitor_target_fraction=current_monitor,
         archive_hypervolume_gain=archive_gain,
         final_candidate_count=final_candidate_count,
-        vae_promoted=vae_promoted,
+        vae_updated=vae_updated,
         previous_stagnant_count=previous_stagnant_count,
         config=config,
     )
@@ -150,29 +150,38 @@ def test_three_stagnant_cycles_are_required_before_normal_stop():
 
 
 @pytest.mark.parametrize(
-    ("current_monitor", "archive_gain", "vae_promoted"),
+    ("current_monitor", "archive_gain"),
     [
-        (0.21, 0.0, False),
-        (0.2, 0.01, False),
-        (0.2, 0.0, True),
+        (0.21, 0.0),
+        (0.2, 0.01),
     ],
 )
-def test_improvement_or_promotion_resets_stagnant_count(
+def test_measured_improvement_resets_stagnant_count(
     current_monitor,
     archive_gain,
-    vae_promoted,
 ):
     decision = _decision(
         completed_cycles=4,
         previous_stagnant_count=2,
         current_monitor=current_monitor,
         archive_gain=archive_gain,
-        vae_promoted=vae_promoted,
     )
 
     assert not decision.should_stop
     assert decision.stagnant_count == 0
     assert not decision.metrics["cycle_stagnant"]
+
+
+def test_vae_update_without_measured_improvement_does_not_reset_stagnation():
+    decision = _decision(
+        completed_cycles=4,
+        previous_stagnant_count=2,
+        vae_updated=True,
+    )
+
+    assert decision.should_stop
+    assert decision.stagnant_count == 3
+    assert decision.metrics["vae_updated"] is True
 
 
 def test_first_monitor_measurement_cannot_be_counted_as_stagnant():
@@ -205,7 +214,7 @@ def test_maximum_cycle_stops_regardless_of_progress_or_candidate_count():
         current_monitor=0.4,
         archive_gain=1.0,
         final_candidate_count=0,
-        vae_promoted=True,
+        vae_updated=True,
     )
 
     assert decision.should_stop

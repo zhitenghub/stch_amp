@@ -19,6 +19,7 @@ from amp_iterative_gen.predictors.mic_model import (
     load_mic_dataset,
     species_sample_weights,
 )
+from amp_iterative_gen.train_mic import regression_metrics
 
 
 def _write_tables(directory: Path) -> None:
@@ -42,6 +43,14 @@ def _write_tables(directory: Path) -> None:
         pd.DataFrame(rows).to_csv(directory / f"{species}.csv", index=False)
 
 
+def test_regression_metrics_reject_nonfinite_values() -> None:
+    with pytest.raises(ValueError, match="finite"):
+        regression_metrics(
+            np.asarray([1.0, 2.0]),
+            np.asarray([1.0, np.nan]),
+        )
+
+
 def test_load_aggregates_duplicates_and_grouped_split_has_no_leakage(tmp_path: Path) -> None:
     _write_tables(tmp_path)
     frame = load_mic_dataset(tmp_path)
@@ -59,6 +68,46 @@ def test_load_aggregates_duplicates_and_grouped_split_has_no_leakage(tmp_path: P
     assert sequence_sets["train"].isdisjoint(sequence_sets["test"])
     assert sequence_sets["validation"].isdisjoint(sequence_sets["test"])
     assert set.union(*sequence_sets.values()) == set(frame["Sequence"])
+    group_sets = {
+        name: set(value["SimilarityGroup"]) for name, value in splits.items()
+    }
+    assert group_sets["train"].isdisjoint(group_sets["validation"])
+    assert group_sets["train"].isdisjoint(group_sets["test"])
+    assert group_sets["validation"].isdisjoint(group_sets["test"])
+
+
+def test_similarity_families_are_distributed_across_all_splits():
+    pairs = [
+        ("AAAA", "AAAAC"),
+        ("CCCC", "CCCCD"),
+        ("EEEE", "EEEEF"),
+        ("GGGG", "GGGGH"),
+        ("IIII", "IIIIK"),
+        ("LLLL", "LLLLM"),
+    ]
+    frame = pd.DataFrame(
+        [
+            {"Sequence": sequence, "Species": species, "Activity": 0.0}
+            for pair in pairs
+            for sequence in pair
+            for species in DEFAULT_SPECIES
+        ]
+    )
+
+    splits = grouped_sequence_split(
+        frame,
+        train_fraction=0.5,
+        validation_fraction=0.25,
+        test_fraction=0.25,
+        seed=7,
+        similarity_kmer_size=2,
+        similarity_jaccard_threshold=0.5,
+    )
+
+    for split in splits.values():
+        sequence_groups = split[["Sequence", "SimilarityGroup"]].drop_duplicates()
+        assert int(sequence_groups.groupby("SimilarityGroup").size().max()) > 1
+        assert split.groupby("Sequence")["Split"].nunique().max() == 1
 
 
 def test_species_weights_are_balanced() -> None:
@@ -102,7 +151,9 @@ def test_cnn_outputs_one_value_and_predictor_batches_all_species(tmp_path: Path)
         dropout=0.0,
     )
     inputs, targets = encode_mic_frame(
-        frame, max_length=12, species_to_id={name: index for index, name in enumerate(DEFAULT_SPECIES)}
+        frame,
+        max_length=12,
+        species_to_id={name: index for index, name in enumerate(DEFAULT_SPECIES)},
     )
     output = model(inputs, training=False).numpy()
     assert output.shape == (6, 1)

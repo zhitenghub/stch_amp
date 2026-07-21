@@ -5,7 +5,7 @@ import json
 import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -20,11 +20,22 @@ from .decoder_utils import sample_decoder
 from .property_surrogate import (
     PropertyDataset,
     PropertySurrogateConfig,
-    evaluate_property_surrogate,
+    merge_property_datasets,
     prepare_surrogate_training_data,
+    property_dataset_from_records,
     save_property_surrogate,
     train_property_surrogate,
 )
+
+
+PropertyPredictionFunction = Callable[
+    [Sequence[str]],
+    Sequence[Mapping[str, object]],
+]
+
+
+class CandidateCalibrationDataError(RuntimeError):
+    """Raised when a candidate Decoder yields no usable calibration sequence."""
 
 
 @dataclass(frozen=True)
@@ -34,10 +45,10 @@ class EliteSelectionConfig:
     min_pareto_size: int = 12
     min_elite_size: int = 12
     min_elite_fraction: float = 0.30
-    min_broad_mic_score: float = 0.0
+    min_broad_activity_score: float = 0.0
     min_hc50_um: float = 100.0
     min_p_soluble: float = 0.50
-    near_mic_margin: float = 0.25
+    near_activity_margin: float = 0.25
     near_log10_hc50_margin: float = 0.30
     near_solubility_margin: float = 0.10
     min_unique_fraction: float = 0.80
@@ -65,51 +76,16 @@ class EliteSelectionConfig:
             value = float(getattr(self, name))
             if not 0.0 <= value <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1].")
-        for name in ("near_mic_margin", "near_log10_hc50_margin"):
+        for name in ("near_activity_margin", "near_log10_hc50_margin"):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and non-negative.")
         if not math.isfinite(self.min_hypervolume_improvement):
             raise ValueError("min_hypervolume_improvement must be finite.")
-        if not math.isfinite(self.min_broad_mic_score):
-            raise ValueError("min_broad_mic_score must be finite.")
+        if not math.isfinite(self.min_broad_activity_score):
+            raise ValueError("min_broad_activity_score must be finite.")
         if not math.isfinite(self.min_hc50_um) or self.min_hc50_um <= 0.0:
             raise ValueError("min_hc50_um must be positive and finite.")
-
-
-@dataclass(frozen=True)
-class ModelComparisonConfig:
-    """Criteria for replacing the active VAE with a fine-tuned candidate."""
-
-    sample_count: int = 256
-    seed: int = 29
-    min_target_quality_fraction_gain: float = 0.01
-    max_target_quality_fraction_drop: float = 0.02
-    min_relative_hypervolume_gain: float = 0.01
-    max_relative_hypervolume_drop: float = 0.05
-    max_median_edit_distance_drop: float = 0.05
-    max_cluster_fraction_drop: float = 0.05
-    max_novelty_drop: float = 0.05
-
-    def __post_init__(self) -> None:
-        if self.sample_count < 1:
-            raise ValueError("sample_count must be positive.")
-        for name in (
-            "min_target_quality_fraction_gain",
-            "min_relative_hypervolume_gain",
-        ):
-            if not math.isfinite(float(getattr(self, name))):
-                raise ValueError(f"{name} must be finite.")
-        for name in (
-            "max_target_quality_fraction_drop",
-            "max_relative_hypervolume_drop",
-            "max_median_edit_distance_drop",
-            "max_cluster_fraction_drop",
-            "max_novelty_drop",
-        ):
-            value = float(getattr(self, name))
-            if not math.isfinite(value) or value < 0.0:
-                raise ValueError(f"{name} must be finite and non-negative.")
 
 
 @dataclass(frozen=True)
@@ -129,6 +105,9 @@ class VAEUpdateConfig:
     gradient_clip_norm: float = 1.0
     temperature: float = 0.85
     diagnostic_samples: int = 256
+    property_calibration_samples: int = 256
+    property_calibration_local_fraction: float = 0.70
+    property_calibration_local_scale: float = 0.35
     max_reconstruction_degradation: float = 0.05
     max_unique_fraction_degradation: float = 0.05
     max_low_complexity_increase: float = 0.05
@@ -147,7 +126,13 @@ class VAEUpdateConfig:
                 raise ValueError(f"{name} must be finite and non-negative.")
         if not math.isfinite(self.learning_rate) or self.learning_rate <= 0.0:
             raise ValueError("learning_rate must be positive and finite.")
-        for name in ("epochs", "batch_size", "min_training_size", "diagnostic_samples"):
+        for name in (
+            "epochs",
+            "batch_size",
+            "min_training_size",
+            "diagnostic_samples",
+            "property_calibration_samples",
+        ):
             if int(getattr(self, name)) < 1:
                 raise ValueError(f"{name} must be positive.")
         if not 0.0 < self.elite_fraction < 1.0:
@@ -158,6 +143,17 @@ class VAEUpdateConfig:
             raise ValueError("gradient_clip_norm must be positive and finite.")
         if not math.isfinite(self.temperature) or self.temperature <= 0.0:
             raise ValueError("temperature must be positive and finite.")
+        if not 0.0 <= self.property_calibration_local_fraction <= 1.0:
+            raise ValueError(
+                "property_calibration_local_fraction must be in [0, 1]."
+            )
+        if (
+            not math.isfinite(self.property_calibration_local_scale)
+            or self.property_calibration_local_scale < 0.0
+        ):
+            raise ValueError(
+                "property_calibration_local_scale must be finite and non-negative."
+            )
         for name in (
             "max_reconstruction_degradation",
             "max_unique_fraction_degradation",
@@ -178,13 +174,6 @@ class EliteSelectionDecision:
     reasons: tuple[str, ...]
     metrics: dict[str, object]
     elite_indices: tuple[int, ...] = field(default_factory=tuple)
-
-
-@dataclass(frozen=True)
-class ModelComparisonDecision:
-    accepted: bool
-    reasons: tuple[str, ...]
-    metrics: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -319,7 +308,7 @@ def elite_quality_mask(
 
     A sequence is included when all three thresholds pass, or when two pass and
     the third remains within its explicitly configured near-threshold margin.
-    Objectives follow ``[-MIC, -log10(HC50), 1-P(soluble)]``.
+    Objectives follow ``[-Activity, -log10(HC50), 1-P(soluble)]``.
     """
 
     config = config or EliteSelectionConfig()
@@ -329,7 +318,7 @@ def elite_quality_mask(
     )
     thresholds = np.asarray(
         [
-            config.min_broad_mic_score,
+            config.min_broad_activity_score,
             math.log10(config.min_hc50_um),
             config.min_p_soluble,
         ],
@@ -337,7 +326,7 @@ def elite_quality_mask(
     )
     margins = np.asarray(
         [
-            config.near_mic_margin,
+            config.near_activity_margin,
             config.near_log10_hc50_margin,
             config.near_solubility_margin,
         ],
@@ -386,7 +375,9 @@ def _joint_hypervolumes(
     try:
         from pymoo.indicators.hv import HV
     except ModuleNotFoundError as exc:  # pragma: no cover
-        raise ModuleNotFoundError("pymoo is required for model comparison.") from exc
+        raise ModuleNotFoundError(
+            "pymoo is required for hypervolume calculations."
+        ) from exc
     available = [values for values in (old_values, new_values) if len(values)]
     combined = np.concatenate(available, axis=0)
     low = combined.min(axis=0)
@@ -404,88 +395,6 @@ def _relative_gain(old_value: float, new_value: float) -> float:
     if old_value > 1e-12:
         return float((new_value - old_value) / old_value)
     return 1.0 if new_value > 1e-12 else 0.0
-
-
-def compare_vae_models(
-    old_objectives: np.ndarray,
-    old_feasible: Sequence[bool] | np.ndarray,
-    new_objectives: np.ndarray,
-    new_feasible: Sequence[bool] | np.ndarray,
-    *,
-    old_sequences: Sequence[str] = (),
-    new_sequences: Sequence[str] = (),
-    known_elites: Sequence[str] = (),
-    config: ModelComparisonConfig | None = None,
-    elite_config: EliteSelectionConfig | None = None,
-) -> ModelComparisonDecision:
-    """Compare old and candidate VAE samples using frozen official predictors."""
-
-    config = config or ModelComparisonConfig()
-    elite_config = elite_config or EliteSelectionConfig()
-    old_values = _validated_objectives(old_objectives, "old_objectives")
-    new_values = _validated_objectives(new_objectives, "new_objectives")
-    old_feasible_mask = _validated_feasible_mask(old_feasible, len(old_values), "old_feasible")
-    new_feasible_mask = _validated_feasible_mask(new_feasible, len(new_values), "new_feasible")
-    old_summary = summarize_proposal_quality(old_values, old_feasible_mask, elite_config)
-    new_summary = summarize_proposal_quality(new_values, new_feasible_mask, elite_config)
-    old_hv, new_hv = _joint_hypervolumes(
-        old_values,
-        old_feasible_mask,
-        new_values,
-        new_feasible_mask,
-    )
-    target_quality_fraction_gain = float(
-        new_summary["target_quality_fraction"]
-        - old_summary["target_quality_fraction"]
-    )
-    hypervolume_gain = _relative_gain(old_hv, new_hv)
-    reasons: list[str] = []
-    if target_quality_fraction_gain < -config.max_target_quality_fraction_drop:
-        reasons.append("target_quality_fraction_drop_exceeds_limit")
-    if hypervolume_gain < -config.max_relative_hypervolume_drop:
-        reasons.append("relative_hypervolume_drop_exceeds_limit")
-    if not (
-        target_quality_fraction_gain >= config.min_target_quality_fraction_gain
-        or hypervolume_gain >= config.min_relative_hypervolume_gain
-    ):
-        reasons.append("no_required_property_quality_gain")
-    metrics: dict[str, object] = {
-        "old_proposal_count": old_summary["proposal_count"],
-        "new_proposal_count": new_summary["proposal_count"],
-        "old_target_quality_count": old_summary["target_quality_count"],
-        "new_target_quality_count": new_summary["target_quality_count"],
-        "old_target_quality_fraction": old_summary["target_quality_fraction"],
-        "new_target_quality_fraction": new_summary["target_quality_fraction"],
-        "target_quality_fraction_gain": target_quality_fraction_gain,
-        "old_hypervolume": old_hv,
-        "new_hypervolume": new_hv,
-        "relative_hypervolume_gain": hypervolume_gain,
-    }
-    if old_sequences or new_sequences:
-        if len(old_sequences) != len(old_values) or len(new_sequences) != len(new_values):
-            raise ValueError("Sample sequences must align with model comparison objectives.")
-        old_diversity = sequence_set_metrics(old_sequences, known_sequences=known_elites)
-        new_diversity = sequence_set_metrics(new_sequences, known_sequences=known_elites)
-        for key, value in old_diversity.items():
-            metrics[f"old_{key}"] = value
-        for key, value in new_diversity.items():
-            metrics[f"new_{key}"] = value
-        if float(new_diversity["median_pairwise_edit_distance"]) < (
-            float(old_diversity["median_pairwise_edit_distance"])
-            - config.max_median_edit_distance_drop
-        ):
-            reasons.append("median_edit_distance_degraded")
-        if float(new_diversity["cluster_fraction"]) < (
-            float(old_diversity["cluster_fraction"])
-            - config.max_cluster_fraction_drop
-        ):
-            reasons.append("cluster_fraction_degraded")
-        if float(new_diversity["median_novelty_from_elites"]) < (
-            float(old_diversity["median_novelty_from_elites"])
-            - config.max_novelty_drop
-        ):
-            reasons.append("novelty_from_elites_degraded")
-    return ModelComparisonDecision(not reasons, tuple(reasons), metrics)
 
 
 def _relative_hypervolume_improvement(
@@ -554,12 +463,12 @@ def select_elite_sequences(
         "elite_size": len(elites),
         "elite_fraction": elite_fraction,
         "strict_thresholds": {
-            "min_broad_mic_score": config.min_broad_mic_score,
+            "min_broad_activity_score": config.min_broad_activity_score,
             "min_hc50_um": config.min_hc50_um,
             "min_p_soluble": config.min_p_soluble,
         },
         "near_threshold_margins": {
-            "broad_mic_score": config.near_mic_margin,
+            "broad_activity_score": config.near_activity_margin,
             "log10_hc50": config.near_log10_hc50_margin,
             "p_soluble": config.near_solubility_margin,
         },
@@ -662,6 +571,51 @@ def _mean_kl(encoder, tokens: np.ndarray) -> float:
     return float(np.mean(values))
 
 
+def _finite_or_none(value: float) -> float | None:
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def _json_safe(value: object) -> object:
+    if isinstance(value, np.ndarray):
+        return _json_safe(value.tolist())
+    if isinstance(value, np.generic):
+        return _json_safe(value.item())
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _kl_health_reasons(
+    old_kl: float,
+    new_kl: float,
+    *,
+    latent_dim: int,
+    config: VAEUpdateConfig,
+) -> list[str]:
+    """Return explicit rejection reasons for invalid or collapsed latent KL."""
+
+    reasons: list[str] = []
+    old_finite = math.isfinite(old_kl)
+    new_finite = math.isfinite(new_kl)
+    if not old_finite:
+        reasons.append("source_latent_kl_nonfinite")
+    if not new_finite:
+        reasons.append("updated_latent_kl_nonfinite")
+        return reasons
+    if new_kl / max(latent_dim, 1) < config.min_kl_per_dimension:
+        reasons.append("latent_kl_below_minimum")
+    if old_finite and old_kl > 1e-12 and new_kl < old_kl * (
+        1.0 - config.max_relative_kl_drop
+    ):
+        reasons.append("latent_kl_dropped_too_far")
+    return reasons
+
+
 def _generation_metrics(
     decoder,
     *,
@@ -694,6 +648,137 @@ def _generation_metrics(
     return metrics
 
 
+def _sample_candidate_calibration(
+    decoder,
+    *,
+    latent_dim: int,
+    center_mean: np.ndarray,
+    center_std: np.ndarray,
+    lengths: np.ndarray,
+    sample_count: int,
+    local_fraction: float,
+    local_scale: float,
+    temperature: float,
+    seed: int,
+    decoder_id: str,
+) -> tuple[tuple[str, ...], np.ndarray, tuple[str, ...]]:
+    """Sample global/local candidate latents, decode once, and keep unique pairs."""
+
+    rng = np.random.default_rng(seed)
+    center_mean = np.asarray(center_mean, dtype=np.float32)
+    center_std = np.asarray(center_std, dtype=np.float32)
+    expected_center_shape = (len(center_mean), latent_dim)
+    if (
+        center_mean.shape != expected_center_shape
+        or center_std.shape != expected_center_shape
+    ):
+        raise ValueError("Candidate calibration centres do not match latent_dim.")
+    unique: dict[str, tuple[np.ndarray, str]] = {}
+    for batch_index in range(8):
+        batch_count = max(sample_count, 2 * (sample_count - len(unique)))
+        local_count = int(round(batch_count * local_fraction))
+        global_count = batch_count - local_count
+        latent_parts: list[np.ndarray] = []
+        if local_count:
+            center_indices = rng.integers(0, len(center_mean), size=local_count)
+            local_noise = rng.normal(size=(local_count, latent_dim)).astype(
+                np.float32
+            )
+            latent_parts.append(
+                center_mean[center_indices]
+                + local_scale * center_std[center_indices] * local_noise
+            )
+        if global_count:
+            latent_parts.append(
+                rng.normal(size=(global_count, latent_dim)).astype(np.float32)
+            )
+        latents = np.concatenate(latent_parts, axis=0)
+        rng.shuffle(latents, axis=0)
+        sampled_lengths = rng.choice(lengths, size=batch_count, replace=True)
+        sequences = sample_decoder(
+            decoder,
+            latents,
+            sampled_lengths,
+            temperature=temperature,
+            seed=int(rng.integers(0, 2**31 - 1)),
+        )
+        if len(sequences) != len(latents):
+            raise RuntimeError(
+                "The candidate Decoder returned a misaligned calibration batch."
+            )
+        for row, sequence in enumerate(sequences):
+            if not sequence:
+                continue
+            origin = (
+                f"{decoder_id}:calibration:seed={seed}:"
+                f"batch={batch_index}:row={row}"
+            )
+            unique.setdefault(sequence, (latents[row].copy(), origin))
+        if len(unique) >= sample_count:
+            break
+    if not unique:
+        raise CandidateCalibrationDataError(
+            "The candidate Decoder produced no non-empty calibration sequence."
+        )
+    selected_sequences = tuple(list(unique)[:sample_count])
+    selected_latents = np.stack(
+        [unique[sequence][0] for sequence in selected_sequences]
+    ).astype(np.float32, copy=False)
+    selected_origins = tuple(
+        unique[sequence][1] for sequence in selected_sequences
+    )
+    return selected_sequences, selected_latents, selected_origins
+
+
+def _write_candidate_calibration(
+    output_dir: Path,
+    dataset: PropertyDataset,
+) -> tuple[Path, Path]:
+    """Persist complete candidate Decoder calibration pairs without pickle."""
+
+    if dataset.sampled_latents is None or not np.all(dataset.sampled_latent_mask):
+        raise ValueError("Candidate calibration data require one latent per sequence.")
+    csv_path = output_dir / "candidate_property_calibration.csv"
+    npz_path = output_dir / "candidate_property_calibration.npz"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=(
+                "sequence",
+                "broad_activity_score",
+                "log10_hc50",
+                "p_soluble",
+                "latent_origin_id",
+                "source_decoder_id",
+            ),
+        )
+        writer.writeheader()
+        for index, sequence in enumerate(dataset.sequences):
+            writer.writerow(
+                {
+                    "sequence": sequence,
+                    "broad_activity_score": float(dataset.values[index, 0]),
+                    "log10_hc50": float(dataset.values[index, 1]),
+                    "p_soluble": float(dataset.values[index, 2]),
+                    "latent_origin_id": dataset.latent_origin_ids[index],
+                    "source_decoder_id": dataset.source_decoder_ids[index],
+                }
+            )
+    np.savez_compressed(
+        npz_path,
+        sequences=np.asarray(dataset.sequences, dtype=str),
+        values=np.asarray(dataset.values, dtype=np.float32),
+        property_names=np.asarray(
+            ("broad_activity_score", "log10_hc50", "p_soluble"),
+            dtype=str,
+        ),
+        sampled_latents=np.asarray(dataset.sampled_latents, dtype=np.float32),
+        latent_origin_ids=np.asarray(dataset.latent_origin_ids, dtype=str),
+        source_decoder_ids=np.asarray(dataset.source_decoder_ids, dtype=str),
+    )
+    return csv_path, npz_path
+
+
 def _balanced_elite_sample(
     elites: Sequence[str],
     count: int,
@@ -724,10 +809,11 @@ def _joint_property_aware_update(
 
     optimizer = keras.optimizers.Adam(config.learning_rate)
     rng = np.random.default_rng(config.seed)
+    surrogate_was_trainable = surrogate.trainable
+    surrogate.trainable = False
     variables = [
         *encoder.trainable_weights,
         *decoder.trainable_weights,
-        *surrogate.trainable_weights,
     ]
     epochs = range(config.epochs)
     if config.show_progress:
@@ -765,7 +851,7 @@ def _joint_property_aware_update(
                 reconstruction_loss = masked_sparse_ce(reconstruction_batch, logits)
                 kl_loss = kl_divergence(z_mean, z_log_var)
                 property_z_mean, _, _ = encoder(property_batch, training=True)
-                property_predictions = surrogate(property_z_mean, training=True)
+                property_predictions = surrogate(property_z_mean, training=False)
                 property_sub_losses = tf.reduce_mean(
                     tf.square(property_predictions - target_batch),
                     axis=0,
@@ -808,11 +894,12 @@ def _joint_property_aware_update(
                 "reconstruction_loss": float(epoch_values[1]),
                 "kl_loss": float(epoch_values[2]),
                 "property_loss": float(epoch_values[3]),
-                "mic_property_loss": float(epoch_values[4]),
+                "activity_property_loss": float(epoch_values[4]),
                 "hc50_property_loss": float(epoch_values[5]),
                 "solubility_property_loss": float(epoch_values[6]),
             }
         )
+    surrogate.trainable = surrogate_was_trainable
     return history
 
 
@@ -827,6 +914,7 @@ def update_vae(
     config: VAEUpdateConfig | None = None,
     surrogate_config: PropertySurrogateConfig | None = None,
     existing_surrogate_path: str | Path | None = None,
+    property_prediction_function: PropertyPredictionFunction | None = None,
 ) -> VAEUpdateResult:
     """Create a property-aware candidate VAE without overwriting active weights."""
 
@@ -908,17 +996,136 @@ def update_vae(
         raise ValueError(
             f"VAE decoder length {decoder_length} does not match {config.max_length}."
         )
-    surrogate_data = prepare_surrogate_training_data(
-        property_dataset,
-        max_length=config.max_length,
-        config=surrogate_config,
-    )
+    try:
+        surrogate_data = prepare_surrogate_training_data(
+            property_dataset,
+            max_length=config.max_length,
+            config=surrogate_config,
+            active_decoder_id=str(decoder_path.resolve()),
+        )
+    except ValueError as exc:
+        reason = "property_surrogate_data_insufficient_before_vae_update"
+        metrics = {
+            "accepted": False,
+            "vae_update_performed": False,
+            "property_examples_available": len(property_dataset.sequences),
+            "detail": str(exc),
+        }
+        source_surrogate = (
+            None
+            if existing_surrogate_path is None
+            else Path(existing_surrogate_path)
+        )
+        source_surrogate_metadata = (
+            None
+            if source_surrogate is None
+            else source_surrogate.with_name("property_surrogate_metadata.json")
+        )
+        output_dir.mkdir(parents=True, exist_ok=True)
+        metadata = {
+            "config": asdict(config),
+            "surrogate_config": asdict(surrogate_config),
+            "source_encoder": str(encoder_path.resolve()),
+            "source_decoder": str(decoder_path.resolve()),
+            "source_surrogate": (
+                None
+                if source_surrogate is None
+                else str(source_surrogate.resolve())
+            ),
+            "loss": "not applied because g(z) training data were insufficient",
+            "metrics": metrics,
+            "reasons": [reason],
+        }
+        with (output_dir / "update_metadata.json").open(
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            json.dump(
+                _json_safe(metadata),
+                handle,
+                indent=2,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        return VAEUpdateResult(
+            accepted=False,
+            encoder_path=str(encoder_path),
+            decoder_path=str(decoder_path),
+            surrogate_path=(
+                "" if source_surrogate is None else str(source_surrogate)
+            ),
+            surrogate_metadata_path=(
+                ""
+                if source_surrogate_metadata is None
+                else str(source_surrogate_metadata)
+            ),
+            output_dir=str(output_dir),
+            metrics=metrics,
+            reasons=(reason,),
+        )
     surrogate, pretrain_metrics = train_property_surrogate(
         encoder,
         surrogate_data,
         surrogate_config,
-        existing_model_path=existing_surrogate_path,
     )
+    if not bool(pretrain_metrics["accepted"]):
+        reasons = ["property_surrogate_validation_failed_before_vae_update"]
+        metrics: dict[str, object] = {
+            "accepted": False,
+            "vae_update_performed": False,
+            "training_examples": len(reconstruction_tokens),
+            "validation_examples": len(validation_tokens),
+            "property_examples_available": len(property_dataset.sequences),
+            "property_training_examples": len(surrogate_data.train_tokens),
+            "property_validation_examples": len(
+                surrogate_data.validation_tokens
+            ),
+            "unique_elites": len(elites),
+            "surrogate_validation": pretrain_metrics,
+        }
+        surrogate_path, surrogate_metadata_path = save_property_surrogate(
+            surrogate,
+            output_dir,
+            data=surrogate_data,
+            config=surrogate_config,
+            metrics=pretrain_metrics,
+        )
+        metadata = {
+            "config": asdict(config),
+            "surrogate_config": asdict(surrogate_config),
+            "source_encoder": str(encoder_path.resolve()),
+            "source_decoder": str(decoder_path.resolve()),
+            "source_surrogate": (
+                None
+                if existing_surrogate_path is None
+                else str(Path(existing_surrogate_path).resolve())
+            ),
+            "loss": "not applied because g(z) validation failed",
+            "property_targets": (
+                "frozen MIC-CNN, HemoPI2, and Sol-RNN predictions"
+            ),
+            "metrics": metrics,
+            "reasons": reasons,
+        }
+        metadata_path = output_dir / "update_metadata.json"
+        with metadata_path.open("w", encoding="utf-8") as handle:
+            json.dump(
+                _json_safe(metadata),
+                handle,
+                indent=2,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        return VAEUpdateResult(
+            accepted=False,
+            encoder_path=str(encoder_path),
+            decoder_path=str(decoder_path),
+            surrogate_path=str(surrogate_path),
+            surrogate_metadata_path=str(surrogate_metadata_path),
+            output_dir=str(output_dir),
+            metrics=metrics,
+            reasons=tuple(reasons),
+        )
 
     old_reconstruction = _reconstruction_loss(encoder, decoder, validation_tokens)
     old_kl = _mean_kl(encoder, validation_tokens)
@@ -941,6 +1148,9 @@ def update_vae(
         surrogate_data.train_targets,
         config=config,
     )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_encoder = output_dir / "encoder.keras"
+    output_decoder = output_dir / "decoder.keras"
     new_reconstruction = _reconstruction_loss(encoder, decoder, validation_tokens)
     new_kl = _mean_kl(encoder, validation_tokens)
     new_generation = _generation_metrics(
@@ -952,26 +1162,23 @@ def update_vae(
         seed=config.seed,
         elites=elites,
     )
-    surrogate_metrics = evaluate_property_surrogate(
-        encoder,
-        surrogate,
-        surrogate_data,
-        surrogate_config,
-    )
-    surrogate_metrics["pretraining"] = pretrain_metrics
     reasons: list[str] = []
-    if not bool(surrogate_metrics["accepted"]):
-        reasons.append("property_surrogate_validation_failed")
+    if not np.isfinite(old_reconstruction):
+        reasons.append("source_reconstruction_loss_nonfinite")
     if not np.isfinite(new_reconstruction):
-        reasons.append("nonfinite_reconstruction_loss")
-    elif new_reconstruction > old_reconstruction * (
+        reasons.append("updated_reconstruction_loss_nonfinite")
+    elif np.isfinite(old_reconstruction) and new_reconstruction > old_reconstruction * (
         1.0 + config.max_reconstruction_degradation
     ):
         reasons.append("reconstruction_loss_degraded")
-    if new_kl / max(latent_dim, 1) < config.min_kl_per_dimension:
-        reasons.append("latent_kl_below_minimum")
-    if old_kl > 1e-12 and new_kl < old_kl * (1.0 - config.max_relative_kl_drop):
-        reasons.append("latent_kl_dropped_too_far")
+    reasons.extend(
+        _kl_health_reasons(
+            old_kl,
+            new_kl,
+            latent_dim=latent_dim,
+            config=config,
+        )
+    )
     if float(new_generation["unique_fraction"]) < (
         float(old_generation["unique_fraction"])
         - config.max_unique_fraction_degradation
@@ -993,38 +1200,194 @@ def update_vae(
     ):
         reasons.append("prior_cluster_fraction_degraded")
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output_encoder = output_dir / "encoder.keras"
-    output_decoder = output_dir / "decoder.keras"
+    candidate_surrogate = None
+    candidate_surrogate_data = None
+    candidate_surrogate_metrics: dict[str, object] = {
+        "accepted": False,
+        "skipped": True,
+        "reason": "candidate_vae_failed_health_checks",
+    }
+    calibration_dataset = PropertyDataset(
+        (),
+        np.empty((0, 3), dtype=np.float32),
+    )
+    calibration_csv: Path | None = None
+    calibration_npz: Path | None = None
+    if not reasons:
+        if property_prediction_function is None:
+            reasons.append("candidate_property_predictor_unavailable")
+            candidate_surrogate_metrics = {
+                "accepted": False,
+                "skipped": True,
+                "reason": "candidate_property_predictor_unavailable",
+            }
+        else:
+            elite_tokens = encode_sequences(
+                elites,
+                max_length=config.max_length,
+            )
+            calibration_mean, calibration_log_variance, _ = encoder.predict(
+                elite_tokens,
+                verbose=0,
+            )
+            calibration_mean = np.asarray(calibration_mean, dtype=np.float32)
+            calibration_std = np.exp(
+                0.5 * np.asarray(calibration_log_variance, dtype=np.float32)
+            )
+            try:
+                calibration_sequences, calibration_latents, calibration_origins = (
+                    _sample_candidate_calibration(
+                        decoder,
+                        latent_dim=latent_dim,
+                        center_mean=calibration_mean,
+                        center_std=calibration_std,
+                        lengths=np.asarray(
+                            [len(sequence) for sequence in elites],
+                            dtype=np.int32,
+                        ),
+                        sample_count=config.property_calibration_samples,
+                        local_fraction=config.property_calibration_local_fraction,
+                        local_scale=config.property_calibration_local_scale,
+                        temperature=config.temperature,
+                        seed=config.seed + 10_000,
+                        decoder_id=str(output_decoder.resolve()),
+                    )
+                )
+            except CandidateCalibrationDataError as exc:
+                reasons.append("candidate_calibration_data_insufficient")
+                candidate_surrogate_metrics = {
+                    "accepted": False,
+                    "skipped": True,
+                    "reason": "candidate_calibration_data_insufficient",
+                    "detail": str(exc),
+                }
+            else:
+                calibration_records = tuple(
+                    property_prediction_function(calibration_sequences)
+                )
+                if len(calibration_records) != len(calibration_sequences):
+                    raise RuntimeError(
+                        "Candidate property predictions do not align with "
+                        "calibration sequences."
+                    )
+                calibration_dataset = property_dataset_from_records(
+                    calibration_sequences,
+                    calibration_records,
+                    sampled_latents=calibration_latents,
+                    latent_origin_ids=calibration_origins,
+                    source_decoder_id=str(output_decoder.resolve()),
+                )
+                calibration_csv, calibration_npz = _write_candidate_calibration(
+                    output_dir,
+                    calibration_dataset,
+                )
+                candidate_property_dataset = merge_property_datasets(
+                    property_dataset,
+                    calibration_dataset,
+                )
+                try:
+                    candidate_surrogate_data = prepare_surrogate_training_data(
+                        candidate_property_dataset,
+                        max_length=config.max_length,
+                        config=surrogate_config,
+                        active_decoder_id=str(output_decoder.resolve()),
+                    )
+                except ValueError as exc:
+                    reasons.append("candidate_surrogate_data_insufficient")
+                    candidate_surrogate_metrics = {
+                        "accepted": False,
+                        "skipped": True,
+                        "reason": "candidate_surrogate_data_insufficient",
+                        "detail": str(exc),
+                    }
+                else:
+                    candidate_surrogate, candidate_surrogate_metrics = (
+                        train_property_surrogate(
+                            encoder,
+                            candidate_surrogate_data,
+                            surrogate_config,
+                        )
+                    )
+                    candidate_surrogate_metrics["calibration"] = {
+                        "active_decoder_id": str(output_decoder.resolve()),
+                        "generated_sequences": len(calibration_sequences),
+                        "complete_property_pairs": len(
+                            calibration_dataset.sequences
+                        ),
+                        "latent_source": (
+                            "actual inputs decoded once by the candidate Decoder"
+                        ),
+                    }
+                    if not bool(candidate_surrogate_metrics["accepted"]):
+                        reasons.append(
+                            "candidate_property_surrogate_validation_failed"
+                        )
+
     encoder.save(output_encoder)
     decoder.save(output_decoder)
+    if candidate_surrogate is None or candidate_surrogate_data is None:
+        surrogate_output_dir = output_dir / "preupdate_surrogate"
+        saved_surrogate = surrogate
+        saved_surrogate_data = surrogate_data
+        saved_surrogate_metrics = pretrain_metrics
+    else:
+        surrogate_output_dir = output_dir
+        saved_surrogate = candidate_surrogate
+        saved_surrogate_data = candidate_surrogate_data
+        saved_surrogate_metrics = candidate_surrogate_metrics
     surrogate_path, surrogate_metadata_path = save_property_surrogate(
-        surrogate,
-        output_dir,
-        data=surrogate_data,
+        saved_surrogate,
+        surrogate_output_dir,
+        data=saved_surrogate_data,
         config=surrogate_config,
-        metrics=surrogate_metrics,
+        metrics=saved_surrogate_metrics,
     )
     metrics: dict[str, object] = {
         "accepted": not reasons,
+        "vae_update_performed": True,
         "training_examples": len(reconstruction_tokens),
         "validation_examples": len(validation_tokens),
         "property_examples_available": len(property_dataset.sequences),
-        "property_training_examples": len(surrogate_data.train_tokens),
-        "property_validation_examples": len(surrogate_data.validation_tokens),
+        "property_training_examples": (
+            0
+            if candidate_surrogate_data is None
+            else len(candidate_surrogate_data.train_tokens)
+        ),
+        "property_validation_examples": (
+            0
+            if candidate_surrogate_data is None
+            else len(candidate_surrogate_data.validation_tokens)
+        ),
+        "preupdate_property_training_examples": len(surrogate_data.train_tokens),
+        "preupdate_property_validation_examples": len(
+            surrogate_data.validation_tokens
+        ),
         "unique_elites": len(elites),
         "elite_training_fraction": elite_count / total,
         "uniref_replay_training_fraction": replay_count / total,
         "epochs_completed": len(joint_history),
-        "old_reconstruction_loss": old_reconstruction,
-        "new_reconstruction_loss": new_reconstruction,
-        "old_kl_loss": old_kl,
-        "new_kl_loss": new_kl,
+        "old_reconstruction_loss": _finite_or_none(old_reconstruction),
+        "new_reconstruction_loss": _finite_or_none(new_reconstruction),
+        "old_kl_loss": _finite_or_none(old_kl),
+        "new_kl_loss": _finite_or_none(new_kl),
         "old_generation": old_generation,
         "new_generation": new_generation,
-        "surrogate_validation": surrogate_metrics,
+        "preupdate_surrogate_validation": pretrain_metrics,
+        "candidate_surrogate_validation": candidate_surrogate_metrics,
+        "candidate_calibration": {
+            "requested_sequences": config.property_calibration_samples,
+            "complete_property_pairs": len(calibration_dataset.sequences),
+            "local_fraction": config.property_calibration_local_fraction,
+            "local_scale": config.property_calibration_local_scale,
+            "csv_path": None if calibration_csv is None else str(calibration_csv),
+            "npz_path": None if calibration_npz is None else str(calibration_npz),
+        },
         "joint_training_history": joint_history,
     }
+    safe_metrics = _json_safe(metrics)
+    if not isinstance(safe_metrics, dict):
+        raise RuntimeError("Internal error while preparing VAE update metrics.")
+    metrics = safe_metrics
     metadata = {
         "config": asdict(config),
         "surrogate_config": asdict(surrogate_config),
@@ -1035,13 +1398,22 @@ def update_vae(
             if existing_surrogate_path is None
             else str(Path(existing_surrogate_path).resolve())
         ),
-        "loss": "reconstruction + beta * KL + property_loss_weight * mean(three standardized property MSE losses)",
+        "loss": (
+            "reconstruction + beta * KL + property_loss_weight * "
+            "mean(three standardized property MSE losses through frozen g(z))"
+        ),
         "property_targets": "frozen MIC-CNN, HemoPI2, and Sol-RNN predictions",
         "metrics": metrics,
         "reasons": reasons,
     }
     with (output_dir / "update_metadata.json").open("w", encoding="utf-8") as handle:
-        json.dump(metadata, handle, indent=2, ensure_ascii=False)
+        json.dump(
+            _json_safe(metadata),
+            handle,
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
     return VAEUpdateResult(
         accepted=not reasons,
         encoder_path=str(output_encoder),
@@ -1057,11 +1429,8 @@ def update_vae(
 __all__ = [
     "EliteSelectionConfig",
     "EliteSelectionDecision",
-    "ModelComparisonConfig",
-    "ModelComparisonDecision",
     "VAEUpdateConfig",
     "VAEUpdateResult",
-    "compare_vae_models",
     "elite_quality_mask",
     "sample_uniref_replay",
     "select_elite_sequences",

@@ -96,6 +96,33 @@ def test_three_objectives_and_cache(monkeypatch, tmp_path):
     evaluator.close()
 
 
+def test_calibration_properties_use_three_predictors_without_toxicity_filter():
+    toxin = FakeToxin()
+    evaluator = CandidateEvaluator(
+        mic_predictor=FakeMIC(),
+        hemopi2_predictor=FakeHemo(),
+        solrnn_predictor=FakeSol(),
+        toxinpred3_predictor=toxin,
+        constraint_config={},
+    )
+    try:
+        records = evaluator.predict_property_records(
+            ["ACDEFGHIK", "LMNPQRSTV"]
+        )
+    finally:
+        evaluator.close()
+
+    assert toxin.calls == 0
+    assert len(records) == 2
+    assert records[0] == {
+        "broad_activity_score": 2.0,
+        "broad_mic_score": 2.0,
+        "hc50_um": 100.0,
+        "p_soluble": 0.8,
+        "solrnn_in_domain": True,
+    }
+
+
 def test_cache_key_tracks_predictor_artifacts_and_objective_sentinel():
     shared = {
         "hemopi2_predictor": FakeHemo(),

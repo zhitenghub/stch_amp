@@ -187,7 +187,7 @@ fi
 if ((RUN_AUDIT == 1)); then
   run_command python -m amp_iterative_gen.validation.audit_uniref \
     "${PROJECT_DIR}/data/uniref-cropped.csv" \
-    --output "${OUTPUT_ROOT}/data_audit/uniref_quality.json"
+    --output "${OUTPUT_ROOT}/intermediate/data_audit/uniref_quality.json"
 fi
 
 run_command python -m amp_iterative_gen.train \

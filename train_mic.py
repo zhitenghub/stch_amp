@@ -26,7 +26,9 @@ PROJECT_DIR = Path(__file__).resolve().parent
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train one species-conditioned MIC-CNN on the six MIC tables."
+        description=(
+            "Train one species-conditioned CNN on six source Activity tables."
+        )
     )
     parser.add_argument(
         "--config",
@@ -36,11 +38,16 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def regression_metrics(target: np.ndarray, prediction: np.ndarray) -> dict[str, float | int | None]:
+def regression_metrics(
+    target: np.ndarray,
+    prediction: np.ndarray,
+) -> dict[str, float | int | None]:
     target = np.asarray(target, dtype=np.float64).reshape(-1)
     prediction = np.asarray(prediction, dtype=np.float64).reshape(-1)
     if target.shape != prediction.shape:
         raise ValueError("Target and prediction shapes do not match.")
+    if not np.all(np.isfinite(target)) or not np.all(np.isfinite(prediction)):
+        raise ValueError("Target and prediction values must be finite.")
     if target.size == 0:
         return {"n": 0, "mae": None, "rmse": None, "pearson_r": None}
     residual = prediction - target
@@ -56,7 +63,14 @@ def regression_metrics(target: np.ndarray, prediction: np.ndarray) -> dict[str, 
     }
 
 
-def evaluate_split(model, frame: pd.DataFrame, *, max_length: int, species_to_id: dict[str, int], batch_size: int):
+def evaluate_split(
+    model,
+    frame: pd.DataFrame,
+    *,
+    max_length: int,
+    species_to_id: dict[str, int],
+    batch_size: int,
+):
     inputs, targets = encode_mic_frame(
         frame, max_length=max_length, species_to_id=species_to_id
     )
@@ -107,6 +121,10 @@ def main() -> None:
         validation_fraction=float(split_config.get("validation_fraction", 0.1)),
         test_fraction=float(split_config.get("test_fraction", 0.1)),
         seed=int(split_config.get("seed", seed)),
+        similarity_kmer_size=int(split_config.get("similarity_kmer_size", 3)),
+        similarity_jaccard_threshold=float(
+            split_config.get("similarity_jaccard_threshold", 0.5)
+        ),
     )
     for split_name, split_frame in splits.items():
         if split_frame.empty:
@@ -145,6 +163,7 @@ def main() -> None:
             min_delta=float(train_config.get("early_stopping_min_delta", 1e-4)),
             restore_best_weights=True,
         ),
+        keras.callbacks.TerminateOnNaN(),
         keras.callbacks.CSVLogger(str(output_dir / "training_log.csv")),
     ]
     history = model.fit(
@@ -158,7 +177,18 @@ def main() -> None:
         callbacks=callbacks,
         verbose=int(train_config.get("verbose", 1)),
     )
-    model.save(output_dir / "mic_cnn.keras")
+    recorded_history = {
+        name: [float(value) for value in values]
+        for name, values in history.history.items()
+    }
+    if any(
+        not math.isfinite(value)
+        for values in recorded_history.values()
+        for value in values
+    ):
+        raise RuntimeError(
+            "MIC-CNN training produced a non-finite metric; the model was not saved."
+        )
 
     means, standard_deviations = compute_species_statistics(splits["train"], species)
     metrics = {
@@ -171,10 +201,15 @@ def main() -> None:
         )
         for split_name, split_frame in splits.items()
     }
+    model.save(output_dir / "mic_cnn.keras")
     species_statistics = {
         name: {"mean": float(means[index]), "std": float(standard_deviations[index])}
         for index, name in enumerate(species)
     }
+    grouping_metadata = dict(
+        splits["train"].attrs.get("similarity_grouping", {})
+    )
+    total_unique_sequences = int(frame["Sequence"].nunique())
     metadata = {
         "model_type": "species_conditioned_mic_cnn",
         "target_column": "Activity",
@@ -191,14 +226,39 @@ def main() -> None:
         "broad_spectrum_aggregation": {
             "mean_weight": float(config.get("aggregation", {}).get("mean_weight", 0.7)),
             "weakest_weight": float(config.get("aggregation", {}).get("weakest_weight", 0.3)),
-            "formula": "score = mean_weight * mean(z_pMIC) + weakest_weight * min(z_pMIC); F1 = -score",
+            "formula": (
+                "score = mean_weight * mean(z_Activity) + weakest_weight * "
+                "min(z_Activity); F1 = -score"
+            ),
         },
         "split": {
-            "method": "exact-sequence grouped random split",
+            "method": "connected amino-acid k-mer Jaccard similarity groups",
             "seed": int(split_config.get("seed", seed)),
+            "similarity_kmer_size": int(
+                split_config.get("similarity_kmer_size", 3)
+            ),
+            "similarity_jaccard_threshold": float(
+                split_config.get("similarity_jaccard_threshold", 0.5)
+            ),
+            **grouping_metadata,
+            "requested_sequence_fractions": {
+                "train": float(split_config.get("train_fraction", 0.8)),
+                "validation": float(
+                    split_config.get("validation_fraction", 0.1)
+                ),
+                "test": float(split_config.get("test_fraction", 0.1)),
+            },
+            "actual_sequence_fractions": {
+                name: float(value["Sequence"].nunique() / total_unique_sequences)
+                for name, value in splits.items()
+            },
             "rows": {name: int(len(value)) for name, value in splits.items()},
             "unique_sequences": {
                 name: int(value["Sequence"].nunique()) for name, value in splits.items()
+            },
+            "similarity_groups": {
+                name: int(value["SimilarityGroup"].nunique())
+                for name, value in splits.items()
             },
         },
         "training": {
@@ -208,18 +268,30 @@ def main() -> None:
             "epochs_completed": int(len(history.history["loss"])),
             "best_validation_loss": float(min(history.history["val_loss"])),
             "loss": "Huber",
-            "species_balancing": "inverse row frequency, normalized to mean one for train and validation",
+            "species_balancing": (
+                "inverse row frequency, normalized to mean one for train and "
+                "validation"
+            ),
         },
         "metrics": metrics,
     }
     with (output_dir / "metadata.json").open("w", encoding="utf-8") as handle:
-        json.dump(metadata, handle, indent=2, ensure_ascii=False)
+        json.dump(
+            metadata,
+            handle,
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
 
     split_manifest = pd.concat(
         [value.assign(Split=name) for name, value in splits.items()], ignore_index=True
     )
     split_manifest.to_csv(output_dir / "split_manifest.csv", index=False)
-    print(f"Loaded {len(frame)} aggregated MIC measurements from {frame['Sequence'].nunique()} peptides.")
+    print(
+        f"Loaded {len(frame)} aggregated Activity measurements from "
+        f"{frame['Sequence'].nunique()} peptides."
+    )
     print(f"Saved MIC-CNN to {output_dir / 'mic_cnn.keras'}")
     print(f"Saved metrics and normalization statistics to {output_dir / 'metadata.json'}")
 
