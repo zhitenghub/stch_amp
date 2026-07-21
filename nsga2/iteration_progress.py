@@ -256,7 +256,7 @@ def assess_iteration_stop(
     current_monitor_target_fraction: float,
     archive_hypervolume_gain: float,
     final_candidate_count: int,
-    vae_promoted: bool,
+    vae_updated: bool,
     previous_stagnant_count: int,
     config: IterationStopConfig | None = None,
 ) -> IterationStopDecision:
@@ -279,8 +279,8 @@ def assess_iteration_stop(
     _require_integer(
         "previous_stagnant_count", previous_stagnant_count, minimum=0
     )
-    if not isinstance(vae_promoted, bool):
-        raise TypeError("vae_promoted must be a bool.")
+    if not isinstance(vae_updated, bool):
+        raise TypeError("vae_updated must be a bool.")
 
     monitor_gain = (
         None
@@ -303,7 +303,6 @@ def assess_iteration_stop(
         monitor_gain is not None
         and not monitor_improved
         and not archive_improved
-        and not vae_promoted
     )
     stagnant_count = int(previous_stagnant_count) + 1 if cycle_stagnant else 0
 
@@ -336,7 +335,7 @@ def assess_iteration_stop(
         "archive_hypervolume_gain": float(archive_hypervolume_gain),
         "monitor_improved": monitor_improved,
         "archive_improved": archive_improved,
-        "vae_promoted": vae_promoted,
+        "vae_updated": vae_updated,
         "cycle_stagnant": cycle_stagnant,
         "stagnant_count": stagnant_count,
         "final_candidate_count": int(final_candidate_count),

@@ -4,7 +4,7 @@ import argparse
 import csv
 import json
 import sys
-from dataclasses import asdict, fields, is_dataclass
+from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -27,6 +27,11 @@ from .reproducibility import set_global_determinism
 from .sequence.fasta_utils import encode_sequences, write_fasta
 from .sequence.sequence_constraints import ConstraintConfig
 from .vae.decoder_utils import sample_decoder
+from .vae.latent_hypervolume import (
+    LatentHypervolumeConfig,
+    load_property_surrogate,
+    optimize_latents,
+)
 from .vae.property_surrogate import (
     PropertyDataset,
     PropertySurrogateConfig,
@@ -35,9 +40,7 @@ from .vae.property_surrogate import (
 )
 from .vae.vae_update import (
     EliteSelectionConfig,
-    ModelComparisonConfig,
     VAEUpdateConfig,
-    compare_vae_models,
     elite_quality_mask,
     sample_uniref_replay,
     select_elite_sequences,
@@ -56,9 +59,11 @@ def _known_kwargs(cls, values: Mapping[str, Any]) -> dict[str, Any]:
 
 def _jsonable(value: Any) -> Any:
     if isinstance(value, np.ndarray):
-        return value.tolist()
+        return _jsonable(value.tolist())
     if isinstance(value, np.generic):
-        return value.item()
+        return _jsonable(value.item())
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
     if is_dataclass(value):
         return _jsonable(asdict(value))
     if isinstance(value, Mapping):
@@ -71,7 +76,13 @@ def _jsonable(value: Any) -> Any:
 def _write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
-        json.dump(_jsonable(value), handle, indent=2, ensure_ascii=False)
+        json.dump(
+            _jsonable(value),
+            handle,
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
 
 
 def _flatten_record(record: Mapping[str, Any]) -> dict[str, object]:
@@ -170,10 +181,10 @@ def _write_scored_batch(
             "unique_count": unique_count,
             "unique_fraction": unique_count / max(len(batch.sequences), 1),
             "target_quality_definition": {
-                "min_broad_mic_score": elite_config.min_broad_mic_score,
+                "min_broad_activity_score": elite_config.min_broad_activity_score,
                 "min_hc50_um": elite_config.min_hc50_um,
                 "min_p_soluble": elite_config.min_p_soluble,
-                "near_mic_margin": elite_config.near_mic_margin,
+                "near_activity_margin": elite_config.near_activity_margin,
                 "near_log10_hc50_margin": elite_config.near_log10_hc50_margin,
                 "near_solubility_margin": elite_config.near_solubility_margin,
             },
@@ -208,7 +219,36 @@ def _load_decoder(
     return decoder
 
 
-def generate_vae_population(
+@dataclass(frozen=True)
+class VAEPopulationResult:
+    """Decoded VAE proposals and latent-search diagnostics."""
+
+    sequences: tuple[str, ...]
+    latent_optimization: dict[str, object]
+    latent_history: tuple[dict[str, object], ...]
+    sampled_latents: np.ndarray | None = None
+    latent_origin_ids: tuple[str, ...] = ()
+    source_decoder_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.sampled_latents is None:
+            if self.latent_origin_ids or self.source_decoder_id is not None:
+                raise ValueError("Latent metadata requires sampled_latents.")
+            return
+        latents = np.asarray(self.sampled_latents, dtype=np.float32).copy()
+        if latents.ndim != 2 or latents.shape[0] != len(self.sequences):
+            raise ValueError("sampled_latents must align with generated sequences.")
+        if not np.all(np.isfinite(latents)):
+            raise ValueError("sampled_latents contain non-finite values.")
+        if len(self.latent_origin_ids) != len(self.sequences):
+            raise ValueError("latent_origin_ids must align with generated sequences.")
+        if not self.source_decoder_id:
+            raise ValueError("source_decoder_id is required with sampled_latents.")
+        latents.setflags(write=False)
+        object.__setattr__(self, "sampled_latents", latents)
+
+
+def _generate_vae_population_result(
     decoder_path: str | Path,
     *,
     encoder_path: str | Path | None = None,
@@ -223,7 +263,9 @@ def generate_vae_population(
     local_scale: float = 0.35,
     max_batches: int = 12,
     seed: int = 2025,
-) -> list[str]:
+    property_surrogate_path: str | Path | None = None,
+    latent_hypervolume_config: LatentHypervolumeConfig | None = None,
+) -> VAEPopulationResult:
     """Generate global and optional elite-centred latent proposals."""
 
     if not 0.0 <= local_fraction <= 1.0:
@@ -237,8 +279,29 @@ def generate_vae_population(
         max_length=max_length,
     )
     rng = np.random.default_rng(seed)
-    unique: dict[str, None] = {}
+    unique: dict[str, tuple[np.ndarray, str]] = {}
+    source_decoder_id = str(Path(decoder_path).resolve())
     batch_size = max(population_size, population_size * oversample_factor)
+    hypervolume_config = (
+        latent_hypervolume_config
+        if latent_hypervolume_config is not None
+        else LatentHypervolumeConfig(enabled=False)
+    )
+    surrogate = None
+    if hypervolume_config.enabled and property_surrogate_path is not None:
+        surrogate = load_property_surrogate(
+            property_surrogate_path,
+            latent_dim=latent_dim,
+        )
+    if not hypervolume_config.enabled:
+        skip_reason: str | None = "disabled"
+    elif property_surrogate_path is None:
+        skip_reason = "no_active_validated_surrogate"
+    else:
+        skip_reason = None
+    batch_summaries: list[dict[str, object]] = []
+    history: list[dict[str, object]] = []
+    decode_batches_attempted = 0
     center_mean: np.ndarray | None = None
     center_std: np.ndarray | None = None
     if latent_center_sequences:
@@ -256,7 +319,7 @@ def generate_vae_population(
         center_std = np.exp(0.5 * np.asarray(log_variance, dtype=np.float32))
         if center_mean.shape[1] != latent_dim:
             raise ValueError("Elite latent centres do not match vae.latent_dim.")
-    for _ in range(max_batches):
+    for batch_index in range(max_batches):
         local_count = (
             int(round(batch_size * local_fraction))
             if center_mean is not None
@@ -277,7 +340,49 @@ def generate_vae_population(
             )
         z = np.concatenate(latent_parts, axis=0)
         rng.shuffle(z, axis=0)
-        lengths = rng.integers(min_length, max_length + 1, size=batch_size, dtype=np.int32)
+        origin_ids = tuple(
+            f"{source_decoder_id}:seed={seed}:batch={batch_index}:row={row}"
+            for row in range(len(z))
+        )
+        if surrogate is not None:
+            optimization = optimize_latents(
+                surrogate,
+                z,
+                hypervolume_config,
+                seed=int(hypervolume_config.seed + seed + batch_index),
+            )
+            z = optimization.latents
+            batch_summaries.append(
+                {
+                    "batch": batch_index,
+                    "applied": optimization.applied,
+                    "reason": optimization.reason,
+                    "initial_approximate_hypervolume": (
+                        optimization.initial_hypervolume
+                    ),
+                    "final_approximate_hypervolume": (
+                        optimization.final_hypervolume
+                    ),
+                    "mean_rms_displacement": (
+                        optimization.mean_rms_displacement
+                    ),
+                    "max_rms_displacement": optimization.max_rms_displacement,
+                    "effective_seed": optimization.effective_seed,
+                }
+            )
+            history.extend(
+                {
+                    "batch": batch_index,
+                    **asdict(step),
+                }
+                for step in optimization.history
+            )
+        lengths = rng.integers(
+            min_length,
+            max_length + 1,
+            size=batch_size,
+            dtype=np.int32,
+        )
         sequences = sample_decoder(
             decoder,
             z,
@@ -285,12 +390,161 @@ def generate_vae_population(
             temperature=temperature,
             seed=int(rng.integers(0, 2**31 - 1)),
         )
-        unique.update((sequence, None) for sequence in sequences if sequence)
+        if len(sequences) != len(z):
+            raise RuntimeError("The VAE decoder returned a misaligned sequence batch.")
+        decode_batches_attempted += 1
+        for row, sequence in enumerate(sequences):
+            if sequence:
+                unique.setdefault(sequence, (z[row].copy(), origin_ids[row]))
         if len(unique) >= batch_size:
             break
     if not unique:
         raise RuntimeError("The VAE decoder did not produce any non-empty sequence.")
-    return list(unique)[:batch_size]
+    initial_hypervolumes = [
+        float(batch["initial_approximate_hypervolume"])
+        for batch in batch_summaries
+    ]
+    final_hypervolumes = [
+        float(batch["final_approximate_hypervolume"])
+        for batch in batch_summaries
+    ]
+    optimized_batches = sum(bool(batch["applied"]) for batch in batch_summaries)
+    if surrogate is not None and optimized_batches == 0:
+        skip_reason = "no_batch_improved"
+    latent_optimization: dict[str, object] = {
+        "enabled": hypervolume_config.enabled,
+        "applied": optimized_batches > 0,
+        "skip_reason": skip_reason,
+        "surrogate_path": (
+            None
+            if property_surrogate_path is None
+            else str(Path(property_surrogate_path))
+        ),
+        "batches_attempted": len(batch_summaries),
+        "batches_optimized": optimized_batches,
+        "decode_batches_attempted": decode_batches_attempted,
+        "direction_samples": hypervolume_config.direction_samples,
+        "configured_steps": hypervolume_config.steps,
+        "reference_point": list(hypervolume_config.reference_point),
+        "mean_initial_approximate_hypervolume": (
+            None
+            if not initial_hypervolumes
+            else float(np.mean(initial_hypervolumes))
+        ),
+        "mean_final_approximate_hypervolume": (
+            None
+            if not final_hypervolumes
+            else float(np.mean(final_hypervolumes))
+        ),
+        "mean_rms_displacement": (
+            0.0
+            if not batch_summaries
+            else float(
+                np.mean(
+                    [float(batch["mean_rms_displacement"]) for batch in batch_summaries]
+                )
+            )
+        ),
+        "max_rms_displacement": (
+            0.0
+            if not batch_summaries
+            else max(
+                float(batch["max_rms_displacement"])
+                for batch in batch_summaries
+            )
+        ),
+        "batches": batch_summaries,
+    }
+    selected_sequences = tuple(list(unique)[:batch_size])
+    selected_latents = np.stack(
+        [unique[sequence][0] for sequence in selected_sequences]
+    ).astype(np.float32, copy=False)
+    selected_origins = tuple(
+        unique[sequence][1] for sequence in selected_sequences
+    )
+    return VAEPopulationResult(
+        sequences=selected_sequences,
+        latent_optimization=latent_optimization,
+        latent_history=tuple(history),
+        sampled_latents=selected_latents,
+        latent_origin_ids=selected_origins,
+        source_decoder_id=source_decoder_id,
+    )
+
+
+def generate_vae_population(
+    decoder_path: str | Path,
+    *,
+    encoder_path: str | Path | None = None,
+    latent_center_sequences: Sequence[str] = (),
+    latent_dim: int,
+    population_size: int,
+    min_length: int,
+    max_length: int,
+    temperature: float,
+    oversample_factor: int = 3,
+    local_fraction: float = 0.70,
+    local_scale: float = 0.35,
+    max_batches: int = 12,
+    seed: int = 2025,
+) -> list[str]:
+    """Generate VAE proposals without directional latent optimization."""
+
+    result = _generate_vae_population_result(
+        decoder_path,
+        encoder_path=encoder_path,
+        latent_center_sequences=latent_center_sequences,
+        latent_dim=latent_dim,
+        population_size=population_size,
+        min_length=min_length,
+        max_length=max_length,
+        temperature=temperature,
+        oversample_factor=oversample_factor,
+        local_fraction=local_fraction,
+        local_scale=local_scale,
+        max_batches=max_batches,
+        seed=seed,
+    )
+    return list(result.sequences)
+
+
+def generate_directional_vae_population(
+    decoder_path: str | Path,
+    *,
+    encoder_path: str | Path | None = None,
+    latent_center_sequences: Sequence[str] = (),
+    latent_dim: int,
+    population_size: int,
+    min_length: int,
+    max_length: int,
+    temperature: float,
+    property_surrogate_path: str | Path | None,
+    latent_hypervolume_config: LatentHypervolumeConfig,
+    oversample_factor: int = 3,
+    local_fraction: float = 0.70,
+    local_scale: float = 0.35,
+    max_batches: int = 12,
+    seed: int = 2025,
+) -> VAEPopulationResult:
+    """Generate proposals after optional directional optimization of one z batch."""
+
+    return _generate_vae_population_result(
+        decoder_path,
+        encoder_path=encoder_path,
+        latent_center_sequences=latent_center_sequences,
+        latent_dim=latent_dim,
+        population_size=population_size,
+        min_length=min_length,
+        max_length=max_length,
+        temperature=temperature,
+        oversample_factor=oversample_factor,
+        local_fraction=local_fraction,
+        local_scale=local_scale,
+        max_batches=max_batches,
+        seed=seed,
+        property_surrogate_path=property_surrogate_path,
+        latent_hypervolume_config=latent_hypervolume_config,
+    )
 
 
 def generate_fixed_vae_samples(
@@ -329,61 +583,6 @@ def generate_fixed_vae_samples(
     if len(sequences) != sample_count:
         raise RuntimeError("The VAE decoder returned an incomplete fixed sample.")
     return sequences
-
-
-def generate_paired_vae_samples(
-    reference_decoder_path: str | Path,
-    candidate_decoder_path: str | Path,
-    *,
-    latent_dim: int,
-    sample_count: int,
-    min_length: int,
-    max_length: int,
-    temperature: float,
-    seed: int,
-) -> tuple[list[str], list[str]]:
-    """Sample two decoders under identical latent and token-level randomness."""
-
-    if sample_count < 1:
-        raise ValueError("sample_count must be positive.")
-    if min_length < 1 or max_length < min_length:
-        raise ValueError("Invalid paired-sampling length range.")
-    reference_decoder = _load_decoder(
-        reference_decoder_path,
-        latent_dim=latent_dim,
-        max_length=max_length,
-        label="reference decoder",
-    )
-    candidate_decoder = _load_decoder(
-        candidate_decoder_path,
-        latent_dim=latent_dim,
-        max_length=max_length,
-        label="candidate decoder",
-    )
-
-    rng = np.random.default_rng(seed)
-    z = rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
-    lengths = rng.integers(
-        min_length, max_length + 1, size=sample_count, dtype=np.int32
-    )
-    token_seed = int(rng.integers(0, 2**31 - 1))
-    reference_sequences = sample_decoder(
-        reference_decoder,
-        z,
-        lengths,
-        temperature=temperature,
-        seed=token_seed,
-    )
-    candidate_sequences = sample_decoder(
-        candidate_decoder,
-        z,
-        lengths,
-        temperature=temperature,
-        seed=token_seed,
-    )
-    if len(reference_sequences) != sample_count or len(candidate_sequences) != sample_count:
-        raise RuntimeError("A VAE decoder returned an incomplete paired sample.")
-    return reference_sequences, candidate_sequences
 
 
 def _construct_predictors(config: Mapping[str, Any], base_dir: Path):
@@ -509,10 +708,64 @@ def _write_property_dataset(path: Path, dataset: PropertyDataset) -> None:
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(
-            ["sequence", "broad_mic_score", "log10_hc50", "p_soluble"]
+            ["sequence", "broad_activity_score", "log10_hc50", "p_soluble"]
         )
         for sequence, values in zip(dataset.sequences, dataset.values):
             writer.writerow([sequence, *[float(value) for value in values]])
+
+
+def _write_property_dataset_npz(path: Path, dataset: PropertyDataset) -> None:
+    """Persist labels and optional generation latents without pickle objects."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    latent_width = (
+        0 if dataset.sampled_latents is None else dataset.sampled_latents.shape[1]
+    )
+    latents = (
+        np.empty((len(dataset.sequences), latent_width), dtype=np.float32)
+        if dataset.sampled_latents is None
+        else dataset.sampled_latents
+    )
+    np.savez_compressed(
+        path,
+        sequences=np.asarray(dataset.sequences, dtype=str),
+        properties=dataset.values,
+        property_names=np.asarray(
+            ["broad_activity_score", "log10_hc50", "p_soluble"],
+            dtype=str,
+        ),
+        sampled_latents=latents,
+        sampled_latent_mask=dataset.sampled_latent_mask,
+        latent_origin_ids=np.asarray(
+            [value or "" for value in dataset.latent_origin_ids],
+            dtype=str,
+        ),
+        source_decoder_ids=np.asarray(
+            [value or "" for value in dataset.source_decoder_ids],
+            dtype=str,
+        ),
+    )
+
+
+def _write_latent_history(
+    path: Path,
+    history: Sequence[Mapping[str, object]],
+) -> None:
+    """Persist the step-by-step latent hypervolume trajectory."""
+
+    fieldnames = [
+        "batch",
+        "step",
+        "loss",
+        "approximate_hypervolume",
+        "mean_rms_displacement",
+        "max_rms_displacement",
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(history)
 
 
 def run_pipeline(config_path: str | Path) -> dict[str, object]:
@@ -589,12 +842,6 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             config.get("elite_selection", {}),
         )
     )
-    comparison_config = ModelComparisonConfig(
-        **_known_kwargs(
-            ModelComparisonConfig,
-            config.get("model_comparison", {}),
-        )
-    )
     update_config = VAEUpdateConfig(
         **_known_kwargs(VAEUpdateConfig, config.get("vae_update", {}))
     )
@@ -602,6 +849,14 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         **_known_kwargs(
             PropertySurrogateConfig,
             config.get("property_surrogate", {}),
+        )
+    )
+    hypervolume_values = config.get("latent_hypervolume")
+    hypervolume_config = (
+        LatentHypervolumeConfig(enabled=False)
+        if hypervolume_values is None
+        else LatentHypervolumeConfig(
+            **_known_kwargs(LatentHypervolumeConfig, hypervolume_values)
         )
     )
     replay_pool: list[str] | None = None
@@ -660,7 +915,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             fixed_metrics["seed"] = stopping_config.monitor_seed
             _write_json(cycle_dir / "vae_fixed_metrics.json", fixed_metrics)
 
-            initial = generate_vae_population(
+            proposal_generation = generate_directional_vae_population(
                 current_decoder,
                 encoder_path=current_encoder,
                 latent_center_sequences=latent_center_sequences,
@@ -673,6 +928,28 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 local_fraction=float(vae_config.get("local_fraction", 0.70)),
                 local_scale=float(vae_config.get("local_scale", 0.35)),
                 seed=seed,
+                property_surrogate_path=(
+                    current_surrogate if cycle > 0 else None
+                ),
+                latent_hypervolume_config=hypervolume_config,
+            )
+            initial = list(proposal_generation.sequences)
+            latent_optimization = dict(proposal_generation.latent_optimization)
+            if (
+                cycle == 0
+                and hypervolume_config.enabled
+                and not latent_optimization["applied"]
+            ):
+                latent_optimization["skip_reason"] = (
+                    "initial_cycle_collects_surrogate_training_data"
+                )
+            _write_json(
+                cycle_dir / "latent_hypervolume.json",
+                latent_optimization,
+            )
+            _write_latent_history(
+                cycle_dir / "latent_hypervolume_history.csv",
+                proposal_generation.latent_history,
             )
             _write_json(
                 cycle_dir / "latent_sampling.json",
@@ -689,6 +966,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                         else 0.0
                     ),
                     "local_scale": float(vae_config.get("local_scale", 0.35)),
+                    "hypervolume_optimization_applied": bool(
+                        latent_optimization["applied"]
+                    ),
                 },
             )
             write_fasta(
@@ -699,13 +979,20 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 cycle_dir / "vae_proposals.fasta",
             )
             proposal_batch = evaluator.evaluate(initial)
+            if tuple(proposal_batch.sequences) != proposal_generation.sequences:
+                raise RuntimeError(
+                    "Proposal evaluation changed sequence order; latent pairs are unsafe."
+                )
             proposal_metrics = _write_scored_batch(
                 cycle_dir / "vae_proposals_scored.csv",
                 proposal_batch,
                 elite_config,
             )
             proposal_metrics["measurement_scope"] = (
-                "unique_raw_sequences_in_vae_proposals.fasta_before_nsga2"
+                "unique_vae_proposals_before_nsga2"
+            )
+            proposal_metrics["latent_hypervolume_applied"] = bool(
+                latent_optimization["applied"]
             )
             _write_json(cycle_dir / "vae_proposal_metrics.json", proposal_metrics)
             cycle_nsga_config = NSGA2Config(
@@ -728,6 +1015,13 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 property_dataset_from_records(
                     proposal_batch.sequences,
                     proposal_batch.records,
+                    sampled_latents=proposal_generation.sampled_latents,
+                    latent_origin_ids=(
+                        proposal_generation.latent_origin_ids
+                        if proposal_generation.sampled_latents is not None
+                        else None
+                    ),
+                    source_decoder_id=proposal_generation.source_decoder_id,
                 ),
                 property_dataset_from_records(
                     result.evaluated_sequences,
@@ -740,6 +1034,10 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             )
             _write_property_dataset(
                 cycle_dir / "property_surrogate_training_data.csv",
+                property_dataset,
+            )
+            _write_property_dataset_npz(
+                cycle_dir / "property_surrogate_training_data.npz",
                 property_dataset,
             )
             previous_archive = candidate_archive
@@ -795,7 +1093,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 cycle_dir / "vae_update_elites.fasta",
             )
 
-            promoted = False
+            vae_updated = False
             update_result: dict[str, object] | None = None
             completed_cycles = cycle + 1
             update_requested = bool(
@@ -825,96 +1123,23 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     config=update_config,
                     surrogate_config=surrogate_config,
                     existing_surrogate_path=current_surrogate,
+                    property_prediction_function=(
+                        evaluator.predict_property_records
+                    ),
                 )
                 update_result = _jsonable(candidate)
-                update_result["candidate_checks_passed"] = bool(candidate.accepted)
-                update_result["candidate_check_reasons"] = list(candidate.reasons)
-                update_result["official_model_comparison"] = None
-                update_result["accepted"] = False
-                update_result["promoted"] = False
-                _write_json(cycle_dir / "vae_update_result.json", update_result)
+                update_result["adopted_for_next_cycle"] = bool(candidate.accepted)
                 if candidate.accepted:
-                    comparison_dir = cycle_dir / "vae_model_comparison"
-                    reference_sequences, candidate_sequences = (
-                        generate_paired_vae_samples(
-                            current_decoder,
-                            candidate.decoder_path,
-                            latent_dim=int(vae_config["latent_dim"]),
-                            sample_count=comparison_config.sample_count,
-                            min_length=constraint_config.min_length,
-                            max_length=constraint_config.max_length,
-                            temperature=float(vae_config.get("temperature", 0.85)),
-                            seed=comparison_config.seed,
-                        )
-                    )
-                    write_fasta(
-                        (
-                            (f"paired_{index + 1:05d}", sequence)
-                            for index, sequence in enumerate(reference_sequences)
-                        ),
-                        comparison_dir / "reference_samples.fasta",
-                    )
-                    write_fasta(
-                        (
-                            (f"paired_{index + 1:05d}", sequence)
-                            for index, sequence in enumerate(candidate_sequences)
-                        ),
-                        comparison_dir / "candidate_samples.fasta",
-                    )
-                    reference_batch = evaluator.evaluate(reference_sequences)
-                    candidate_batch = evaluator.evaluate(candidate_sequences)
-                    reference_metrics = _write_scored_batch(
-                        comparison_dir / "reference_scores.csv",
-                        reference_batch,
-                        elite_config,
-                    )
-                    candidate_metrics = _write_scored_batch(
-                        comparison_dir / "candidate_scores.csv",
-                        candidate_batch,
-                        elite_config,
-                    )
-                    comparison = compare_vae_models(
-                        reference_batch.objectives,
-                        reference_batch.feasible,
-                        candidate_batch.objectives,
-                        candidate_batch.feasible,
-                        old_sequences=reference_sequences,
-                        new_sequences=candidate_sequences,
-                        known_elites=elite_sequences,
-                        config=comparison_config,
-                        elite_config=elite_config,
-                    )
-                    comparison_record = _jsonable(comparison)
-                    comparison_record["sampling"] = {
-                        "paired": True,
-                        "sample_count": comparison_config.sample_count,
-                        "seed": comparison_config.seed,
-                        "latent_vectors_shared": True,
-                        "lengths_shared": True,
-                        "token_sampling_seed_shared": True,
-                        "duplicates_retained": True,
-                    }
-                    comparison_record["reference_summary"] = reference_metrics
-                    comparison_record["candidate_summary"] = candidate_metrics
-                    _write_json(
-                        comparison_dir / "comparison.json",
-                        comparison_record,
-                    )
-                    update_result["official_model_comparison"] = comparison_record
-                    update_result["reasons"] = list(comparison.reasons)
-                    if comparison.accepted:
-                        current_encoder = Path(candidate.encoder_path)
-                        current_decoder = Path(candidate.decoder_path)
-                        current_surrogate = Path(candidate.surrogate_path)
-                        latent_center_sequences = elite_sequences
-                        promoted = True
-                update_result["accepted"] = promoted
-                update_result["promoted"] = promoted
+                    current_encoder = Path(candidate.encoder_path)
+                    current_decoder = Path(candidate.decoder_path)
+                    current_surrogate = Path(candidate.surrogate_path)
+                    latent_center_sequences = elite_sequences
+                    vae_updated = True
                 _write_json(cycle_dir / "vae_update_result.json", update_result)
             elif update_requested and not enough_property_data:
                 update_result = {
                     "accepted": False,
-                    "promoted": False,
+                    "adopted_for_next_cycle": False,
                     "skipped": True,
                     "reasons": ["insufficient_property_examples_for_surrogate"],
                     "available_property_examples": len(property_dataset.sequences),
@@ -924,9 +1149,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             elif update_requested:
                 update_result = {
                     "accepted": False,
-                    "promoted": False,
+                    "adopted_for_next_cycle": False,
                     "skipped": True,
-                    "reasons": ["no_later_cycle_available_to_evaluate_updated_vae"],
+                    "reasons": ["no_later_cycle_available_to_use_updated_vae"],
                 }
                 _write_json(cycle_dir / "vae_update_result.json", update_result)
 
@@ -938,7 +1163,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 ),
                 archive_hypervolume_gain=archive_hypervolume_gain,
                 final_candidate_count=len(candidate_archive.sequences),
-                vae_promoted=promoted,
+                vae_updated=vae_updated,
                 previous_stagnant_count=stagnant_count,
                 config=stopping_config,
             )
@@ -950,6 +1175,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 "evaluated_unique_sequences": result.evaluation_count,
                 "vae_proposal_count": len(initial),
                 "vae_proposal_metrics": proposal_metrics,
+                "latent_hypervolume": latent_optimization,
                 "vae_fixed_metrics": fixed_metrics,
                 "pareto_size": len(result.pareto_sequences),
                 "cross_cycle_final_candidate_count": len(
@@ -960,12 +1186,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 "elite_selection_accepted": bool(elite_selection["accepted"]),
                 "property_surrogate_examples": len(property_dataset.sequences),
                 "vae_update_allowed": update_allowed,
-                "vae_model_comparison_accepted": bool(
-                    update_result
-                    and update_result.get("official_model_comparison")
-                    and update_result["official_model_comparison"].get("accepted")
-                ),
-                "vae_promoted": promoted,
+                "vae_updated": vae_updated,
                 "active_encoder_after_cycle": str(current_encoder),
                 "active_decoder_after_cycle": str(current_decoder),
                 "active_property_surrogate_after_cycle": (
@@ -983,7 +1204,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             print(
                 f"cycle={cycle:03d} generations={result.generations_completed} "
                 f"final_candidates={len(candidate_archive.sequences)} "
-                f"vae_updated={promoted} stagnant={stagnant_count}"
+                f"vae_updated={vae_updated} stagnant={stagnant_count}"
             )
             if stop_decision.should_stop:
                 stop_reason = stop_decision.reason
@@ -1012,8 +1233,8 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         "reproducibility": {
             "nsga_seed": int(nsga_config.seed),
             "vae_update_seed": int(update_config.seed),
-            "vae_model_comparison_seed": int(comparison_config.seed),
             "property_surrogate_seed": int(surrogate_config.seed),
+            "latent_hypervolume_seed": int(hypervolume_config.seed),
             "fixed_monitor_seed": int(stopping_config.monitor_seed),
             "tensorflow_deterministic_ops": True,
         },
@@ -1045,8 +1266,9 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "VAEPopulationResult",
+    "generate_directional_vae_population",
     "generate_fixed_vae_samples",
-    "generate_paired_vae_samples",
     "generate_vae_population",
     "run_pipeline",
 ]

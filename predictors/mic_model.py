@@ -20,6 +20,7 @@ except ModuleNotFoundError:  # Data preparation remains usable without TensorFlo
     layers = None
 
 from ..sequence.fasta_utils import AMINO_ACIDS, encode_sequences, normalize_sequence
+from ..sequence.similarity_groups import kmer_jaccard_groups
 
 
 DEFAULT_SPECIES = ("EC", "EF", "ES", "KP", "PA", "SA")
@@ -80,7 +81,7 @@ def load_mic_dataset(
     max_length: int | None = None,
     drop_invalid: bool = False,
 ) -> pd.DataFrame:
-    """Load and median-aggregate the six species-specific MIC tables.
+    """Load and median-aggregate the six species-specific Activity tables.
 
     The returned ``Activity`` is kept on the scale present in the source files.
     A duplicate experimental pair ``(Sequence, Species)`` is reduced to its median,
@@ -93,7 +94,7 @@ def load_mic_dataset(
     for species_id in species:
         csv_path = data_dir / f"{species_id}.csv"
         if not csv_path.is_file():
-            raise FileNotFoundError(f"MIC dataset was not found: {csv_path}")
+            raise FileNotFoundError(f"Activity dataset was not found: {csv_path}")
         frame = pd.read_csv(csv_path)
         required = {"Sequence", "Activity"}
         missing = required.difference(frame.columns)
@@ -123,12 +124,12 @@ def load_mic_dataset(
     if invalid_rows and not drop_invalid:
         details = ", ".join(invalid_rows)
         raise ValueError(
-            "Invalid MIC rows were found (non-canonical sequence, non-finite Activity, "
+            "Invalid Activity rows were found (non-canonical sequence, non-finite Activity, "
             f"or length outside [{min_length}, {max_length}]): {details}. Set "
             "drop_invalid=True to remove them explicitly."
         )
     if not frames:
-        raise RuntimeError("No valid MIC records were loaded.")
+        raise RuntimeError("No valid Activity records were loaded.")
 
     combined = pd.concat(frames, ignore_index=True)
     aggregated = (
@@ -148,8 +149,10 @@ def grouped_sequence_split(
     validation_fraction: float = 0.1,
     test_fraction: float = 0.1,
     seed: int = 17,
+    similarity_kmer_size: int = 3,
+    similarity_jaccard_threshold: float = 0.5,
 ) -> dict[str, pd.DataFrame]:
-    """Split by unique sequence, keeping every species measurement in one split."""
+    """Split whole sequence-similarity components without cross-split leakage."""
 
     fractions = np.asarray(
         [train_fraction, validation_fraction, test_fraction], dtype=np.float64
@@ -159,32 +162,79 @@ def grouped_sequence_split(
     sequences = np.asarray(sorted(frame["Sequence"].astype(str).unique()), dtype=object)
     if len(sequences) < 3:
         raise ValueError("At least three unique sequences are needed for a grouped split.")
+    grouping = kmer_jaccard_groups(
+        sequences,
+        kmer_size=similarity_kmer_size,
+        jaccard_threshold=similarity_jaccard_threshold,
+    )
+    if grouping.group_count < 3:
+        raise ValueError(
+            "Sequence similarities form fewer than three groups; a three-way split "
+            "cannot be created without leakage."
+        )
 
-    rng = np.random.default_rng(seed)
-    rng.shuffle(sequences)
-    validation_count = max(1, int(round(len(sequences) * validation_fraction)))
-    test_count = max(1, int(round(len(sequences) * test_fraction)))
-    train_count = len(sequences) - validation_count - test_count
-    if train_count < 1:
-        raise ValueError("Split fractions leave no sequence group for training.")
+    split_names = ("train", "validation", "test")
+    targets = fractions * len(sequences)
+    group_ids, group_sizes = np.unique(grouping.labels, return_counts=True)
+    sequence_to_group = dict(zip(sequences.tolist(), grouping.labels.tolist()))
+    observed_species = set(frame["Species"].astype(str))
+    assigned_base = frame.copy()
+    assigned_base["SimilarityGroup"] = assigned_base["Sequence"].map(
+        sequence_to_group
+    )
+    species_group_counts = assigned_base.groupby("Species")[
+        "SimilarityGroup"
+    ].nunique()
+    insufficient_species = sorted(
+        str(species)
+        for species, count in species_group_counts.items()
+        if int(count) < 3
+    )
+    if insufficient_species:
+        raise ValueError(
+            "Every species must occur in at least three similarity groups; "
+            f"insufficient species: {insufficient_species}."
+        )
+    for attempt in range(64):
+        rng = np.random.default_rng(seed + attempt)
+        tie_breakers = rng.random(len(group_ids))
+        order = sorted(
+            range(len(group_ids)),
+            key=lambda index: (-int(group_sizes[index]), float(tie_breakers[index])),
+        )
+        assigned_sizes = np.zeros(3, dtype=np.float64)
+        group_to_split: dict[int, str] = {}
+        for group_index in order:
+            deficits = (targets - assigned_sizes) / targets
+            best = np.flatnonzero(np.isclose(deficits, deficits.max()))
+            split_index = int(rng.choice(best))
+            group_id = int(group_ids[group_index])
+            group_to_split[group_id] = split_names[split_index]
+            assigned_sizes[split_index] += int(group_sizes[group_index])
 
-    sequence_to_split: dict[str, str] = {}
-    boundaries = (train_count, train_count + validation_count)
-    for sequence in sequences[: boundaries[0]]:
-        sequence_to_split[str(sequence)] = "train"
-    for sequence in sequences[boundaries[0] : boundaries[1]]:
-        sequence_to_split[str(sequence)] = "validation"
-    for sequence in sequences[boundaries[1] :]:
-        sequence_to_split[str(sequence)] = "test"
-
-    assigned = frame.copy()
-    assigned["Split"] = assigned["Sequence"].map(sequence_to_split)
-    if assigned["Split"].isna().any():
-        raise RuntimeError("Internal error: at least one sequence was not assigned to a split.")
-    return {
-        name: assigned.loc[assigned["Split"] == name].reset_index(drop=True)
-        for name in ("train", "validation", "test")
-    }
+        assigned = assigned_base.copy()
+        assigned["Split"] = assigned["SimilarityGroup"].map(group_to_split)
+        splits = {
+            name: assigned.loc[assigned["Split"] == name].reset_index(drop=True)
+            for name in split_names
+        }
+        if any(split.empty for split in splits.values()):
+            continue
+        if all(
+            set(split["Species"].astype(str)) == observed_species
+            for split in splits.values()
+        ):
+            metadata = {
+                "group_count": grouping.group_count,
+                "max_group_size": grouping.max_group_size,
+                "candidate_pairs": grouping.candidate_pairs,
+            }
+            for split in splits.values():
+                split.attrs["similarity_grouping"] = metadata
+            return splits
+    raise ValueError(
+        "Could not create similarity-group splits containing every observed species."
+    )
 
 
 def species_sample_weights(
@@ -218,7 +268,8 @@ def encode_mic_frame(
     too_long = frame.loc[frame["Sequence"].str.len() > max_length, "Sequence"]
     if not too_long.empty:
         raise ValueError(
-            f"Found {len(too_long)} MIC sequences longer than model max_length={max_length}."
+            f"Found {len(too_long)} Activity-table sequences longer than "
+            f"model max_length={max_length}."
         )
     tokens = encode_sequences(frame["Sequence"].tolist(), max_length=max_length)
     species_ids = frame["Species"].map(species_to_id).to_numpy(dtype=np.int32)
@@ -239,7 +290,7 @@ def build_species_conditioned_mic_cnn(
 ):
     """Build a shared sequence CNN conditioned on one species ID.
 
-    One pair ``(peptide, species_id)`` produces exactly one scalar pMIC/Activity.
+    One pair ``(peptide, species_id)`` produces one source-scale Activity value.
     Multiple convolution widths capture short motifs without creating six separate
     species heads.
     """
@@ -326,7 +377,7 @@ def aggregate_broad_spectrum(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Standardize species predictions and calculate the broad-spectrum objective.
 
-    Larger Activity/pMIC values represent stronger predicted activity. The weakest
+    Larger source Activity values represent stronger predicted activity. The weakest
     component is therefore the minimum species z-score. NSGA-II minimizes
     ``F1 = -broad_spectrum_score``.
     """
@@ -337,9 +388,9 @@ def aggregate_broad_spectrum(
     means = np.asarray(species_means, dtype=np.float64)
     scales = np.asarray(species_standard_deviations, dtype=np.float64)
     if matrix.shape[1] != len(means) or len(means) != len(scales):
-        raise ValueError("Species statistics do not match the pMIC matrix width.")
+        raise ValueError("Species statistics do not match the Activity matrix width.")
     if np.any(~np.isfinite(matrix)) or np.any(~np.isfinite(means)):
-        raise ValueError("pMIC predictions and statistics must be finite.")
+        raise ValueError("Activity predictions and statistics must be finite.")
     if np.any(~np.isfinite(scales)) or np.any(scales <= 0.0):
         raise ValueError("Species standard deviations must be finite and positive.")
     if not math.isclose(mean_weight + weakest_weight, 1.0, rel_tol=0.0, abs_tol=1e-8):

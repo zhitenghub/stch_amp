@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import blake2b
 import json
+import math
 from pathlib import Path
-
-import numpy as np
 
 from .config_io import load_config, resolve_path
 from .reproducibility import set_global_determinism
@@ -16,6 +16,42 @@ from .sequence.fasta_utils import (
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
+
+
+def exact_sequence_group_split(
+    sequences: list[str],
+    *,
+    validation_fraction: float,
+    seed: int,
+) -> tuple[list[str], list[str]]:
+    """Assign exact duplicates together using a stable sequence hash."""
+
+    if not 0.0 < validation_fraction < 1.0:
+        raise ValueError("training.validation_fraction must be in (0, 1).")
+    if not sequences or not any(sequence != sequences[0] for sequence in sequences[1:]):
+        raise ValueError("At least two distinct sequences are required for validation.")
+
+    denominator = float(2**64)
+
+    def score(sequence: str) -> float:
+        payload = f"{seed}\0{sequence}".encode("utf-8")
+        digest = blake2b(payload, digest_size=8).digest()
+        return int.from_bytes(digest, "big") / denominator
+
+    training: list[str] = []
+    validation: list[str] = []
+    for sequence in sequences:
+        destination = validation if score(sequence) < validation_fraction else training
+        destination.append(sequence)
+    if not validation:
+        selected = min(sequences, key=score)
+        validation = [sequence for sequence in sequences if sequence == selected]
+        training = [sequence for sequence in sequences if sequence != selected]
+    elif not training:
+        selected = max(sequences, key=score)
+        training = [sequence for sequence in sequences if sequence == selected]
+        validation = [sequence for sequence in sequences if sequence != selected]
+    return training, validation
 
 
 def parse_args() -> argparse.Namespace:
@@ -68,14 +104,14 @@ def main() -> None:
     if not sequences:
         raise RuntimeError("No training sequences were loaded.")
 
-    rng = np.random.default_rng(seed)
-    rng.shuffle(sequences)
-    tokens = encode_sequences(sequences, max_length=max_length)
-
     val_fraction = float(train_config.get("validation_fraction", 0.1))
-    val_count = max(1, int(len(tokens) * val_fraction))
-    val_tokens = tokens[:val_count]
-    train_tokens = tokens[val_count:]
+    train_sequences, validation_sequences = exact_sequence_group_split(
+        sequences,
+        validation_fraction=val_fraction,
+        seed=seed,
+    )
+    train_tokens = encode_sequences(train_sequences, max_length=max_length)
+    val_tokens = encode_sequences(validation_sequences, max_length=max_length)
 
     vae, encoder, decoder = build_sequence_vae(
         max_length=max_length,
@@ -105,6 +141,7 @@ def main() -> None:
             min_delta=early_stopping_min_delta,
             restore_best_weights=True,
         ),
+        keras.callbacks.TerminateOnNaN(),
         keras.callbacks.CSVLogger(str(output_dir / "vae_training_log.csv")),
     ]
 
@@ -118,6 +155,35 @@ def main() -> None:
         verbose=1,
     )
 
+    recorded_losses = {
+        name: [float(value) for value in history.history.get(name, [])]
+        for name in ("loss", "val_loss", "reconstruction_loss", "kl_loss")
+    }
+    if not recorded_losses["loss"] or not recorded_losses["val_loss"]:
+        raise RuntimeError("VAE training did not produce loss and validation loss values.")
+    if any(
+        not math.isfinite(value)
+        for values in recorded_losses.values()
+        for value in values
+    ):
+        raise RuntimeError("VAE training produced a non-finite loss; models were not saved.")
+    restored_validation_metrics = {
+        str(name): float(value)
+        for name, value in vae.evaluate(
+            val_tokens,
+            batch_size=int(train_config["batch_size"]),
+            verbose=0,
+            return_dict=True,
+        ).items()
+    }
+    if any(
+        not math.isfinite(value) for value in restored_validation_metrics.values()
+    ):
+        raise RuntimeError(
+            "The restored VAE checkpoint produced a non-finite validation metric; "
+            "models were not saved."
+        )
+
     encoder.save(output_dir / "encoder.keras")
     decoder.save(output_dir / "decoder.keras")
 
@@ -127,6 +193,11 @@ def main() -> None:
         "strict_standard_amino_acids": strict_standard,
         "max_sequences": max_sequences,
         "num_sequences": len(sequences),
+        "training_sequences": len(train_sequences),
+        "validation_sequences": len(validation_sequences),
+        "validation_split": "stable exact-sequence hash; duplicates remain together",
+        "validation_sequence_overlap": 0,
+        "validation_decoder_latent": "z_mean",
         "max_length": max_length,
         "latent_dim": int(model_config["latent_dim"]),
         "model_type": "small_transformer_vae",
@@ -144,11 +215,14 @@ def main() -> None:
         "epochs_completed": int(len(history.history["loss"])),
         "early_stopping_patience": early_stopping_patience,
         "early_stopping_min_delta": early_stopping_min_delta,
-        "final_loss": float(history.history["loss"][-1]),
-        "final_val_loss": float(history.history["val_loss"][-1]),
+        "last_logged_loss": recorded_losses["loss"][-1],
+        "last_logged_validation_loss": recorded_losses["val_loss"][-1],
+        "best_logged_validation_loss": min(recorded_losses["val_loss"]),
+        "saved_model_validation_loss": restored_validation_metrics["loss"],
+        "restored_validation_metrics": restored_validation_metrics,
     }
     with (output_dir / "vae_metadata.json").open("w", encoding="utf-8") as handle:
-        json.dump(metadata, handle, indent=2)
+        json.dump(metadata, handle, indent=2, allow_nan=False)
 
     print(f"Saved encoder to {output_dir / 'encoder.keras'}")
     print(f"Saved decoder to {output_dir / 'decoder.keras'}")

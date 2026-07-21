@@ -75,7 +75,7 @@ class CandidateEvaluator:
     generator therefore cannot move the scoring coordinate system or thresholds.
     Every objective is expressed for minimization:
 
-    ``F1=-broad_pMIC``, ``F2=-log10(HC50_uM)``, ``F3=1-P(soluble)``.
+    ``F1=-broad_Activity``, ``F2=-log10(HC50_uM)``, ``F3=1-P(soluble)``.
     """
 
     def __init__(
@@ -223,6 +223,7 @@ class CandidateEvaluator:
             record = records[sequence]
             record.update(
                 {
+                    "broad_activity_score": float(broad[index]),
                     "broad_mic_score": float(broad[index]),
                     "F1": float(f1[index]),
                     "hc50_um": float(hc50[index]),
@@ -244,6 +245,64 @@ class CandidateEvaluator:
                 record["constraint_violation"] = float(record["constraint_violation"]) + 1.0
 
         return records
+
+    def predict_property_records(
+        self,
+        sequences: Sequence[str],
+    ) -> tuple[dict[str, object], ...]:
+        """Score all sequences with the three frozen property predictors.
+
+        This method deliberately omits rule and toxicity filtering.  It is used
+        only to label candidate-Decoder calibration pairs for g(z); final
+        candidates still pass through :meth:`evaluate` and all hard filters.
+        """
+
+        normalized = tuple(normalize_sequence(sequence) for sequence in sequences)
+        if not normalized:
+            return ()
+        mic = self.mic_predictor.predict(normalized)
+        broad = np.asarray(
+            _value(mic, "broad_score", "broad_spectrum_score"),
+            dtype=float,
+        )
+        hemo = self.hemopi2_predictor.predict(normalized)
+        hc50 = np.asarray(_value(hemo, "hc50_um"), dtype=float)
+        solubility = self.solrnn_predictor.predict(normalized)
+        p_soluble = np.asarray(_value(solubility, "p_soluble"), dtype=float)
+        sol_in_domain = np.asarray(
+            _value(solubility, "in_domain"),
+            dtype=bool,
+        )
+        expected_shape = (len(normalized),)
+        if any(
+            values.shape != expected_shape
+            for values in (broad, hc50, p_soluble, sol_in_domain)
+        ):
+            raise RuntimeError(
+                "A calibration property predictor returned the wrong batch shape."
+            )
+        if not all(
+            np.all(np.isfinite(values)) for values in (broad, hc50, p_soluble)
+        ):
+            raise RuntimeError(
+                "A calibration property predictor returned a non-finite value."
+            )
+        if np.any(hc50 <= 0.0) or np.any(
+            (p_soluble < 0.0) | (p_soluble > 1.0)
+        ):
+            raise RuntimeError(
+                "A calibration property predictor returned an invalid value."
+            )
+        return tuple(
+            {
+                "broad_activity_score": float(broad[index]),
+                "broad_mic_score": float(broad[index]),
+                "hc50_um": float(hc50[index]),
+                "p_soluble": float(p_soluble[index]),
+                "solrnn_in_domain": bool(sol_in_domain[index]),
+            }
+            for index in range(len(normalized))
+        )
 
     def evaluate(self, sequences: Sequence[str]) -> EvaluationBatch:
         normalized = tuple(normalize_sequence(sequence) for sequence in sequences)
