@@ -21,7 +21,7 @@ class SequenceEvaluator(Protocol):
     def evaluate(
         self, sequences: Sequence[str]
     ) -> tuple[np.ndarray, np.ndarray, Sequence[Any]]:
-        """Return objectives[N,3], constraint_violation[N], and records[N]."""
+        """Return objectives[N,2], constraint_violation[N], and records[N]."""
 
 
 @dataclass(frozen=True)
@@ -73,8 +73,8 @@ class GenerationStats:
     archive_size: int
     evaluations: int
     mean_constraint_violation: float
-    objective_min: tuple[float, float, float]
-    objective_median: tuple[float, float, float]
+    objective_min: tuple[float, float]
+    objective_median: tuple[float, float]
 
 
 @dataclass(frozen=True)
@@ -97,7 +97,7 @@ class NSGA2Result:
     evaluation_count: int
     evaluated_sequences: tuple[str, ...] = ()
     evaluated_objectives: np.ndarray = field(
-        default_factory=lambda: np.empty((0, 3), dtype=np.float64)
+        default_factory=lambda: np.empty((0, 2), dtype=np.float64)
     )
     evaluated_constraint_violation: np.ndarray = field(
         default_factory=lambda: np.empty(0, dtype=np.float64)
@@ -327,12 +327,12 @@ class DiscreteNSGA2:
                 ) from exc
 
         objective_array = np.asarray(objectives, dtype=np.float64)
-        if expected_size == 1 and objective_array.shape == (3,):
-            objective_array = objective_array.reshape(1, 3)
-        if objective_array.shape != (expected_size, 3):
+        if expected_size == 1 and objective_array.shape == (2,):
+            objective_array = objective_array.reshape(1, 2)
+        if objective_array.shape != (expected_size, 2):
             raise ValueError(
                 "Evaluator objectives must have shape "
-                f"({expected_size}, 3), got {objective_array.shape}."
+                f"({expected_size}, 2), got {objective_array.shape}."
             )
         violation_array = np.asarray(violations, dtype=np.float64).reshape(-1)
         if violation_array.shape != (expected_size,):
@@ -354,7 +354,7 @@ class DiscreteNSGA2:
     ) -> tuple[np.ndarray, np.ndarray, tuple[Any, ...]]:
         if not sequences:
             return (
-                np.empty((0, 3), dtype=np.float64),
+                np.empty((0, 2), dtype=np.float64),
                 np.empty(0, dtype=np.float64),
                 (),
             )

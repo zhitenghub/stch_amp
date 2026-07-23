@@ -7,7 +7,7 @@ import numpy as np
 from amp_iterative_gen.nsga2.candidate_evaluator import CandidateEvaluator
 
 
-@dataclass
+@dataclass(frozen=True)
 class FakeConstraint:
     feasible: bool
     violation: float
@@ -15,130 +15,99 @@ class FakeConstraint:
     metrics: dict[str, float]
 
 
-class FakeMIC:
-    def predict(self, sequences):
-        count = len(sequences)
-        pmic = np.tile(np.arange(6, dtype=float), (count, 1))
-        return {
-            "species_order": ("EC", "EF", "ES", "KP", "PA", "SA"),
-            "pMIC_by_species": pmic,
-            "broad_score": np.full(count, 2.0),
-            "F1": np.full(count, -2.0),
-        }
+class FakePropertyPredictor:
+    max_length = 40
 
-
-class SignedFakeMIC(FakeMIC):
-    def __init__(self, version):
-        self.cache_signature = {"model_sha256": version}
-
-
-class FakeHemo:
-    def predict(self, sequences):
-        class Result:
-            pass
-
-        result = Result()
-        result.hc50_um = np.full(len(sequences), 100.0)
-        result.f2 = np.full(len(sequences), -2.0)
-        return result
-
-
-class FakeSol:
-    def predict(self, sequences):
-        return {
-            "p_soluble": np.full(len(sequences), 0.8),
-            "f3": np.full(len(sequences), 0.2),
-            "in_domain": np.ones(len(sequences), dtype=bool),
-        }
-
-
-class FakeToxin:
-    threshold = 0.38
-
-    def __init__(self):
+    def __init__(self, signature: str = "a") -> None:
         self.calls = 0
+        self.cache_signature = {"model": signature}
 
     def predict(self, sequences):
         self.calls += 1
+        count = len(sequences)
+        activity = np.tile(np.arange(6, dtype=float), (count, 1))
+        broad = np.arange(count, dtype=float) + 0.5
+        log_hc50 = np.arange(count, dtype=float) + 2.0
+        return {
+            "species": ("EC", "EF", "ES", "KP", "PA", "SA"),
+            "activity_by_species": activity,
+            "standardized_activity_by_species": activity / 10.0,
+            "broad_activity_score": broad,
+            "log10_hc50": log_hc50,
+            "hc50_um": 10.0**log_hc50,
+            "objectives": np.column_stack((-broad, -log_hc50)),
+        }
 
-        class Result:
-            pass
 
-        result = Result()
-        result.score = np.full(len(sequences), 0.1)
-        result.toxic = np.zeros(len(sequences), dtype=bool)
-        return result
-
-
-def test_three_objectives_and_cache(monkeypatch, tmp_path):
-    def fake_constraint(sequence, config):
-        return FakeConstraint(True, 0.0, (), {"length": len(sequence)})
-
+def test_two_objectives_and_cache(monkeypatch, tmp_path):
     import amp_iterative_gen.sequence.sequence_constraints as constraints
 
-    monkeypatch.setattr(constraints, "evaluate_sequence", fake_constraint)
-    toxin = FakeToxin()
+    monkeypatch.setattr(
+        constraints,
+        "evaluate_sequence",
+        lambda sequence, config: FakeConstraint(
+            True,
+            0.0,
+            (),
+            {"length": len(sequence)},
+        ),
+    )
+    predictor = FakePropertyPredictor()
     evaluator = CandidateEvaluator(
-        mic_predictor=FakeMIC(),
-        hemopi2_predictor=FakeHemo(),
-        solrnn_predictor=FakeSol(),
-        toxinpred3_predictor=toxin,
+        property_predictor=predictor,
         constraint_config={},
         cache_path=tmp_path / "cache.sqlite",
     )
-    first = evaluator.evaluate(["ACDEFGHIKLMNPQRSTVW", "ACDEFGHIKLMNPQRSTVW"])
-    second = evaluator.evaluate(["ACDEFGHIKLMNPQRSTVW"])
-    assert first.objectives.shape == (2, 3)
-    assert np.allclose(first.objectives[0], [-2.0, -2.0, 0.2])
-    assert first.feasible.all()
-    assert second.records[0]["pmic_by_species"]["EC"] == 0.0
-    assert toxin.calls == 1
+    first = evaluator.evaluate(["ACDEFG", "HIKLMN"])
+    second = evaluator.evaluate(["HIKLMN", "ACDEFG"])
     evaluator.close()
 
+    assert first.objectives.shape == (2, 2)
+    assert np.allclose(first.objectives, [[-0.5, -2.0], [-1.5, -3.0]])
+    assert np.all(second.feasible)
+    assert predictor.calls == 1
+    assert first.records[0]["hc50_um"] == 100.0
+    assert first.records[0]["activity_by_species"]["EC"] == 0.0
 
-def test_calibration_properties_use_three_predictors_without_toxicity_filter():
-    toxin = FakeToxin()
+
+def test_invalid_sequence_does_not_reach_property_predictor(monkeypatch):
+    import amp_iterative_gen.sequence.sequence_constraints as constraints
+
+    monkeypatch.setattr(
+        constraints,
+        "evaluate_sequence",
+        lambda sequence, config: FakeConstraint(
+            False,
+            0.5,
+            ("invalid",),
+            {},
+        ),
+    )
+    predictor = FakePropertyPredictor()
     evaluator = CandidateEvaluator(
-        mic_predictor=FakeMIC(),
-        hemopi2_predictor=FakeHemo(),
-        solrnn_predictor=FakeSol(),
-        toxinpred3_predictor=toxin,
+        property_predictor=predictor,
+        constraint_config={},
+    )
+    result = evaluator.evaluate(["AAAA"])
+    evaluator.close()
+
+    assert predictor.calls == 0
+    assert result.objectives.tolist() == [[1000.5, 1000.5]]
+    assert not result.feasible[0]
+
+
+def test_cache_key_tracks_property_model_signature():
+    first = CandidateEvaluator(
+        property_predictor=FakePropertyPredictor("a"),
+        constraint_config={},
+    )
+    second = CandidateEvaluator(
+        property_predictor=FakePropertyPredictor("b"),
         constraint_config={},
     )
     try:
-        records = evaluator.predict_property_records(
-            ["ACDEFGHIK", "LMNPQRSTV"]
-        )
-    finally:
-        evaluator.close()
-
-    assert toxin.calls == 0
-    assert len(records) == 2
-    assert records[0] == {
-        "broad_activity_score": 2.0,
-        "broad_mic_score": 2.0,
-        "hc50_um": 100.0,
-        "p_soluble": 0.8,
-        "solrnn_in_domain": True,
-    }
-
-
-def test_cache_key_tracks_predictor_artifacts_and_objective_sentinel():
-    shared = {
-        "hemopi2_predictor": FakeHemo(),
-        "solrnn_predictor": FakeSol(),
-        "toxinpred3_predictor": FakeToxin(),
-        "constraint_config": {},
-    }
-    first = CandidateEvaluator(mic_predictor=SignedFakeMIC("a"), **shared)
-    second = CandidateEvaluator(mic_predictor=SignedFakeMIC("b"), **shared)
-    third = CandidateEvaluator(
-        mic_predictor=SignedFakeMIC("a"), infeasible_objective=999.0, **shared
-    )
-    try:
         assert first.evaluator_key != second.evaluator_key
-        assert first.evaluator_key != third.evaluator_key
+        assert first.cache_key_payload["objective_count"] == 2
     finally:
         first.close()
         second.close()
-        third.close()

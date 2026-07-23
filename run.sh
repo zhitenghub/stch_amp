@@ -6,7 +6,7 @@ PROJECT_DIR="${SCRIPT_DIR}"
 REPOSITORY_DIR="$(cd -- "${PROJECT_DIR}/.." && pwd)"
 OUTPUTS_DIR="${PROJECT_DIR}/outputs"
 VAE_CONFIG="${PROJECT_DIR}/configs/pretrain_uniref.json"
-MIC_CONFIG="${PROJECT_DIR}/configs/mic_cnn.json"
+PROPERTY_CONFIG="${PROJECT_DIR}/configs/property_model.json"
 SMOKE_CONFIG="${PROJECT_DIR}/configs/smoke.json"
 NSGA_CONFIG="${PROJECT_DIR}/configs/iterative_nsga2.json"
 
@@ -20,7 +20,7 @@ usage() {
   printf '%s\n' \
     "Usage: $0 [--experiment NAME] [--with-tests] [--with-smoke] [--with-audit] [--dry-run]" \
     "" \
-    "Runs Transformer-VAE pretraining, MIC-CNN training and the formal iterative" \
+    "Runs Transformer-VAE pretraining, Activity/HC50 predictor training and the formal" \
     "NSGA-II workflow. Without --experiment, the next experiment_NN is selected."
 }
 
@@ -103,9 +103,17 @@ run_command() {
 
 for required in \
   "${VAE_CONFIG}" \
-  "${MIC_CONFIG}" \
+  "${PROPERTY_CONFIG}" \
   "${NSGA_CONFIG}" \
-  "${PROJECT_DIR}/data/uniref-cropped.csv"; do
+  "${PROJECT_DIR}/data/uniref-cropped.csv" \
+  "${PROJECT_DIR}/data/EC.csv" \
+  "${PROJECT_DIR}/data/EF.csv" \
+  "${PROJECT_DIR}/data/ES.csv" \
+  "${PROJECT_DIR}/data/KP.csv" \
+  "${PROJECT_DIR}/data/PA.csv" \
+  "${PROJECT_DIR}/data/SA.csv" \
+  "${PROJECT_DIR}/external/hemopi2/Dataset/cross_val_dataset.csv" \
+  "${PROJECT_DIR}/external/hemopi2/Dataset/independent_dataset.csv"; do
   if [[ ! -f "${required}" ]]; then
     printf 'Required input is missing: %s\n' "${required}" >&2
     exit 1
@@ -163,10 +171,12 @@ if ((DRY_RUN == 0)); then
     "${OUTPUT_ROOT}/intermediate/reproducibility/conda_packages.json"
   checksum_inputs=(
     configs/pretrain_uniref.json
-    configs/mic_cnn.json
+    configs/property_model.json
     configs/iterative_nsga2.json
     data/uniref-cropped.csv
     data/EC.csv data/EF.csv data/ES.csv data/KP.csv data/PA.csv data/SA.csv
+    external/hemopi2/Dataset/cross_val_dataset.csv
+    external/hemopi2/Dataset/independent_dataset.csv
   )
   if ((RUN_SMOKE == 1)); then
     checksum_inputs+=(configs/smoke.json)
@@ -176,7 +186,7 @@ if ((DRY_RUN == 0)); then
   config_snapshot_dir="${OUTPUT_ROOT}/intermediate/reproducibility/input_configs"
   mkdir -p "${config_snapshot_dir}"
   cp "${VAE_CONFIG}" "${config_snapshot_dir}/pretrain_uniref.json"
-  cp "${MIC_CONFIG}" "${config_snapshot_dir}/mic_cnn.json"
+  cp "${PROPERTY_CONFIG}" "${config_snapshot_dir}/property_model.json"
   cp "${NSGA_CONFIG}" "${config_snapshot_dir}/iterative_nsga2.json"
   if ((RUN_SMOKE == 1)); then
     cp "${SMOKE_CONFIG}" "${config_snapshot_dir}/smoke.json"
@@ -193,8 +203,8 @@ fi
 run_command python -m amp_iterative_gen.train \
   --config "${VAE_CONFIG}"
 
-run_command python -m amp_iterative_gen.train_mic \
-  --config "${MIC_CONFIG}"
+run_command python -m amp_iterative_gen.train_properties \
+  --config "${PROPERTY_CONFIG}"
 
 if ((RUN_SMOKE == 1)); then
   run_command "${PROJECT_DIR}/validation/run_smoke.sh" "${SMOKE_CONFIG}"

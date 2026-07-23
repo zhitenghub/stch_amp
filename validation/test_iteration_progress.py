@@ -19,7 +19,7 @@ def _archive(
 ) -> CandidateArchive:
     return CandidateArchive(
         sequences,
-        np.asarray(objectives, dtype=float).reshape((-1, 3)),
+        np.asarray(objectives, dtype=float).reshape((-1, 2)),
         tuple({"sequence": sequence} for sequence in sequences),
     )
 
@@ -57,56 +57,56 @@ def test_stop_config_has_expected_defaults():
 
 
 def test_archive_merge_deduplicates_and_keeps_only_non_dominated_candidates():
-    initial = _archive(("BBBB",), [[1.0, 1.0, 1.0]])
+    initial = _archive(("BBBB",), [[1.0, 1.0]])
 
     merged = initial.merge(
         ("BBBB", "CCCC", "AAAA"),
         np.asarray(
             [
-                [0.0, 0.0, 0.0],  # Duplicate: the prior archive entry wins.
-                [2.0, 2.0, 2.0],  # Dominated by BBBB.
-                [0.5, 1.5, 0.5],  # Trades off against BBBB.
+                [0.0, 0.0],  # Duplicate: the prior archive entry wins.
+                [2.0, 2.0],  # Dominated by BBBB.
+                [0.5, 1.5],  # Trades off against BBBB.
             ]
         ),
         ("duplicate", "dominated", "tradeoff"),
     )
 
     assert merged.sequences == ("AAAA", "BBBB")
-    assert merged.objectives.tolist() == [[0.5, 1.5, 0.5], [1.0, 1.0, 1.0]]
+    assert merged.objectives.tolist() == [[0.5, 1.5], [1.0, 1.0]]
     assert merged.records == ("tradeoff", {"sequence": "BBBB"})
     assert not merged.objectives.flags.writeable
 
 
-def test_empty_archive_and_empty_merge_have_shape_n_by_three():
+def test_empty_archive_and_empty_merge_have_shape_n_by_two():
     archive = empty_candidate_archive()
 
-    merged = archive.merge((), np.empty((0, 3)), ())
+    merged = archive.merge((), np.empty((0, 2)), ())
 
     assert merged.sequences == ()
-    assert merged.objectives.shape == (0, 3)
+    assert merged.objectives.shape == (0, 2)
     assert merged.records == ()
 
 
 def test_archive_validates_alignment_uniqueness_and_finite_values():
     with pytest.raises(ValueError, match="unique"):
-        _archive(("AAAA", "AAAA"), [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])
+        _archive(("AAAA", "AAAA"), [[0.0, 0.0], [1.0, 1.0]])
     with pytest.raises(ValueError, match="one value"):
-        CandidateArchive(("AAAA",), np.zeros((1, 3)), ())
+        CandidateArchive(("AAAA",), np.zeros((1, 2)), ())
     with pytest.raises(ValueError, match="non-finite"):
-        _archive(("AAAA",), [[np.nan, 0.0, 0.0]])
+        _archive(("AAAA",), [[np.nan, 0.0]])
 
 
 def test_archive_hypervolume_gain_handles_empty_archives():
     empty = CandidateArchive.empty()
-    nonempty = _archive(("AAAA",), [[1.0, 1.0, 1.0]])
+    nonempty = _archive(("AAAA",), [[1.0, 1.0]])
 
     assert relative_archive_hypervolume_gain(empty, empty) == pytest.approx(0.0)
     assert relative_archive_hypervolume_gain(empty, nonempty) == pytest.approx(1.0)
 
 
 def test_archive_hypervolume_uses_shared_normalization_and_detects_improvement():
-    previous = _archive(("OLD",), [[1.0, 1.0, 1.0]])
-    current = _archive(("NEW",), [[0.0, 0.0, 0.0]])
+    previous = _archive(("OLD",), [[1.0, 1.0]])
+    current = _archive(("NEW",), [[0.0, 0.0]])
 
     assert relative_archive_hypervolume_gain(previous, current) > 0.01
     assert relative_archive_hypervolume_gain(previous, previous) == pytest.approx(
@@ -123,6 +123,7 @@ def _decision(
     archive_gain: float = 0.0,
     final_candidate_count: int = 12,
     vae_updated: bool = False,
+    updated_vae_has_been_evaluated: bool = True,
     config: IterationStopConfig | None = None,
 ):
     return assess_iteration_stop(
@@ -132,6 +133,7 @@ def _decision(
         archive_hypervolume_gain=archive_gain,
         final_candidate_count=final_candidate_count,
         vae_updated=vae_updated,
+        updated_vae_has_been_evaluated=updated_vae_has_been_evaluated,
         previous_stagnant_count=previous_stagnant_count,
         config=config,
     )
@@ -172,7 +174,7 @@ def test_measured_improvement_resets_stagnant_count(
     assert not decision.metrics["cycle_stagnant"]
 
 
-def test_vae_update_without_measured_improvement_does_not_reset_stagnation():
+def test_vae_update_does_not_hide_measured_stagnation():
     decision = _decision(
         completed_cycles=4,
         previous_stagnant_count=2,
@@ -182,6 +184,19 @@ def test_vae_update_without_measured_improvement_does_not_reset_stagnation():
     assert decision.should_stop
     assert decision.stagnant_count == 3
     assert decision.metrics["vae_updated"] is True
+    assert decision.metrics["cycle_stagnant"] is True
+
+
+def test_stagnation_is_not_counted_before_first_successful_vae_update():
+    decision = _decision(
+        completed_cycles=4,
+        previous_stagnant_count=2,
+        updated_vae_has_been_evaluated=False,
+    )
+
+    assert not decision.should_stop
+    assert decision.stagnant_count == 0
+    assert decision.metrics["cycle_stagnant"] is False
 
 
 def test_first_monitor_measurement_cannot_be_counted_as_stagnant():
@@ -219,6 +234,17 @@ def test_maximum_cycle_stops_regardless_of_progress_or_candidate_count():
 
     assert decision.should_stop
     assert decision.reason == "max_cycles_reached"
+
+
+def test_maximum_cycle_reports_when_vae_was_never_updated():
+    decision = _decision(
+        completed_cycles=10,
+        previous_stagnant_count=0,
+        updated_vae_has_been_evaluated=False,
+    )
+
+    assert decision.should_stop
+    assert decision.reason == "max_cycles_reached_without_vae_update"
 
 
 def test_vae_cannot_be_updated_on_or_after_last_allowed_cycle():

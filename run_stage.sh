@@ -6,7 +6,7 @@ PROJECT_DIR="${SCRIPT_DIR}"
 REPOSITORY_DIR="$(cd -- "${PROJECT_DIR}/.." && pwd)"
 
 usage() {
-  printf 'Usage: %s {vae|mic|generate} experiment_NN\n' "$0"
+  printf 'Usage: %s {vae|properties|generate} experiment_NN\n' "$0"
 }
 
 if (($# != 2)); then
@@ -29,10 +29,10 @@ case "$1" in
     CONFIG_PATH="${PROJECT_DIR}/configs/pretrain_uniref.json"
     STAGE_OUTPUT="${OUTPUT_ROOT}/training/vae"
     ;;
-  mic)
-    MODULE_NAME="amp_iterative_gen.train_mic"
-    CONFIG_PATH="${PROJECT_DIR}/configs/mic_cnn.json"
-    STAGE_OUTPUT="${OUTPUT_ROOT}/training/mic"
+  properties)
+    MODULE_NAME="amp_iterative_gen.train_properties"
+    CONFIG_PATH="${PROJECT_DIR}/configs/property_model.json"
+    STAGE_OUTPUT="${OUTPUT_ROOT}/training/properties"
     ;;
   generate)
     MODULE_NAME="amp_iterative_gen.gen_iter"

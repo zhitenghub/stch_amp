@@ -4,13 +4,6 @@ keras==3.15.0
 numpy==1.26.4
 pandas==3.0.3
 scipy==1.14.1
-scikit-learn==1.5.2
 pymoo==0.6.1.5
 pytest==8.3.5
 tqdm==4.68.4
-
-# HemoPI2 and ToxinPred3 use isolated subprocess environments because their
-# published scikit-learn pickle versions are mutually incompatible.  See
-# external/setup_external_predictors.py and THIRD_PARTY_NOTICES.md.  The verified
-# interpreters on this workspace are <redacted-local-path>
-# and <redacted-local-path>
