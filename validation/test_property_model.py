@@ -8,148 +8,168 @@ import pytest
 
 from amp_iterative_gen.predictors.property_model import (
     DifferentiablePropertyPredictor,
-    build_property_model,
-    masked_task_huber,
-    property_matrix,
+    build_hc50_model,
+    build_mic_model,
+    load_mic_rows,
+    pairwise_ranking_loss,
     regression_metrics,
-    standardization_statistics,
-    standardize_targets,
 )
-from amp_iterative_gen.train_properties import train_model
+from amp_iterative_gen.train_properties import train_regressor
 
 
-def test_sparse_property_matrix_and_train_only_standardization():
-    rows = pd.DataFrame(
-        {
-            "Sequence": ["AAAA", "AAAA", "CCCC"],
-            "Task": ["EC", "HC50", "EC"],
-            "Value": [1.0, 2.0, 3.0],
-        }
+def _model_parameters() -> dict[str, int | float]:
+    return {
+        "model_dim": 8,
+        "num_heads": 2,
+        "feed_forward_dim": 12,
+        "transformer_blocks": 1,
+        "dense_units": 8,
+        "dropout": 0.0,
+    }
+
+
+def test_mic_loader_converts_activity_to_explicit_mic(tmp_path):
+    for species in ("EC", "PA"):
+        pd.DataFrame(
+            {
+                "Sequence": ["ACDE", "FGHI"],
+                "Activity": [-1.0, -2.0],
+                "DBAASP_ID": [1, 2],
+            }
+        ).to_csv(tmp_path / f"{species}.csv", index=False)
+
+    rows = load_mic_rows(tmp_path, species=("EC", "PA"), max_length=6)
+
+    assert rows["Log10MIC_uM"].tolist() == [1.0, 1.0, 2.0, 2.0]
+    assert rows["MIC_uM"].tolist() == [10.0, 10.0, 100.0, 100.0]
+
+
+def test_ranking_loss_can_compare_only_matching_species():
+    tf = pytest.importorskip("tensorflow")
+    targets = tf.constant([0.0, 1.0, 0.0], dtype=tf.float32)
+    predictions = tf.constant([1.0, 0.0, 0.0], dtype=tf.float32)
+    groups = tf.constant([0, 0, 1], dtype=tf.int32)
+
+    grouped = pairwise_ranking_loss(
+        targets,
+        predictions,
+        minimum_target_difference=0.1,
+        group_ids=groups,
     )
-    sequences, targets = property_matrix(rows, ("EC", "HC50"))
-    means, scales = standardization_statistics(targets)
-    standardized, mask = standardize_targets(targets, means, scales)
+    ungrouped = pairwise_ranking_loss(
+        targets,
+        predictions,
+        minimum_target_difference=0.1,
+    )
 
-    assert sequences == ["AAAA", "CCCC"]
-    assert targets.shape == (2, 2)
-    assert mask.tolist() == [[1.0, 1.0], [1.0, 0.0]]
-    assert np.all(np.isfinite(standardized))
-    assert means.tolist() == [2.0, 2.0]
+    assert float(grouped.numpy()) > 0.0
+    assert float(ungrouped.numpy()) > 0.0
 
 
-def test_masked_huber_balances_observed_tasks():
+def test_both_soft_input_models_pass_gradient_and_reload(tmp_path):
     tf = pytest.importorskip("tensorflow")
-    targets = tf.zeros((2, 2), dtype=tf.float32)
-    predictions = tf.constant([[1.0, 2.0], [1.0, 99.0]], dtype=tf.float32)
-    mask = tf.constant([[1.0, 1.0], [1.0, 0.0]], dtype=tf.float32)
-    value = masked_task_huber(targets, predictions, mask, delta=1.0)
-
-    assert float(value.numpy()) == pytest.approx((0.5 + 1.5) / 2.0)
-
-
-def test_soft_input_model_passes_gradient_and_reloads(tmp_path):
-    tf = pytest.importorskip("tensorflow")
-    model = build_property_model(
+    mic = build_mic_model(
         max_length=6,
-        task_count=3,
-        model_dim=8,
-        num_heads=2,
-        feed_forward_dim=12,
-        transformer_blocks=1,
-        dense_units=8,
-        dropout=0.0,
+        species_count=2,
+        species_embedding_dim=4,
+        **_model_parameters(),
     )
+    hc50 = build_hc50_model(max_length=6, **_model_parameters())
     logits = tf.Variable(tf.zeros((2, 6, 21), dtype=tf.float32))
     lengths = tf.constant([4, 6], dtype=tf.int32)
     with tf.GradientTape() as tape:
-        predictions = model([tf.nn.softmax(logits), lengths], training=False)
-        loss = tf.reduce_sum(predictions)
+        probabilities = tf.nn.softmax(logits)
+        values = mic(
+            [probabilities, lengths, tf.constant([0, 1], dtype=tf.int32)]
+        )
+        values += hc50([probabilities, lengths])
+        loss = tf.reduce_sum(values)
     gradient = tape.gradient(loss, logits)
 
-    assert model.output_shape == (None, 3)
     assert gradient is not None
     assert bool(tf.reduce_all(tf.math.is_finite(gradient)))
 
-    model_path = tmp_path / "property_model.keras"
-    metadata_path = tmp_path / "metadata.json"
-    model.save(model_path)
-    metadata_path.write_text(
+    mic_path = tmp_path / "mic.keras"
+    hc50_path = tmp_path / "hc50.keras"
+    mic_metadata_path = tmp_path / "mic.json"
+    hc50_metadata_path = tmp_path / "hc50.json"
+    mic.save(mic_path)
+    hc50.save(hc50_path)
+    mic_metadata_path.write_text(
         json.dumps(
             {
                 "species_order": ["EC", "PA"],
-                "task_order": ["EC", "PA", "HC50"],
                 "max_length": 6,
-                "normalization": {"mean": [0.0, 0.0, 2.0], "std": [1.0, 1.0, 0.5]},
-                "broad_spectrum_aggregation": {"mean_weight": 0.7, "weakest_weight": 0.3},
+                "normalization": {
+                    "mean_by_species": [1.0, 1.5],
+                    "std_by_species": [0.5, 0.5],
+                },
+                "broad_spectrum_aggregation": {
+                    "mean_weight": 0.7,
+                    "weakest_weight": 0.3,
+                },
             }
         ),
         encoding="utf-8",
     )
-    predictor = DifferentiablePropertyPredictor(model_path, metadata_path)
+    hc50_metadata_path.write_text(
+        json.dumps(
+            {
+                "max_length": 6,
+                "normalization": {"mean": 2.0, "std": 0.5},
+            }
+        ),
+        encoding="utf-8",
+    )
+    predictor = DifferentiablePropertyPredictor(
+        mic_model_path=mic_path,
+        mic_metadata_path=mic_metadata_path,
+        hc50_model_path=hc50_path,
+        hc50_metadata_path=hc50_metadata_path,
+    )
     result = predictor.predict(["ACDE"])
 
     assert result.objectives.shape == (1, 2)
+    assert result.mic_um_by_species.shape == (1, 2)
     assert np.isfinite(result.hc50_um[0])
 
 
 def test_regression_metrics_include_rank_correlation():
-    result = regression_metrics(np.asarray([1.0, 2.0, 3.0]), np.asarray([1.1, 1.9, 3.2]))
+    result = regression_metrics(
+        np.asarray([1.0, 2.0, 3.0]),
+        np.asarray([1.1, 1.9, 3.2]),
+    )
 
     assert result["n"] == 3
     assert result["spearman_r"] == pytest.approx(1.0)
 
 
-def test_property_training_runs_with_sparse_two_task_labels():
-    model = build_property_model(
-        max_length=6,
-        task_count=2,
-        model_dim=8,
-        num_heads=2,
-        feed_forward_dim=12,
-        transformer_blocks=1,
-        dense_units=8,
-        dropout=0.0,
+def test_scalar_regressor_training_runs():
+    model = build_hc50_model(max_length=6, **_model_parameters())
+    train = pd.DataFrame(
+        {
+            "Sequence": ["ACDE", "FGHI", "KLMN", "PQRS", "TVWY", "RRKK"],
+            "StandardizedTarget": [-1.0, -0.5, 0.0, 0.5, 1.0, 0.0],
+        }
     )
-    train_sequences = ["ACDE", "FGHI", "KLMN", "PQRS", "TVWY", "RRKK"]
-    validation_sequences = ["ACDF", "GHIK"]
-    train_targets = np.asarray(
-        [
-            [-1.0, 0.0],
-            [-0.5, 0.0],
-            [0.0, 0.5],
-            [0.5, 0.0],
-            [1.0, 0.0],
-            [0.0, 1.0],
-        ],
-        dtype=np.float32,
+    validation = pd.DataFrame(
+        {
+            "Sequence": ["ACDF", "GHIK"],
+            "StandardizedTarget": [0.0, 0.5],
+        }
     )
-    train_mask = np.asarray(
-        [
-            [1.0, 0.0],
-            [1.0, 0.0],
-            [1.0, 1.0],
-            [1.0, 0.0],
-            [1.0, 0.0],
-            [0.0, 1.0],
-        ],
-        dtype=np.float32,
-    )
-    validation_targets = np.asarray([[0.0, 0.0], [0.0, 0.5]], dtype=np.float32)
-    validation_mask = np.asarray([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
-
-    history = train_model(
+    history = train_regressor(
         model,
-        train_sequences,
-        train_targets,
-        train_mask,
-        validation_sequences,
-        validation_targets,
-        validation_mask,
+        train,
+        validation,
         max_length=6,
+        species_to_index=None,
         epochs=2,
         batch_size=3,
         learning_rate=1e-3,
         huber_delta=1.0,
+        ranking_weight=0.05,
+        ranking_minimum_difference=0.1,
         patience=2,
         min_delta=0.0,
         gradient_clip_norm=1.0,

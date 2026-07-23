@@ -28,14 +28,14 @@ from .tchebycheff import (
 
 @dataclass(frozen=True)
 class EliteSelectionConfig:
-    """Define one broad, diverse Activity/HC50 Pareto elite set."""
+    """Define one broad, diverse MIC/HC50 Pareto elite set."""
 
     min_pareto_size: int = 12
     min_elite_size: int = 12
     min_elite_fraction: float = 0.30
-    min_broad_activity_score: float = 0.0
+    max_broad_log10_mic_score: float = 0.0
     min_hc50_um: float = 100.0
-    near_activity_margin: float = 0.25
+    near_log10_mic_margin: float = 0.25
     near_log10_hc50_margin: float = 0.30
     min_unique_fraction: float = 0.80
     min_median_edit_distance: float = 0.20
@@ -58,14 +58,14 @@ class EliteSelectionConfig:
             value = float(getattr(self, name))
             if not 0.0 <= value <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1].")
-        for name in ("near_activity_margin", "near_log10_hc50_margin"):
+        for name in ("near_log10_mic_margin", "near_log10_hc50_margin"):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and non-negative.")
         if not math.isfinite(self.min_hypervolume_improvement):
             raise ValueError("min_hypervolume_improvement must be finite.")
-        if not math.isfinite(self.min_broad_activity_score):
-            raise ValueError("min_broad_activity_score must be finite.")
+        if not math.isfinite(self.max_broad_log10_mic_score):
+            raise ValueError("max_broad_log10_mic_score must be finite.")
         if not math.isfinite(self.min_hc50_um) or self.min_hc50_um <= 0.0:
             raise ValueError("min_hc50_um must be positive and finite.")
 
@@ -147,17 +147,16 @@ def elite_quality_mask(
 
     config = config or EliteSelectionConfig()
     values = _validated_objectives(objectives, "objectives")
-    properties = np.column_stack((-values[:, 0], -values[:, 1]))
     thresholds = np.asarray(
-        [config.min_broad_activity_score, math.log10(config.min_hc50_um)],
+        [config.max_broad_log10_mic_score, -math.log10(config.min_hc50_um)],
         dtype=np.float64,
     )
     margins = np.asarray(
-        [config.near_activity_margin, config.near_log10_hc50_margin],
+        [config.near_log10_mic_margin, config.near_log10_hc50_margin],
         dtype=np.float64,
     )
-    passed = properties >= thresholds
-    near = properties >= (thresholds - margins)
+    passed = values <= thresholds
+    near = values <= (thresholds + margins)
     return np.all(near, axis=1) & np.any(passed, axis=1)
 
 
@@ -324,11 +323,11 @@ def select_elite_sequences(
         "elite_size": len(elites),
         "elite_fraction": elite_fraction,
         "thresholds": {
-            "min_broad_activity_score": config.min_broad_activity_score,
+            "max_broad_log10_mic_score": config.max_broad_log10_mic_score,
             "min_hc50_um": config.min_hc50_um,
         },
         "near_threshold_margins": {
-            "broad_activity_score": config.near_activity_margin,
+            "broad_log10_mic_score": config.near_log10_mic_margin,
             "log10_hc50": config.near_log10_hc50_margin,
         },
         **diversity,
@@ -699,7 +698,7 @@ def update_vae(
         "source_decoder": str(decoder_path.resolve()),
         "loss": (
             "reconstruction + beta * KL + property_loss_weight * "
-            "smooth_Tchebycheff(BroadActivity, HC50)"
+            "smooth_Tchebycheff(BroadLog10MIC, HC50)"
         ),
         "property_loss_scope": "Pareto elite examples only",
         "uniref_replay_scope": "reconstruction and KL only",

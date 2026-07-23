@@ -4,7 +4,7 @@
     "output_dir": "${AMP_OUTPUT_ROOT}/intermediate/smoke/generation",
     "intermediate_dir": "${AMP_OUTPUT_ROOT}/intermediate/smoke/work",
     "prediction_cache": "${AMP_OUTPUT_ROOT}/intermediate/smoke/work/predictions.sqlite",
-    "cache_namespace": "two-objective-property-model-smoke-v1",
+    "cache_namespace": "mic-hc50-property-model-smoke-v2",
     "update_vae": true,
     "show_progress": true,
     "allow_nonstandard_generations": false
@@ -32,8 +32,10 @@
     "local_scale": 0.35
   },
   "predictor": {
-    "model_path": "${AMP_OUTPUT_ROOT}/training/properties/property_model.keras",
-    "metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/metadata.json"
+    "mic_model_path": "${AMP_OUTPUT_ROOT}/training/properties/mic_model.keras",
+    "mic_metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/mic_metadata.json",
+    "hc50_model_path": "${AMP_OUTPUT_ROOT}/training/properties/hc50_model.keras",
+    "hc50_metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/hc50_metadata.json"
   },
   "constraints": {
     "min_length": 19,
@@ -67,9 +69,9 @@
     "min_pareto_size": 1,
     "min_elite_size": 1,
     "min_elite_fraction": 0.0,
-    "min_broad_activity_score": -10.0,
+    "max_broad_log10_mic_score": 10.0,
     "min_hc50_um": 0.001,
-    "near_activity_margin": 0.25,
+    "near_log10_mic_margin": 0.25,
     "near_log10_hc50_margin": 0.3,
     "min_unique_fraction": 0.0,
     "min_median_edit_distance": 0.0,

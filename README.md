@@ -1,57 +1,84 @@
 # 可迭代抗菌肽生成
 
-本项目使用 Transformer-VAE 生成短肽，以抗菌活性和 HC50 为两个优化目标，结合
-Tchebycheff 潜变量引导、离散序列 NSGA-II 和周期性 VAE 更新形成迭代流程。
+本项目用 Transformer-VAE 生成短肽，以多菌种 MIC 和连续 HC50 为两个目标，通过
+Tchebycheff 引导、离散序列 NSGA-II 和周期性 VAE 更新进行迭代优化。
 
-所有输出均为计算候选，最终仍需 MIC 与溶血实验验证。
+所有输出均为计算候选，最终必须进行 MIC 和溶血实验验证。
 
 ## 流程
 
 ```text
 UniRef ──无监督预训练──> Transformer-VAE
 
-六菌种 Activity + 连续 HC50 ──训练──> 可微分序列性质预测器（正式生成时冻结）
+六菌种 MIC ──训练──> 菌种条件 MIC 回归模型 ─┐
+连续 HC50 ──训练──> 独立 HC50 回归模型 ─────┴─> 冻结的可微分性质评分
 
 每个外周期：
-潜变量采样
+采样潜变量 z
   ↓
-平滑 Tchebycheff 引导潜变量
+用两个性质的平滑 Tchebycheff 损失调整 z
   ↓
-Decoder 生成序列并执行序列约束
+Decoder 生成离散序列
   ↓
-预测抗菌活性和 HC50
+预测 MIC 和 HC50，运行 10 代 NSGA-II
   ↓
-10 代离散序列 NSGA-II
-  ↓
-选出合格且多样的 Pareto 精英
+选择合格且多样的 Pareto 精英
   ↓
 精英 + UniRef 回放数据小步更新 VAE
   ↓
-下一外周期
+进入下一外周期
 ```
 
-每代 NSGA-II 都会生成子代、预测两个性质，再通过非支配排序和拥挤距离从父代与子代中
+每代 NSGA-II 都会生成并评分子代，再通过非支配排序和拥挤距离，从父代与子代中
 保留下一代种群。
 
-## 两个目标
+## 两个性质预测器
 
-性质预测器是一个接受氨基酸概率矩阵的小型 Transformer。它共享序列表征，同时输出
-EC、EF、ES、KP、PA、SA 六个菌种的 `Activity` 和 `log10(HC50 μM)`。
+性质预测器中的 Transformer 与 Transformer-VAE 是不同模型：
 
-NSGA-II 最小化：
+- MIC 模型：一个序列 Transformer 加菌种 Embedding；同一条肽分别输入 EC、EF、
+  ES、KP、PA、SA 条件，得到六个 MIC；
+- HC50 模型：独立序列 Transformer 加可微分理化特征，包括组成、疏水性、净电荷、
+  芳香族比例、正电比例、疏水矩和长度。
+
+两个模型都接收氨基酸概率矩阵，因此性质梯度可以传到潜变量和 VAE Decoder。
+
+### MIC 标签
+
+六个源文件中的标签满足：
 
 ```text
-BroadActivity = 0.7 × mean(z_Activity) + 0.3 × min(z_Activity)
-F1 = -BroadActivity
-F2 = -log10(HC50 μM)
+log10(MIC/μM) = -Activity
 ```
 
-因此，优化方向是更高的广谱活性和更高的 HC50。六菌种表中的监督字段是 `Activity`，
-数值越大表示活性越强；它不是未经变换的原始 MIC，不能按“MIC 越低越好”直接解释。
+程序先还原 `log10(MIC/μM)` 和 `MIC/μM`，再使用各菌种训练集自己的均值和标准差：
 
-预测器直接接收 Decoder 的软概率输出，因此性质梯度可以传回潜变量和 VAE。
+```text
+z_MIC(s) = [log10(MIC_s) - mean_s] / std_s
+F1 = 0.7 × mean(z_MIC) + 0.3 × max(z_MIC)
+```
 
-## 损失函数
+`max(z_MIC)` 表示效果最弱的菌种；`F1` 越低越好。训练时使用菌种条件回归，并按
+各菌种样本量的倒数加权，减少数据量不平衡的影响。
+
+HC50 使用 `log10(HC50/μM)` 回归，数值越高越安全。NSGA-II 使用：
+
+```text
+F1 = 广谱标准化 log10 MIC
+F2 = -log10(HC50/μM)
+```
+
+两项均最小化。两个回归模型均采用简单的 `Huber + 小权重排序损失`。
+
+### 数据划分
+
+- MIC：按序列相似组划分训练集、验证集和测试集；
+- HC50：HemoPI2 `cross_val_dataset.csv` 按相似组划分训练集和验证集；
+- HemoPI2 `independent_dataset.csv` 不参与训练，只作最终独立测试。
+
+MAE、RMSE、Pearson 和 Spearman 写入各模型元数据。
+
+## VAE 损失
 
 UniRef 预训练：
 
@@ -59,47 +86,22 @@ UniRef 预训练：
 L_pretrain = L_reconstruction + beta × L_KL
 ```
 
-周期性更新：
+外周期更新：
 
 ```text
 L_update = L_reconstruction + beta × L_KL
            + lambda × L_smooth_Tchebycheff
 ```
 
-平滑 Tchebycheff 损失有两个用途：
-
-- 生成前只优化潜变量 `z`，VAE 和性质预测器保持冻结；
-- 更新 VAE 时作用于 Pareto 精英样本，把性质方向的梯度传给 Encoder 和 Decoder。
-
-UniRef 回放样本只计算重构损失和 KL 损失，用于减轻遗忘与分布塌缩。
+Tchebycheff 损失在生成前调整 `z`；更新 VAE 时，它通过精英序列的软解码结果更新
+Encoder 和 Decoder。UniRef 回放样本只计算重构与 KL，用于减轻遗忘和塌缩。
 
 ## 外周期与停止
 
 - 每个外周期运行 10 代 NSGA-II；
-- 最少运行 3 个外周期，最多运行 15 个；
-- 更新后的 VAE 已在下一周期接受固定样本评估后，如果固定样本合格率和跨周期 Pareto
-  超体积连续 3 个周期都没有达到最小改善量，则提前停止；
-- 超体积仅用于记录跨周期整体进展，不作为梯度损失。
-
-## 数据与配置
-
-```text
-configs/
-├── pretrain_uniref.json    # Transformer-VAE 预训练
-├── property_model.json     # 两性质可微分预测器训练
-├── iterative_nsga2.json    # 正式迭代生成
-└── smoke.json              # 可选的小规模流程检查
-```
-
-主要输入：
-
-- `data/uniref-cropped.csv`：VAE 预训练和更新回放；
-- `data/{EC,EF,ES,KP,PA,SA}.csv`：六菌种 `Activity` 标签；
-- `external/hemopi2/Dataset/cross_val_dataset.csv` 与
-  `independent_dataset.csv`：连续 HC50 标签。
-
-性质数据按序列相似组划分训练集、验证集和测试集，避免相似序列跨集合泄漏。预测器的
-MAE、RMSE、Pearson 和 Spearman 指标写入训练元数据。
+- 最少 3 个、最多 15 个外周期；
+- 固定样本合格率和跨周期 Pareto 超体积连续 3 个周期没有达到最小改善量时提前停止；
+- Pareto 精英数量、比例和多样性满足配置后才更新 VAE。
 
 ## 运行
 
@@ -109,13 +111,13 @@ python -m pip install -r requirements-iter.txt
 CUDA_VISIBLE_DEVICES=1 ./run.sh
 ```
 
-脚本自动选择下一个 `outputs/experiment_NN/`。指定实验编号：
+脚本自动创建下一个 `outputs/experiment_NN/`。也可指定编号：
 
 ```bash
 CUDA_VISIBLE_DEVICES=1 ./run.sh --experiment experiment_05
 ```
 
-分步运行同一个实验：
+分步运行：
 
 ```bash
 ./run_stage.sh vae experiment_05
@@ -123,7 +125,7 @@ CUDA_VISIBLE_DEVICES=1 ./run.sh --experiment experiment_05
 ./run_stage.sh generate experiment_05
 ```
 
-可选操作：
+可选：
 
 ```bash
 ./run.sh --with-tests
@@ -132,25 +134,34 @@ CUDA_VISIBLE_DEVICES=1 ./run.sh --experiment experiment_05
 ./run.sh --dry-run
 ```
 
-## 输出
+## 输入与输出
+
+主要输入：
+
+- `data/uniref-cropped.csv`：VAE 预训练与更新回放；
+- `data/{EC,EF,ES,KP,PA,SA}.csv`：六菌种 MIC 标签；
+- `external/hemopi2/Dataset/`：连续 HC50 训练与独立测试数据。
 
 ```text
 outputs/experiment_NN/
 ├── training/
-│   ├── vae/                 # 初始 Encoder、Decoder 和训练记录
-│   └── properties/          # 两性质预测器、数据划分和测试指标
+│   ├── vae/
+│   └── properties/
+│       ├── mic_model.keras / mic_metadata.json
+│       ├── hc50_model.keras / hc50_metadata.json
+│       └── normalized_*.csv / *_split_manifest.csv
 ├── intermediate/
-│   ├── cycles/cycle_NNN/    # 各周期候选、Pareto 集、精英和 VAE 更新
-│   ├── predictions.sqlite   # 已评分序列缓存
-│   └── reproducibility/     # 配置、环境和输入校验信息
+│   ├── cycles/cycle_NNN/
+│   ├── predictions.sqlite
+│   └── reproducibility/
 └── generation/
     ├── final_candidates.fasta
     ├── final_candidates.csv
     └── run_summary.json
 ```
 
-`generation/final_candidates.fasta` 是跨周期去重后的合格非支配计算候选；
-`generation/run_summary.json` 记录周期数、停止原因和最终采用的 VAE 路径。
+`final_candidates.fasta` 是跨周期去重后的非支配计算候选；`run_summary.json` 记录
+周期数、停止原因和最终采用的 VAE。
 
 ## 代码结构
 
@@ -158,11 +169,12 @@ outputs/experiment_NN/
 ./
 ├── run.sh / run_stage.sh
 ├── train.py                 # Transformer-VAE 预训练
-├── train_properties.py      # 两性质预测器训练
+├── train_properties.py      # MIC 与 HC50 预测器训练
 ├── gen_iter.py              # 外周期主流程
-├── predictors/              # 可微分序列性质预测器
-├── vae/                     # Transformer-VAE、Tchebycheff 引导和 VAE 更新
-├── nsga2/                   # 候选评分、离散 NSGA-II 和跨周期记录
-├── sequence/                # 序列编解码、约束和相似性分组
-└── validation/              # 测试、Smoke 和可选数据审查
+├── predictors/              # 可微分序列性质预测
+├── vae/                     # VAE、Tchebycheff 引导和 VAE 更新
+├── nsga2/                   # 候选评分与离散 NSGA-II
+├── sequence/                # 序列编解码、约束与相似性分组
+├── configs/                 # 输入配置
+└── validation/              # 测试、Smoke 与可选数据审查
 ```

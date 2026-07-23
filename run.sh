@@ -20,7 +20,7 @@ usage() {
   printf '%s\n' \
     "Usage: $0 [--experiment NAME] [--with-tests] [--with-smoke] [--with-audit] [--dry-run]" \
     "" \
-    "Runs Transformer-VAE pretraining, Activity/HC50 predictor training and the formal" \
+    "Runs Transformer-VAE pretraining, MIC/HC50 predictor training and the formal" \
     "NSGA-II workflow. Without --experiment, the next experiment_NN is selected."
 }
 

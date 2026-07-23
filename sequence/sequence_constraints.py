@@ -1,6 +1,6 @@
 """Conservative sequence constraints used by the discrete AMP search.
 
-The Activity/HC50 model remains the property predictor. These checks only reject
+The MIC/HC50 models remain the property predictors. These checks only reject
 syntactically invalid, pathologically repetitive, or physically extreme
 sequences before model inference.
 """
@@ -379,8 +379,8 @@ def repair_sequence(
                     residues, index, alphabet, rng, polar
                 )
 
-        # Correct only clearly extreme charge; Activity remains a model objective
-        # property rather than a hand-written positive-charge requirement.
+        # Correct only clearly extreme charge; MIC remains a model objective
+        # rather than a hand-written positive-charge requirement.
         current = evaluate_sequence("".join(residues), config)
         charge = float(current.metrics["net_charge"])
         if charge > config.max_net_charge and polar:

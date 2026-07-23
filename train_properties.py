@@ -1,4 +1,4 @@
-"""Train the differentiable antimicrobial-activity and HC50 predictor."""
+"""Train independent differentiable MIC and HC50 sequence predictors."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import csv
 import json
 import math
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -17,16 +17,16 @@ from tensorflow import keras
 from .config_io import load_config, resolve_path
 from .predictors.property_model import (
     DEFAULT_SPECIES,
-    HC50_TASK,
-    build_property_model,
-    load_property_rows,
-    masked_task_huber,
+    build_hc50_model,
+    build_mic_model,
+    load_hc50_rows,
+    load_mic_rows,
     one_hot_inputs,
-    property_matrix,
+    per_species_statistics,
+    regression_loss,
     regression_metrics,
+    scalar_statistics,
     similarity_group_split,
-    standardization_statistics,
-    standardize_targets,
 )
 from .reproducibility import set_global_determinism
 
@@ -36,7 +36,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train the differentiable Activity/HC50 sequence predictor."
+        description="Train species-conditioned MIC and independent HC50 models."
     )
     parser.add_argument(
         "--config",
@@ -55,80 +55,105 @@ def _batched_indices(
     indices = np.arange(count, dtype=np.int32)
     if rng is not None:
         rng.shuffle(indices)
-    return [indices[start : start + batch_size] for start in range(0, count, batch_size)]
+    return [
+        indices[start : start + batch_size]
+        for start in range(0, count, batch_size)
+    ]
 
 
-def _batch_tensors(
-    sequences: Sequence[str],
-    targets: np.ndarray,
-    mask: np.ndarray,
+def _model_batch(
+    rows: pd.DataFrame,
     indices: np.ndarray,
     *,
     max_length: int,
-) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
-    selected = [sequences[int(index)] for index in indices]
-    probabilities, lengths = one_hot_inputs(selected, max_length)
-    return (
+    species_to_index: Mapping[str, int] | None,
+) -> tuple[list[tf.Tensor], tf.Tensor, tf.Tensor | None, tf.Tensor]:
+    selected = rows.iloc[indices]
+    probabilities, lengths = one_hot_inputs(
+        selected["Sequence"].astype(str).tolist(),
+        max_length,
+    )
+    inputs = [
         tf.convert_to_tensor(probabilities, dtype=tf.float32),
         tf.convert_to_tensor(lengths, dtype=tf.int32),
-        tf.convert_to_tensor(targets[indices], dtype=tf.float32),
-        tf.convert_to_tensor(mask[indices], dtype=tf.float32),
+    ]
+    ranking_groups: tf.Tensor | None = None
+    if species_to_index is not None:
+        species_indices = np.asarray(
+            [species_to_index[str(value)] for value in selected["Species"]],
+            dtype=np.int32,
+        )
+        ranking_groups = tf.convert_to_tensor(species_indices, dtype=tf.int32)
+        inputs.append(ranking_groups)
+    targets = tf.convert_to_tensor(
+        selected["StandardizedTarget"].to_numpy(dtype=np.float32),
+        dtype=tf.float32,
     )
+    weights = tf.convert_to_tensor(
+        selected.get(
+            "SampleWeight",
+            pd.Series(np.ones(len(selected)), index=selected.index),
+        ).to_numpy(dtype=np.float32),
+        dtype=tf.float32,
+    )
+    return inputs, targets, ranking_groups, weights
 
 
 def _evaluate_loss(
     model: keras.Model,
-    sequences: Sequence[str],
-    targets: np.ndarray,
-    mask: np.ndarray,
+    rows: pd.DataFrame,
     *,
     max_length: int,
     batch_size: int,
+    species_to_index: Mapping[str, int] | None,
     huber_delta: float,
-) -> float:
-    weighted_loss = 0.0
-    example_count = 0
-    for indices in _batched_indices(len(sequences), batch_size):
-        probabilities, lengths, batch_targets, batch_mask = _batch_tensors(
-            sequences,
-            targets,
-            mask,
+    ranking_weight: float,
+    ranking_minimum_difference: float,
+) -> tuple[float, float, float]:
+    totals = np.zeros(3, dtype=np.float64)
+    count = 0
+    for indices in _batched_indices(len(rows), batch_size):
+        inputs, targets, ranking_groups, weights = _model_batch(
+            rows,
             indices,
             max_length=max_length,
+            species_to_index=species_to_index,
         )
-        predictions = model([probabilities, lengths], training=False)
-        loss = masked_task_huber(
-            batch_targets,
+        predictions = model(inputs, training=False)
+        losses = regression_loss(
+            targets,
             predictions,
-            batch_mask,
-            delta=huber_delta,
+            huber_delta=huber_delta,
+            ranking_weight=ranking_weight,
+            ranking_minimum_difference=ranking_minimum_difference,
+            ranking_group_ids=ranking_groups,
+            sample_weights=weights,
         )
-        weighted_loss += float(loss.numpy()) * len(indices)
-        example_count += len(indices)
-    return weighted_loss / max(example_count, 1)
+        totals += np.asarray([float(value.numpy()) for value in losses]) * len(indices)
+        count += len(indices)
+    return tuple(float(value / max(count, 1)) for value in totals)
 
 
-def train_model(
+def train_regressor(
     model: keras.Model,
-    train_sequences: Sequence[str],
-    train_targets: np.ndarray,
-    train_mask: np.ndarray,
-    validation_sequences: Sequence[str],
-    validation_targets: np.ndarray,
-    validation_mask: np.ndarray,
+    train_rows: pd.DataFrame,
+    validation_rows: pd.DataFrame,
     *,
     max_length: int,
+    species_to_index: Mapping[str, int] | None,
     epochs: int,
     batch_size: int,
     learning_rate: float,
     huber_delta: float,
+    ranking_weight: float,
+    ranking_minimum_difference: float,
     patience: int,
     min_delta: float,
     gradient_clip_norm: float,
     seed: int,
     verbose: int,
 ) -> list[dict[str, float | int]]:
-    """Train with a task-balanced masked Huber loss and early stopping."""
+    """Train one scalar regressor with early stopping."""
 
     optimizer = keras.optimizers.Adam(learning_rate)
     rng = np.random.default_rng(seed)
@@ -137,29 +162,32 @@ def train_model(
     stale_epochs = 0
     history: list[dict[str, float | int]] = []
     for epoch in range(1, epochs + 1):
-        batch_losses: list[float] = []
-        batches = _batched_indices(len(train_sequences), batch_size, rng=rng)
+        batch_losses: list[tuple[float, float, float]] = []
+        batches = _batched_indices(len(train_rows), batch_size, rng=rng)
         progress = (
             keras.utils.Progbar(len(batches), stateful_metrics=["loss"])
             if verbose
             else None
         )
         for batch_index, indices in enumerate(batches, start=1):
-            probabilities, lengths, targets, mask = _batch_tensors(
-                train_sequences,
-                train_targets,
-                train_mask,
+            inputs, targets, ranking_groups, weights = _model_batch(
+                train_rows,
                 indices,
                 max_length=max_length,
+                species_to_index=species_to_index,
             )
             with tf.GradientTape() as tape:
-                predictions = model([probabilities, lengths], training=True)
-                loss = masked_task_huber(
+                predictions = model(inputs, training=True)
+                losses = regression_loss(
                     targets,
                     predictions,
-                    mask,
-                    delta=huber_delta,
+                    huber_delta=huber_delta,
+                    ranking_weight=ranking_weight,
+                    ranking_minimum_difference=ranking_minimum_difference,
+                    ranking_group_ids=ranking_groups,
+                    sample_weights=weights,
                 )
+                loss = losses[0]
             gradients = tape.gradient(loss, model.trainable_weights)
             pairs = [
                 (gradient, weight)
@@ -172,39 +200,42 @@ def train_model(
                 [gradient for gradient, _ in pairs],
                 gradient_clip_norm,
             )
-            optimizer.apply_gradients(
-                zip(clipped, [weight for _, weight in pairs])
-            )
-            value = float(loss.numpy())
-            if not math.isfinite(value):
+            optimizer.apply_gradients(zip(clipped, [weight for _, weight in pairs]))
+            values = tuple(float(value.numpy()) for value in losses)
+            if not all(math.isfinite(value) for value in values):
                 raise RuntimeError("Property model produced a non-finite loss.")
-            batch_losses.append(value)
+            batch_losses.append(values)
             if progress is not None:
-                progress.update(batch_index, values=[("loss", value)])
-        train_loss = float(np.mean(batch_losses))
-        validation_loss = _evaluate_loss(
+                progress.update(batch_index, values=[("loss", values[0])])
+
+        train_losses = np.asarray(batch_losses, dtype=np.float64).mean(axis=0)
+        validation_losses = _evaluate_loss(
             model,
-            validation_sequences,
-            validation_targets,
-            validation_mask,
+            validation_rows,
             max_length=max_length,
             batch_size=batch_size,
+            species_to_index=species_to_index,
             huber_delta=huber_delta,
+            ranking_weight=ranking_weight,
+            ranking_minimum_difference=ranking_minimum_difference,
         )
-        history.append(
-            {
-                "epoch": epoch,
-                "loss": train_loss,
-                "val_loss": validation_loss,
-            }
-        )
+        record = {
+            "epoch": epoch,
+            "loss": float(train_losses[0]),
+            "huber_loss": float(train_losses[1]),
+            "ranking_loss": float(train_losses[2]),
+            "val_loss": validation_losses[0],
+            "val_huber_loss": validation_losses[1],
+            "val_ranking_loss": validation_losses[2],
+        }
+        history.append(record)
         if verbose:
             print(
-                f"Epoch {epoch}/{epochs}: loss={train_loss:.6f} "
-                f"val_loss={validation_loss:.6f}"
+                f"Epoch {epoch}/{epochs}: loss={record['loss']:.6f} "
+                f"val_loss={record['val_loss']:.6f}"
             )
-        if validation_loss < best_validation - min_delta:
-            best_validation = validation_loss
+        if record["val_loss"] < best_validation - min_delta:
+            best_validation = float(record["val_loss"])
             best_weights = [value.copy() for value in model.get_weights()]
             stale_epochs = 0
         else:
@@ -212,71 +243,202 @@ def train_model(
             if stale_epochs >= patience:
                 break
     if best_weights is None:
-        raise RuntimeError("Property model training produced no valid checkpoint.")
+        raise RuntimeError("Property training produced no valid checkpoint.")
     model.set_weights(best_weights)
     return history
 
 
 def _predict_standardized(
     model: keras.Model,
-    sequences: Sequence[str],
+    rows: pd.DataFrame,
     *,
     max_length: int,
     batch_size: int,
+    species_to_index: Mapping[str, int] | None,
 ) -> np.ndarray:
     outputs: list[np.ndarray] = []
-    for indices in _batched_indices(len(sequences), batch_size):
-        selected = [sequences[int(index)] for index in indices]
-        probabilities, lengths = one_hot_inputs(selected, max_length)
-        outputs.append(
-            np.asarray(
-                model.predict(
-                    [probabilities, lengths],
-                    batch_size=len(indices),
-                    verbose=0,
-                ),
-                dtype=np.float32,
-            )
+    for indices in _batched_indices(len(rows), batch_size):
+        inputs, _, _, _ = _model_batch(
+            rows,
+            indices,
+            max_length=max_length,
+            species_to_index=species_to_index,
         )
-    return np.concatenate(outputs, axis=0)
+        outputs.append(
+            np.asarray(model(inputs, training=False), dtype=np.float32).reshape(-1)
+        )
+    return np.concatenate(outputs) if outputs else np.empty(0, dtype=np.float32)
 
 
-def _split_metrics(
+def _mic_metrics(
     model: keras.Model,
-    sequences: Sequence[str],
-    raw_targets: np.ndarray,
+    rows: pd.DataFrame,
     *,
-    task_names: Sequence[str],
+    species: Sequence[str],
     means: np.ndarray,
     scales: np.ndarray,
     max_length: int,
     batch_size: int,
 ) -> dict[str, object]:
+    species_to_index = {name: index for index, name in enumerate(species)}
     standardized = _predict_standardized(
         model,
-        sequences,
+        rows,
         max_length=max_length,
         batch_size=batch_size,
+        species_to_index=species_to_index,
     )
-    predictions = standardized * scales + means
-    result: dict[str, object] = {}
-    for column, task_name in enumerate(task_names):
-        observed = np.isfinite(raw_targets[:, column])
-        result[task_name] = regression_metrics(
-            raw_targets[observed, column],
-            predictions[observed, column],
-        )
-        result[task_name]["scale"] = (
-            "log10(HC50_uM)" if task_name == HC50_TASK else "source Activity"
+    species_indices = np.asarray(
+        [species_to_index[str(value)] for value in rows["Species"]],
+        dtype=np.int32,
+    )
+    predictions = standardized * scales[species_indices] + means[species_indices]
+    observed = rows["Log10MIC_uM"].to_numpy(dtype=np.float64)
+    result: dict[str, object] = {
+        "overall": regression_metrics(observed, predictions),
+        "by_species": {},
+        "scale": "log10(MIC_uM); lower is stronger",
+    }
+    for name in species:
+        mask = rows["Species"].to_numpy(dtype=str) == name
+        result["by_species"][name] = regression_metrics(
+            observed[mask],
+            predictions[mask],
         )
     return result
 
 
-def _write_history(path: Path, history: Sequence[dict[str, float | int]]) -> None:
+def _hc50_metrics(
+    model: keras.Model,
+    rows: pd.DataFrame,
+    *,
+    mean: float,
+    scale: float,
+    max_length: int,
+    batch_size: int,
+) -> dict[str, object]:
+    standardized = _predict_standardized(
+        model,
+        rows,
+        max_length=max_length,
+        batch_size=batch_size,
+        species_to_index=None,
+    )
+    predictions = standardized * scale + mean
+    return {
+        **regression_metrics(
+            rows["Log10HC50_uM"].to_numpy(dtype=np.float64),
+            predictions,
+        ),
+        "scale": "log10(HC50_uM); higher is safer",
+    }
+
+
+def _write_history(
+    path: Path,
+    history: Sequence[dict[str, float | int]],
+) -> None:
+    if not history:
+        raise ValueError("Training history cannot be empty.")
     with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["epoch", "loss", "val_loss"])
+        writer = csv.DictWriter(handle, fieldnames=list(history[0]))
         writer.writeheader()
         writer.writerows(history)
+
+
+def _write_json(path: Path, value: object) -> None:
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(value, handle, indent=2, ensure_ascii=False, allow_nan=False)
+
+
+def _similarity_config(config: Mapping[str, object]) -> dict[str, float | int]:
+    return {
+        "seed": int(config["seed"]),
+        "kmer_size": int(config["similarity_kmer_size"]),
+        "jaccard_threshold": float(config["similarity_jaccard_threshold"]),
+    }
+
+
+def _prepare_mic_splits(
+    rows: pd.DataFrame,
+    *,
+    species: Sequence[str],
+    split_config: Mapping[str, object],
+) -> dict[str, pd.DataFrame]:
+    splits = similarity_group_split(
+        rows,
+        fractions={
+            "train": float(split_config["train_fraction"]),
+            "validation": float(split_config["validation_fraction"]),
+            "test": float(split_config["test_fraction"]),
+        },
+        required_column="Species",
+        **_similarity_config(split_config),
+    )
+    means, scales = per_species_statistics(splits["train"], species)
+    species_to_index = {name: index for index, name in enumerate(species)}
+    training_counts = splits["train"]["Species"].value_counts()
+    unscaled_weights = {
+        name: 1.0 / float(training_counts[name]) for name in species
+    }
+    normalization = sum(
+        unscaled_weights[str(value)] for value in splits["train"]["Species"]
+    ) / len(splits["train"])
+    species_weights = {
+        name: value / normalization for name, value in unscaled_weights.items()
+    }
+    for frame in splits.values():
+        indices = np.asarray(
+            [species_to_index[str(value)] for value in frame["Species"]],
+            dtype=np.int32,
+        )
+        frame["StandardizedTarget"] = (
+            frame["Log10MIC_uM"].to_numpy(dtype=np.float32) - means[indices]
+        ) / scales[indices]
+        frame["SampleWeight"] = frame["Species"].map(species_weights).astype(float)
+    splits["train"].attrs["normalization"] = (means, scales)
+    splits["train"].attrs["species_weights"] = species_weights
+    return splits
+
+
+def _prepare_hc50_splits(
+    rows: pd.DataFrame,
+    *,
+    split_config: Mapping[str, object],
+) -> dict[str, pd.DataFrame]:
+    splits = similarity_group_split(
+        rows,
+        fractions={
+            "train": float(split_config["train_fraction"]),
+            "validation": float(split_config["validation_fraction"]),
+        },
+        **_similarity_config(split_config),
+    )
+    mean, scale = scalar_statistics(splits["train"]["Log10HC50_uM"])
+    for frame in splits.values():
+        frame["StandardizedTarget"] = (
+            frame["Log10HC50_uM"].to_numpy(dtype=np.float32) - mean
+        ) / scale
+    splits["train"].attrs["normalization"] = (mean, scale)
+    return splits
+
+
+def _training_arguments(config: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "epochs": int(config["epochs"]),
+        "batch_size": int(config["batch_size"]),
+        "learning_rate": float(config["learning_rate"]),
+        "huber_delta": float(config["huber_delta"]),
+        "ranking_weight": float(config["ranking_weight"]),
+        "ranking_minimum_difference": float(
+            config["ranking_minimum_difference"]
+        ),
+        "patience": int(config["early_stopping_patience"]),
+        "min_delta": float(config["early_stopping_min_delta"]),
+        "gradient_clip_norm": float(config["gradient_clip_norm"]),
+        "seed": int(config["seed"]),
+        "verbose": int(config["verbose"]),
+    }
 
 
 def main() -> None:
@@ -286,175 +448,264 @@ def main() -> None:
     split_config = config["split"]
     model_config = config["model"]
     training_config = config["training"]
-    aggregation_config = config.get("aggregation", {})
-    seed = int(training_config.get("seed", 29))
+    aggregation = config["aggregation"]
+    seed = int(training_config["seed"])
     set_global_determinism(seed, tf)
 
+    mean_weight = float(aggregation["mean_weight"])
+    weakest_weight = float(aggregation["weakest_weight"])
+    if (
+        mean_weight < 0.0
+        or weakest_weight < 0.0
+        or not math.isclose(mean_weight + weakest_weight, 1.0)
+    ):
+        raise ValueError("Broad-spectrum aggregation weights must sum to one.")
     species = tuple(data_config.get("species", DEFAULT_SPECIES))
-    task_names = (*species, HC50_TASK)
     max_length = int(model_config["max_length"])
-    hc50_paths = [
-        resolve_path(base_dir, path) for path in data_config["hc50_csvs"]
-    ]
-    rows = load_property_rows(
-        activity_data_dir=resolve_path(base_dir, data_config["activity_data_dir"]),
-        hc50_paths=hc50_paths,
-        species=species,
-        max_length=max_length,
-    )
-    splits = similarity_group_split(
-        rows,
-        train_fraction=float(split_config.get("train_fraction", 0.8)),
-        validation_fraction=float(split_config.get("validation_fraction", 0.1)),
-        test_fraction=float(split_config.get("test_fraction", 0.1)),
-        seed=int(split_config.get("seed", seed)),
-        kmer_size=int(split_config.get("similarity_kmer_size", 3)),
-        jaccard_threshold=float(
-            split_config.get("similarity_jaccard_threshold", 0.5)
-        ),
-    )
-    matrices = {
-        name: property_matrix(frame, task_names)
-        for name, frame in splits.items()
-    }
-    train_sequences, train_raw = matrices["train"]
-    validation_sequences, validation_raw = matrices["validation"]
-    means, scales = standardization_statistics(train_raw)
-    train_targets, train_mask = standardize_targets(train_raw, means, scales)
-    validation_targets, validation_mask = standardize_targets(
-        validation_raw,
-        means,
-        scales,
-    )
-
-    model = build_property_model(
-        max_length=max_length,
-        task_count=len(task_names),
-        model_dim=int(model_config.get("model_dim", 64)),
-        num_heads=int(model_config.get("num_heads", 4)),
-        feed_forward_dim=int(model_config.get("feed_forward_dim", 128)),
-        transformer_blocks=int(model_config.get("transformer_blocks", 2)),
-        dense_units=int(model_config.get("dense_units", 128)),
-        dropout=float(model_config.get("dropout", 0.1)),
-    )
-    history = train_model(
-        model,
-        train_sequences,
-        train_targets,
-        train_mask,
-        validation_sequences,
-        validation_targets,
-        validation_mask,
-        max_length=max_length,
-        epochs=int(training_config.get("epochs", 100)),
-        batch_size=int(training_config.get("batch_size", 128)),
-        learning_rate=float(training_config.get("learning_rate", 3e-4)),
-        huber_delta=float(training_config.get("huber_delta", 1.0)),
-        patience=int(training_config.get("early_stopping_patience", 12)),
-        min_delta=float(training_config.get("early_stopping_min_delta", 1e-4)),
-        gradient_clip_norm=float(training_config.get("gradient_clip_norm", 1.0)),
-        seed=seed,
-        verbose=int(training_config.get("verbose", 1)),
-    )
-
-    metrics = {
-        name: _split_metrics(
-            model,
-            sequences,
-            raw_targets,
-            task_names=task_names,
-            means=means,
-            scales=scales,
-            max_length=max_length,
-            batch_size=int(training_config.get("batch_size", 128)),
-        )
-        for name, (sequences, raw_targets) in matrices.items()
-    }
     output_dir = resolve_path(base_dir, training_config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
-    model_path = output_dir / "property_model.keras"
-    metadata_path = output_dir / "metadata.json"
-    model.save(model_path)
-    _write_history(output_dir / "training_log.csv", history)
-    split_manifest = pd.concat(splits.values(), ignore_index=True)
-    split_manifest.to_csv(output_dir / "split_manifest.csv", index=False)
-    grouping = dict(splits["train"].attrs.get("similarity_grouping", {}))
-    metadata = {
-        "model_type": "differentiable_soft_sequence_transformer",
-        "objective_count": 2,
-        "objective_semantics": {
-            "F1": "negative broad standardized source Activity; minimize",
-            "F2": "negative predicted log10(HC50_uM); minimize",
-        },
-        "activity_semantics": (
-            "Source Activity is larger-is-stronger and is not called raw MIC."
-        ),
-        "hc50_semantics": "Higher HC50_uM indicates lower hemolytic activity.",
+
+    mic_rows = load_mic_rows(
+        resolve_path(base_dir, data_config["mic_data_dir"]),
+        species,
+        max_length=max_length,
+    )
+    mic_splits = _prepare_mic_splits(
+        mic_rows,
+        species=species,
+        split_config=split_config["mic"],
+    )
+    mic_means, mic_scales = mic_splits["train"].attrs["normalization"]
+    mic_species_weights = mic_splits["train"].attrs["species_weights"]
+    mic_model = build_mic_model(
+        max_length=max_length,
+        species_count=len(species),
+        **model_config["mic"],
+    )
+    species_to_index = {name: index for index, name in enumerate(species)}
+    mic_history = train_regressor(
+        mic_model,
+        mic_splits["train"],
+        mic_splits["validation"],
+        max_length=max_length,
+        species_to_index=species_to_index,
+        **_training_arguments(training_config),
+    )
+    mic_metrics = {
+        name: _mic_metrics(
+            mic_model,
+            frame,
+            species=species,
+            means=mic_means,
+            scales=mic_scales,
+            max_length=max_length,
+            batch_size=int(training_config["batch_size"]),
+        )
+        for name, frame in mic_splits.items()
+    }
+    mic_model_path = output_dir / "mic_model.keras"
+    mic_model.save(mic_model_path)
+    _write_history(output_dir / "mic_training_log.csv", mic_history)
+    mic_manifest = pd.concat(mic_splits.values(), ignore_index=True)
+    mic_manifest.to_csv(output_dir / "mic_split_manifest.csv", index=False)
+    mic_rows.to_csv(output_dir / "normalized_mic.csv", index=False)
+    mic_grouping = dict(
+        mic_splits["train"].attrs.get("similarity_grouping", {})
+    )
+    mic_metadata = {
+        "model_type": "species_conditioned_differentiable_transformer",
+        "target": "log10(MIC_uM)",
+        "target_conversion": "log10(MIC_uM) = -source Activity",
+        "target_direction": "lower is stronger",
         "species_order": list(species),
-        "task_order": list(task_names),
         "max_length": max_length,
         "normalization": {
             "fit_split": "train only",
-            "mean": [float(value) for value in means],
-            "std": [float(value) for value in scales],
+            "mean_by_species": [float(value) for value in mic_means],
+            "std_by_species": [float(value) for value in mic_scales],
         },
         "broad_spectrum_aggregation": {
-            "mean_weight": float(aggregation_config.get("mean_weight", 0.7)),
-            "weakest_weight": float(
-                aggregation_config.get("weakest_weight", 0.3)
-            ),
+            "mean_weight": mean_weight,
+            "weakest_weight": weakest_weight,
             "formula": (
-                "broad = mean_weight * mean(z_Activity) + "
-                "weakest_weight * min(z_Activity)"
+                "mean_weight * mean(standardized log10 MIC) + "
+                "weakest_weight * max(standardized log10 MIC)"
             ),
         },
         "data": {
-            "activity_data_dir": str(
-                resolve_path(base_dir, data_config["activity_data_dir"])
-            ),
-            "hc50_csvs": [str(path) for path in hc50_paths],
-            "rows": int(len(rows)),
-            "unique_sequences": int(rows["Sequence"].nunique()),
-            "target_rows": {
-                task: int(np.count_nonzero(rows["Task"] == task))
-                for task in task_names
+            "source_dir": str(resolve_path(base_dir, data_config["mic_data_dir"])),
+            "rows": int(len(mic_rows)),
+            "rows_by_species": {
+                name: int(np.count_nonzero(mic_rows["Species"] == name))
+                for name in species
             },
+            "mic_um_range": [
+                float(mic_rows["MIC_uM"].min()),
+                float(mic_rows["MIC_uM"].max()),
+            ],
         },
         "split": {
             "method": "connected amino-acid k-mer Jaccard similarity groups",
-            "seed": int(split_config.get("seed", seed)),
-            "similarity_kmer_size": int(
-                split_config.get("similarity_kmer_size", 3)
-            ),
-            "similarity_jaccard_threshold": float(
-                split_config.get("similarity_jaccard_threshold", 0.5)
-            ),
-            **grouping,
-            "unique_sequences": {
-                name: len(sequences) for name, (sequences, _) in matrices.items()
+            **_similarity_config(split_config["mic"]),
+            **mic_grouping,
+            "rows": {
+                name: int(len(frame)) for name, frame in mic_splits.items()
             },
-            "rows": {name: int(len(frame)) for name, frame in splits.items()},
         },
         "training": {
-            "seed": seed,
-            "epochs_requested": int(training_config.get("epochs", 100)),
-            "epochs_completed": len(history),
+            "epochs_requested": int(training_config["epochs"]),
+            "epochs_completed": len(mic_history),
             "best_validation_loss": float(
-                min(float(row["val_loss"]) for row in history)
+                min(row["val_loss"] for row in mic_history)
             ),
-            "loss": "per-target balanced masked Huber",
-            "tensorflow_deterministic_ops": True,
+            "loss": "Huber + same-species pairwise ranking",
+            "species_balance": {
+                "method": "inverse training-row count, normalized to mean one",
+                "sample_weight_by_species": {
+                    name: float(mic_species_weights[name]) for name in species
+                },
+            },
+            "ranking_weight": float(training_config["ranking_weight"]),
+            "seed": seed,
         },
-        "metrics": metrics,
+        "metrics": mic_metrics,
     }
-    with metadata_path.open("w", encoding="utf-8") as handle:
-        json.dump(metadata, handle, indent=2, ensure_ascii=False, allow_nan=False)
-    print(f"Saved property model to {model_path}")
-    print(f"Saved similarity-independent metrics to {metadata_path}")
+    _write_json(output_dir / "mic_metadata.json", mic_metadata)
+
+    hc50_train_rows = load_hc50_rows(
+        resolve_path(base_dir, data_config["hc50_train_csv"]),
+        max_length=max_length,
+    )
+    hc50_test_rows = load_hc50_rows(
+        resolve_path(base_dir, data_config["hc50_test_csv"]),
+        max_length=max_length,
+    )
+    overlap = set(hc50_train_rows["Sequence"]).intersection(
+        hc50_test_rows["Sequence"]
+    )
+    if overlap:
+        raise ValueError(
+            "The official HC50 independent set overlaps the training source."
+        )
+    hc50_splits = _prepare_hc50_splits(
+        hc50_train_rows,
+        split_config=split_config["hc50"],
+    )
+    hc50_mean, hc50_scale = hc50_splits["train"].attrs["normalization"]
+    hc50_test_rows["StandardizedTarget"] = (
+        hc50_test_rows["Log10HC50_uM"].to_numpy(dtype=np.float32) - hc50_mean
+    ) / hc50_scale
+    hc50_model = build_hc50_model(
+        max_length=max_length,
+        **model_config["hc50"],
+    )
+    hc50_history = train_regressor(
+        hc50_model,
+        hc50_splits["train"],
+        hc50_splits["validation"],
+        max_length=max_length,
+        species_to_index=None,
+        **_training_arguments(training_config),
+    )
+    hc50_metrics = {
+        name: _hc50_metrics(
+            hc50_model,
+            frame,
+            mean=hc50_mean,
+            scale=hc50_scale,
+            max_length=max_length,
+            batch_size=int(training_config["batch_size"]),
+        )
+        for name, frame in {
+            **hc50_splits,
+            "independent_test": hc50_test_rows,
+        }.items()
+    }
+    hc50_model_path = output_dir / "hc50_model.keras"
+    hc50_model.save(hc50_model_path)
+    _write_history(output_dir / "hc50_training_log.csv", hc50_history)
+    hc50_manifest = pd.concat(hc50_splits.values(), ignore_index=True)
+    hc50_manifest.to_csv(output_dir / "hc50_split_manifest.csv", index=False)
+    hc50_train_rows.to_csv(output_dir / "normalized_hc50_train.csv", index=False)
+    hc50_test_rows.to_csv(output_dir / "normalized_hc50_test.csv", index=False)
+    hc50_grouping = dict(
+        hc50_splits["train"].attrs.get("similarity_grouping", {})
+    )
+    hc50_metadata = {
+        "model_type": "independent_differentiable_transformer_physicochemical",
+        "target": "log10(HC50_uM)",
+        "target_direction": "higher is safer",
+        "max_length": max_length,
+        "normalization": {
+            "fit_split": "training source train split only",
+            "mean": float(hc50_mean),
+            "std": float(hc50_scale),
+        },
+        "features": {
+            "sequence": "learned amino-acid embedding and small Transformer",
+            "differentiable_physicochemical": [
+                "amino-acid composition",
+                "mean hydrophobicity",
+                "net charge",
+                "hydrophobic fraction",
+                "aromatic fraction",
+                "positive fraction",
+                "alpha-helical hydrophobic moment",
+                "normalized length",
+            ],
+        },
+        "data": {
+            "training_source": str(
+                resolve_path(base_dir, data_config["hc50_train_csv"])
+            ),
+            "independent_test_source": str(
+                resolve_path(base_dir, data_config["hc50_test_csv"])
+            ),
+            "training_source_rows": int(len(hc50_train_rows)),
+            "independent_test_rows": int(len(hc50_test_rows)),
+            "exact_sequence_overlap": 0,
+        },
+        "split": {
+            "method": "connected amino-acid k-mer Jaccard similarity groups",
+            **_similarity_config(split_config["hc50"]),
+            **hc50_grouping,
+            "rows": {
+                name: int(len(frame)) for name, frame in hc50_splits.items()
+            },
+            "independent_test": "official HemoPI2 independent dataset",
+        },
+        "training": {
+            "epochs_requested": int(training_config["epochs"]),
+            "epochs_completed": len(hc50_history),
+            "best_validation_loss": float(
+                min(row["val_loss"] for row in hc50_history)
+            ),
+            "loss": "Huber + pairwise ranking",
+            "ranking_weight": float(training_config["ranking_weight"]),
+            "seed": seed,
+        },
+        "metrics": hc50_metrics,
+    }
+    _write_json(output_dir / "hc50_metadata.json", hc50_metadata)
+
+    summary = {
+        "objective_count": 2,
+        "objectives": [
+            "broad-spectrum log10 MIC; minimize",
+            "log10 HC50; maximize",
+        ],
+        "mic_model": str(mic_model_path),
+        "mic_metadata": str(output_dir / "mic_metadata.json"),
+        "hc50_model": str(hc50_model_path),
+        "hc50_metadata": str(output_dir / "hc50_metadata.json"),
+    }
+    _write_json(output_dir / "training_summary.json", summary)
+    print(f"Saved MIC predictor to {mic_model_path}")
+    print(f"Saved HC50 predictor to {hc50_model_path}")
 
 
 if __name__ == "__main__":
     main()
 
 
-__all__ = ["train_model"]
+__all__ = ["train_regressor"]

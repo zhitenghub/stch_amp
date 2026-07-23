@@ -60,10 +60,9 @@ def _source_sha256(path: Path) -> str:
 class CandidateEvaluator:
     """Frozen two-objective evaluator independent of the VAE.
 
-    Both objectives are minimized: ``F1`` is negative broad standardized
-    Activity and ``F2`` is negative predicted ``log10(HC50_uM)``. Sequence
-    validity and broad physicochemical checks are handled as constraints, not
-    extra optimization objectives.
+    Both objectives are minimized: ``F1`` is broad standardized log10 MIC and
+    ``F2`` is negative predicted ``log10(HC50_uM)``. Sequence validity and
+    broad physicochemical checks are constraints, not extra objectives.
     """
 
     def __init__(
@@ -72,7 +71,7 @@ class CandidateEvaluator:
         property_predictor: object,
         constraint_config: object,
         cache_path: str | Path | None = None,
-        cache_namespace: str = "two-objective-property-model-v1",
+        cache_namespace: str = "mic-hc50-property-model-v2",
         infeasible_objective: float = 1_000.0,
     ) -> None:
         self.property_predictor = property_predictor
@@ -158,8 +157,8 @@ class CandidateEvaluator:
 
         prediction = self.property_predictor.predict(valid_sequences)
         objectives = np.asarray(_value(prediction, "objectives"), dtype=np.float64)
-        broad = np.asarray(
-            _value(prediction, "broad_activity_score"),
+        broad_mic = np.asarray(
+            _value(prediction, "broad_log10_mic_score"),
             dtype=np.float64,
         )
         hc50 = np.asarray(_value(prediction, "hc50_um"), dtype=np.float64)
@@ -167,44 +166,61 @@ class CandidateEvaluator:
             _value(prediction, "log10_hc50"),
             dtype=np.float64,
         )
-        activity = np.asarray(
-            _value(prediction, "activity_by_species"),
+        mic_um = np.asarray(
+            _value(prediction, "mic_um_by_species"),
             dtype=np.float64,
         )
-        standardized_activity = np.asarray(
-            _value(prediction, "standardized_activity_by_species"),
+        log10_mic = np.asarray(
+            _value(prediction, "log10_mic_by_species"),
+            dtype=np.float64,
+        )
+        standardized_mic = np.asarray(
+            _value(prediction, "standardized_log10_mic_by_species"),
             dtype=np.float64,
         )
         species = tuple(str(value) for value in _value(prediction, "species"))
         count = len(valid_sequences)
         if objectives.shape != (count, 2):
             raise RuntimeError("Property predictor returned invalid objective shape.")
-        if activity.shape != (count, len(species)) or standardized_activity.shape != (
-            count,
-            len(species),
+        expected_species_shape = (count, len(species))
+        if any(
+            values.shape != expected_species_shape
+            for values in (mic_um, log10_mic, standardized_mic)
         ):
             raise RuntimeError("Property predictor returned invalid species shape.")
-        arrays = (objectives, broad, hc50, log10_hc50, activity, standardized_activity)
+        arrays = (
+            objectives,
+            broad_mic,
+            hc50,
+            log10_hc50,
+            mic_um,
+            log10_mic,
+            standardized_mic,
+        )
         if not all(np.all(np.isfinite(values)) for values in arrays):
             raise RuntimeError("Property predictor returned a non-finite value.")
-        if np.any(hc50 <= 0.0):
-            raise RuntimeError("Property predictor returned non-positive HC50.")
+        if np.any(hc50 <= 0.0) or np.any(mic_um <= 0.0):
+            raise RuntimeError("Property predictor returned a non-positive concentration.")
 
         for index, sequence in enumerate(valid_sequences):
             records[sequence].update(
                 {
-                    "broad_activity_score": float(broad[index]),
-                    "activity_semantics": "source Activity; larger is stronger",
+                    "broad_log10_mic_score": float(broad_mic[index]),
+                    "mic_semantics": "MIC in uM; lower is stronger",
                     "F1": float(objectives[index, 0]),
                     "hc50_um": float(hc50[index]),
                     "log10_hc50": float(log10_hc50[index]),
                     "F2": float(objectives[index, 1]),
-                    "activity_by_species": {
-                        name: float(activity[index, column])
+                    "mic_um_by_species": {
+                        name: float(mic_um[index, column])
                         for column, name in enumerate(species)
                     },
-                    "standardized_activity_by_species": {
-                        name: float(standardized_activity[index, column])
+                    "log10_mic_by_species": {
+                        name: float(log10_mic[index, column])
+                        for column, name in enumerate(species)
+                    },
+                    "standardized_log10_mic_by_species": {
+                        name: float(standardized_mic[index, column])
                         for column, name in enumerate(species)
                     },
                 }

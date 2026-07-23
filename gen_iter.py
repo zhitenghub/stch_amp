@@ -79,13 +79,15 @@ def _write_json(path: Path, value: Any) -> None:
 def _flatten_record(record: Mapping[str, Any]) -> dict[str, object]:
     flattened: dict[str, object] = {}
     for key, value in record.items():
-        if key in {"activity_by_species", "standardized_activity_by_species"} and isinstance(
-            value,
-            Mapping,
-        ):
-            prefix = "Activity" if key == "activity_by_species" else "z_Activity"
-            for species, activity in value.items():
-                flattened[f"{prefix}_{species}"] = activity
+        species_fields = {
+            "mic_um_by_species": "MIC_uM",
+            "log10_mic_by_species": "log10_MIC_uM",
+            "standardized_log10_mic_by_species": "z_log10_MIC",
+        }
+        if key in species_fields and isinstance(value, Mapping):
+            prefix = species_fields[key]
+            for species, measurement in value.items():
+                flattened[f"{prefix}_{species}"] = measurement
         elif isinstance(value, (list, tuple)):
             flattened[key] = ";".join(str(item) for item in value)
         elif isinstance(value, Mapping):
@@ -177,9 +179,11 @@ def _write_scored_batch(
             "unique_count": unique_count,
             "unique_fraction": unique_count / max(len(batch.sequences), 1),
             "target_quality_definition": {
-                "min_broad_activity_score": elite_config.min_broad_activity_score,
+                "max_broad_log10_mic_score": (
+                    elite_config.max_broad_log10_mic_score
+                ),
                 "min_hc50_um": elite_config.min_hc50_um,
-                "near_activity_margin": elite_config.near_activity_margin,
+                "near_log10_mic_margin": elite_config.near_log10_mic_margin,
                 "near_log10_hc50_margin": elite_config.near_log10_hc50_margin,
             },
             "objective_median": (
@@ -660,8 +664,19 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
 
     predictor_config = config["predictor"]
     property_predictor = DifferentiablePropertyPredictor(
-        resolve_path(base_dir, predictor_config["model_path"]),
-        resolve_path(base_dir, predictor_config["metadata_path"]),
+        mic_model_path=resolve_path(base_dir, predictor_config["mic_model_path"]),
+        mic_metadata_path=resolve_path(
+            base_dir,
+            predictor_config["mic_metadata_path"],
+        ),
+        hc50_model_path=resolve_path(
+            base_dir,
+            predictor_config["hc50_model_path"],
+        ),
+        hc50_metadata_path=resolve_path(
+            base_dir,
+            predictor_config["hc50_metadata_path"],
+        ),
     )
     evaluator = CandidateEvaluator(
         property_predictor=property_predictor,
@@ -978,7 +993,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         "config": str(Path(config_path).resolve()),
         "objective_count": 2,
         "objectives": [
-            "F1=-broad_standardized_source_Activity",
+            "F1=broad_standardized_log10_MIC_uM",
             "F2=-log10(HC50_uM)",
         ],
         "cycles_completed": len(cycle_summaries),
@@ -989,7 +1004,10 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         "cycles": cycle_summaries,
         "final_encoder": str(current_encoder),
         "final_decoder": str(current_decoder),
-        "property_model": str(property_predictor.model_path),
+        "property_models": {
+            "mic": str(property_predictor.mic_model_path),
+            "hc50": str(property_predictor.hc50_model_path),
+        },
         "vae_model_type": "small_transformer_vae",
         "latent_guidance": "preference-guided smooth Tchebycheff",
         "formal_pareto_stage": "10-generation discrete sequence NSGA-II per outer cycle",
