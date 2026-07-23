@@ -1,29 +1,47 @@
 {
   "project_root": "..",
   "data": {
-    "activity_data_dir": "data",
+    "mic_data_dir": "data",
     "species": ["EC", "EF", "ES", "KP", "PA", "SA"],
-    "hc50_csvs": [
-      "external/hemopi2/Dataset/cross_val_dataset.csv",
-      "external/hemopi2/Dataset/independent_dataset.csv"
-    ]
+    "hc50_train_csv": "external/hemopi2/Dataset/cross_val_dataset.csv",
+    "hc50_test_csv": "external/hemopi2/Dataset/independent_dataset.csv"
   },
   "split": {
-    "train_fraction": 0.8,
-    "validation_fraction": 0.1,
-    "test_fraction": 0.1,
-    "seed": 29,
-    "similarity_kmer_size": 3,
-    "similarity_jaccard_threshold": 0.5
+    "mic": {
+      "train_fraction": 0.8,
+      "validation_fraction": 0.1,
+      "test_fraction": 0.1,
+      "seed": 29,
+      "similarity_kmer_size": 3,
+      "similarity_jaccard_threshold": 0.5
+    },
+    "hc50": {
+      "train_fraction": 0.85,
+      "validation_fraction": 0.15,
+      "seed": 31,
+      "similarity_kmer_size": 3,
+      "similarity_jaccard_threshold": 0.5
+    }
   },
   "model": {
     "max_length": 60,
-    "model_dim": 64,
-    "num_heads": 4,
-    "feed_forward_dim": 128,
-    "transformer_blocks": 2,
-    "dense_units": 128,
-    "dropout": 0.1
+    "mic": {
+      "model_dim": 64,
+      "num_heads": 4,
+      "feed_forward_dim": 128,
+      "transformer_blocks": 2,
+      "species_embedding_dim": 16,
+      "dense_units": 128,
+      "dropout": 0.1
+    },
+    "hc50": {
+      "model_dim": 64,
+      "num_heads": 4,
+      "feed_forward_dim": 128,
+      "transformer_blocks": 2,
+      "dense_units": 128,
+      "dropout": 0.1
+    }
   },
   "training": {
     "seed": 29,
@@ -31,6 +49,8 @@
     "batch_size": 128,
     "learning_rate": 0.0003,
     "huber_delta": 1.0,
+    "ranking_weight": 0.05,
+    "ranking_minimum_difference": 0.1,
     "early_stopping_patience": 12,
     "early_stopping_min_delta": 0.0001,
     "gradient_clip_norm": 1.0,

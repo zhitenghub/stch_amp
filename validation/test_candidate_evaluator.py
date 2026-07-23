@@ -25,17 +25,18 @@ class FakePropertyPredictor:
     def predict(self, sequences):
         self.calls += 1
         count = len(sequences)
-        activity = np.tile(np.arange(6, dtype=float), (count, 1))
-        broad = np.arange(count, dtype=float) + 0.5
+        log10_mic = np.tile(np.arange(6, dtype=float), (count, 1))
+        broad_mic = np.arange(count, dtype=float) + 0.5
         log_hc50 = np.arange(count, dtype=float) + 2.0
         return {
             "species": ("EC", "EF", "ES", "KP", "PA", "SA"),
-            "activity_by_species": activity,
-            "standardized_activity_by_species": activity / 10.0,
-            "broad_activity_score": broad,
+            "mic_um_by_species": 10.0**log10_mic,
+            "log10_mic_by_species": log10_mic,
+            "standardized_log10_mic_by_species": log10_mic / 10.0,
+            "broad_log10_mic_score": broad_mic,
             "log10_hc50": log_hc50,
             "hc50_um": 10.0**log_hc50,
-            "objectives": np.column_stack((-broad, -log_hc50)),
+            "objectives": np.column_stack((broad_mic, -log_hc50)),
         }
 
 
@@ -63,11 +64,11 @@ def test_two_objectives_and_cache(monkeypatch, tmp_path):
     evaluator.close()
 
     assert first.objectives.shape == (2, 2)
-    assert np.allclose(first.objectives, [[-0.5, -2.0], [-1.5, -3.0]])
+    assert np.allclose(first.objectives, [[0.5, -2.0], [1.5, -3.0]])
     assert np.all(second.feasible)
     assert predictor.calls == 1
     assert first.records[0]["hc50_um"] == 100.0
-    assert first.records[0]["activity_by_species"]["EC"] == 0.0
+    assert first.records[0]["mic_um_by_species"]["EC"] == 1.0
 
 
 def test_invalid_sequence_does_not_reach_property_predictor(monkeypatch):
