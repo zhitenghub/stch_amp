@@ -69,8 +69,8 @@ def _validated_objectives(
     expected_count: int,
 ) -> np.ndarray:
     values = np.asarray(objectives, dtype=np.float64)
-    if values.shape != (expected_count, 3):
-        raise ValueError("objectives must have shape [N, 3].")
+    if values.shape != (expected_count, 2):
+        raise ValueError("objectives must have shape [N, 2].")
     if not np.all(np.isfinite(values)):
         raise ValueError("objectives contain a non-finite value.")
     values = values.copy()
@@ -104,7 +104,7 @@ class CandidateArchive:
     def empty(cls) -> CandidateArchive:
         """Return an archive with no candidates."""
 
-        return cls((), np.empty((0, 3), dtype=np.float64), ())
+        return cls((), np.empty((0, 2), dtype=np.float64), ())
 
     def merge(
         self,
@@ -258,6 +258,7 @@ def assess_iteration_stop(
     final_candidate_count: int,
     vae_updated: bool,
     previous_stagnant_count: int,
+    updated_vae_has_been_evaluated: bool = False,
     config: IterationStopConfig | None = None,
 ) -> IterationStopDecision:
     """Update stagnation state and decide whether outer iteration should stop."""
@@ -281,6 +282,8 @@ def assess_iteration_stop(
     )
     if not isinstance(vae_updated, bool):
         raise TypeError("vae_updated must be a bool.")
+    if not isinstance(updated_vae_has_been_evaluated, bool):
+        raise TypeError("updated_vae_has_been_evaluated must be a bool.")
 
     monitor_gain = (
         None
@@ -300,7 +303,8 @@ def assess_iteration_stop(
         >= config.min_archive_hypervolume_gain
     )
     cycle_stagnant = bool(
-        monitor_gain is not None
+        updated_vae_has_been_evaluated
+        and monitor_gain is not None
         and not monitor_improved
         and not archive_improved
     )
@@ -315,7 +319,11 @@ def assess_iteration_stop(
         and stagnant_count >= config.patience
     )
     if reached_maximum:
-        reason = "max_cycles_reached"
+        reason = (
+            "max_cycles_reached"
+            if updated_vae_has_been_evaluated
+            else "max_cycles_reached_without_vae_update"
+        )
     elif converged:
         reason = "converged"
     else:
@@ -336,6 +344,7 @@ def assess_iteration_stop(
         "monitor_improved": monitor_improved,
         "archive_improved": archive_improved,
         "vae_updated": vae_updated,
+        "updated_vae_has_been_evaluated": updated_vae_has_been_evaluated,
         "cycle_stagnant": cycle_stagnant,
         "stagnant_count": stagnant_count,
         "final_candidate_count": int(final_candidate_count),

@@ -1,9 +1,8 @@
 """Conservative sequence constraints used by the discrete AMP search.
 
-The MIC, hemolysis, solubility, and toxicity models remain the authoritative
-property predictors.  These checks only reject syntactically invalid,
-pathologically repetitive, or physically extreme sequences before expensive
-model inference.
+The Activity/HC50 model remains the property predictor. These checks only reject
+syntactically invalid, pathologically repetitive, or physically extreme
+sequences before model inference.
 """
 
 from __future__ import annotations
@@ -380,7 +379,7 @@ def repair_sequence(
                     residues, index, alphabet, rng, polar
                 )
 
-        # Correct only clearly extreme charge; MIC remains an optimized model
+        # Correct only clearly extreme charge; Activity remains a model objective
         # property rather than a hand-written positive-charge requirement.
         current = evaluate_sequence("".join(residues), config)
         charge = float(current.metrics["net_charge"])

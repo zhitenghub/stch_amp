@@ -1,0 +1,13 @@
+{
+  "name": "HemoPI2",
+  "upstream_repository": "https://github.com/raghavagps/HemoPI2",
+  "commit": "2b67a5c85422b25ae847100ebaa81ad586950928",
+  "source_archive": "https://github.com/raghavagps/HemoPI2/archive/2b67a5c85422b25ae847100ebaa81ad586950928.tar.gz",
+  "source_archive_sha256": "912bf4537528fcff61a2f8468e567ce6327f571f2249cda6b2a5581ccb7806a3",
+  "model_archive": "https://webs.iiitd.edu.in/raghava/hemopi2/download/Model.zip",
+  "model_archive_sha256": "743e1967b2b646075cef17bbf2dbfba3e3ee9ad8ad30464f4369de2c946f483a",
+  "regression_model_sha256": "72b8afc63ed7803955aae970ab93627bb710fab17db027bf6110a0237abb6955",
+  "license": "GPL-3.0",
+  "license_file": "LICENSE.txt",
+  "retrieved": "2026-07-15"
+}

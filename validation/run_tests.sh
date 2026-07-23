@@ -18,10 +18,3 @@ fi
 
 cd "${REPOSITORY_DIR}"
 python -m pytest -q "${PROJECT_DIR}/validation"
-
-export RUN_EXTERNAL_PREDICTOR_SMOKE=1
-export HEMOPI2_PYTHON="/data/zzt/app/venvs/amp_hemopi2/bin/python"
-export TOXINPRED3_PYTHON="/data/zzt/app/venvs/amp_toxinpred3/bin/python"
-python -m pytest -q \
-  "${PROJECT_DIR}/validation/test_external_predictors.py" \
-  -k real_external_predictors_smoke

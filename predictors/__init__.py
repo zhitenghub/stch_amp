@@ -1,10 +1,4 @@
-"""Lazy exports for optional AMP property predictors.
-
-The predictors depend on different machine-learning stacks.  Keeping imports
-lazy allows configuration and CLI discovery to work even when a particular
-external model environment is not installed; constructing that predictor then
-fails explicitly with its asset/dependency error.
-"""
+"""Lazy exports for the frozen two-objective sequence predictor."""
 
 from __future__ import annotations
 
@@ -13,24 +7,11 @@ from typing import Any
 
 
 _EXPORTS = {
-    "HemoPI2AssetsError": (".hemopi2", "HemoPI2AssetsError"),
-    "HemoPI2Error": (".hemopi2", "HemoPI2Error"),
-    "HemoPI2ExecutionError": (".hemopi2", "HemoPI2ExecutionError"),
-    "HemoPI2Prediction": (".hemopi2", "HemoPI2Prediction"),
-    "HemoPI2Predictor": (".hemopi2", "HemoPI2Predictor"),
-    "ToxinPred3AssetsError": (".toxinpred3", "ToxinPred3AssetsError"),
-    "ToxinPred3Error": (".toxinpred3", "ToxinPred3Error"),
-    "ToxinPred3ExecutionError": (".toxinpred3", "ToxinPred3ExecutionError"),
-    "ToxinPred3InvalidSequenceError": (
-        ".toxinpred3",
-        "ToxinPred3InvalidSequenceError",
+    "DifferentiablePropertyPredictor": (
+        ".property_model",
+        "DifferentiablePropertyPredictor",
     ),
-    "ToxinPred3Prediction": (".toxinpred3", "ToxinPred3Prediction"),
-    "ToxinPred3Predictor": (".toxinpred3", "ToxinPred3Predictor"),
-    "InvalidPeptideSequenceError": (".solrnn", "InvalidPeptideSequenceError"),
-    "SolRNNAssetsError": (".solrnn", "SolRNNAssetsError"),
-    "SolRNNPrediction": (".solrnn", "SolRNNPrediction"),
-    "SolRNNPredictor": (".solrnn", "SolRNNPredictor"),
+    "PropertyPrediction": (".property_model", "PropertyPrediction"),
 }
 
 __all__ = sorted(_EXPORTS)

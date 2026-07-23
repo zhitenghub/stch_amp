@@ -4,8 +4,7 @@
     "output_dir": "${AMP_OUTPUT_ROOT}/intermediate/smoke/generation",
     "intermediate_dir": "${AMP_OUTPUT_ROOT}/intermediate/smoke/work",
     "prediction_cache": "${AMP_OUTPUT_ROOT}/intermediate/smoke/work/predictions.sqlite",
-    "cache_namespace": "transformer-property-aware-smoke__official-predictors-model1",
-    "require_solrnn_in_domain": true,
+    "cache_namespace": "two-objective-property-model-smoke-v1",
     "update_vae": true,
     "show_progress": true,
     "allow_nonstandard_generations": false
@@ -32,31 +31,9 @@
     "local_fraction": 0.7,
     "local_scale": 0.35
   },
-  "predictors": {
-    "mic": {
-      "model_path": "${AMP_OUTPUT_ROOT}/training/mic/mic_cnn.keras",
-      "metadata_path": "${AMP_OUTPUT_ROOT}/training/mic/metadata.json"
-    },
-    "hemopi2": {
-      "tool_dir": "external/hemopi2",
-      "python_executable": "/data/zzt/app/venvs/amp_hemopi2/bin/python",
-      "batch_size": 64,
-      "timeout_seconds": 900,
-      "max_length": 40
-    },
-    "solrnn": {
-      "model_dir": "external/peptide_dashboard/sol-rnn",
-      "batch_size": 64,
-      "verify_checksums": true
-    },
-    "toxinpred3": {
-      "tool_dir": "external/toxinpred3",
-      "python_executable": "/data/zzt/app/venvs/amp_toxinpred3/bin/python",
-      "threshold": 0.38,
-      "model": 1,
-      "batch_size": 64,
-      "timeout_seconds": 900
-    }
+  "predictor": {
+    "model_path": "${AMP_OUTPUT_ROOT}/training/properties/property_model.keras",
+    "metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/metadata.json"
   },
   "constraints": {
     "min_length": 19,
@@ -92,22 +69,32 @@
     "min_elite_fraction": 0.0,
     "min_broad_activity_score": -10.0,
     "min_hc50_um": 0.001,
-    "min_p_soluble": 0.0,
     "near_activity_margin": 0.25,
     "near_log10_hc50_margin": 0.3,
-    "near_solubility_margin": 0.1,
     "min_unique_fraction": 0.0,
     "min_median_edit_distance": 0.0,
     "min_cluster_fraction": 0.0,
     "cluster_identity_threshold": 0.8,
     "min_hypervolume_improvement": -1.0,
-    "max_low_complexity_fraction": 1.0,
-    "max_out_of_domain_fraction": 0.0
+    "max_low_complexity_fraction": 1.0
+  },
+  "tchebycheff": {
+    "enabled": true,
+    "steps": 2,
+    "learning_rate": 0.03,
+    "smooth_temperature": 0.1,
+    "preference_vectors": [[0.2, 0.8], [0.5, 0.5], [0.8, 0.2]],
+    "ideal_point": [-2.0, -2.0],
+    "distance_weight": 0.1,
+    "max_rms_displacement": 0.5,
+    "decoder_temperature": 0.85,
+    "seed": 153,
+    "show_progress": true
   },
   "vae_update": {
     "max_length": 60,
     "beta": 0.05,
-    "property_loss_weight": 0.2,
+    "property_loss_weight": 0.1,
     "learning_rate": 0.00001,
     "epochs": 1,
     "batch_size": 16,
@@ -117,51 +104,8 @@
     "seed": 123,
     "temperature": 0.85,
     "diagnostic_samples": 32,
-    "property_calibration_samples": 32,
-    "property_calibration_local_fraction": 0.7,
-    "property_calibration_local_scale": 0.35,
-    "max_reconstruction_degradation": 1.0,
-    "max_unique_fraction_degradation": 1.0,
-    "max_low_complexity_increase": 1.0,
-    "max_median_edit_distance_degradation": 1.0,
-    "max_cluster_fraction_degradation": 1.0,
     "min_kl_per_dimension": 0.0,
-    "max_relative_kl_drop": 1.0,
     "gradient_clip_norm": 1.0,
-    "show_progress": true
-  },
-  "property_surrogate": {
-    "hidden_dim": 16,
-    "bottleneck_dim": 8,
-    "dropout": 0.0,
-    "learning_rate": 0.001,
-    "pretrain_epochs": 1,
-    "batch_size": 16,
-    "validation_fraction": 0.25,
-    "early_stopping_patience": 1,
-    "min_samples": 4,
-    "max_samples": 64,
-    "max_fallback_to_sampled_ratio": 3.0,
-    "min_sampled_validation_examples": 2,
-    "similarity_kmer_size": 2,
-    "similarity_jaccard_threshold": 0.8,
-    "min_passing_properties": 1,
-    "min_property_spearman": -1.0,
-    "max_property_normalized_rmse": 100.0,
-    "min_noncatastrophic_spearman": -1.0,
-    "max_noncatastrophic_normalized_rmse": 100.0,
-    "seed": 141,
-    "show_progress": true
-  },
-  "latent_hypervolume": {
-    "enabled": true,
-    "steps": 2,
-    "learning_rate": 0.03,
-    "direction_samples": 16,
-    "reference_point": [3.0, 3.0, 3.0],
-    "distance_weight": 0.1,
-    "max_rms_displacement": 0.5,
-    "seed": 153,
     "show_progress": true
   }
 }

@@ -1,9 +1,10 @@
+"""Iterative Transformer-VAE generation with two-objective NSGA-II."""
+
 from __future__ import annotations
 
 import argparse
 import csv
 import json
-import sys
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -21,23 +22,13 @@ from .nsga2.iteration_progress import (
     relative_archive_hypervolume_gain,
 )
 from .nsga2.nsga2_search import NSGA2Config, NSGA2Result, run_nsga2
-from .predictors import HemoPI2Predictor, SolRNNPredictor, ToxinPred3Predictor
-from .predictors.mic_model import SpeciesConditionedMICPredictor
+from .predictors.property_model import DifferentiablePropertyPredictor
 from .reproducibility import set_global_determinism
 from .sequence.fasta_utils import encode_sequences, write_fasta
+from .sequence.similarity_groups import kmer_jaccard_groups
 from .sequence.sequence_constraints import ConstraintConfig
 from .vae.decoder_utils import sample_decoder
-from .vae.latent_hypervolume import (
-    LatentHypervolumeConfig,
-    load_property_surrogate,
-    optimize_latents,
-)
-from .vae.property_surrogate import (
-    PropertyDataset,
-    PropertySurrogateConfig,
-    merge_property_datasets,
-    property_dataset_from_records,
-)
+from .vae.tchebycheff import TchebycheffConfig, optimize_latents
 from .vae.vae_update import (
     EliteSelectionConfig,
     VAEUpdateConfig,
@@ -49,7 +40,7 @@ from .vae.vae_update import (
 )
 
 
-def _known_kwargs(cls, values: Mapping[str, Any]) -> dict[str, Any]:
+def _known_kwargs(cls: type, values: Mapping[str, Any]) -> dict[str, Any]:
     names = {field.name for field in fields(cls)}
     unknown = sorted(set(values).difference(names))
     if unknown:
@@ -88,9 +79,13 @@ def _write_json(path: Path, value: Any) -> None:
 def _flatten_record(record: Mapping[str, Any]) -> dict[str, object]:
     flattened: dict[str, object] = {}
     for key, value in record.items():
-        if key == "pmic_by_species" and isinstance(value, Mapping):
-            for species, pmic in value.items():
-                flattened[f"pMIC_{species}"] = pmic
+        if key in {"activity_by_species", "standardized_activity_by_species"} and isinstance(
+            value,
+            Mapping,
+        ):
+            prefix = "Activity" if key == "activity_by_species" else "z_Activity"
+            for species, activity in value.items():
+                flattened[f"{prefix}_{species}"] = activity
         elif isinstance(value, (list, tuple)):
             flattened[key] = ";".join(str(item) for item in value)
         elif isinstance(value, Mapping):
@@ -112,15 +107,17 @@ def _write_candidate_csv(
     ranks: np.ndarray | None = None,
     crowding: np.ndarray | None = None,
 ) -> None:
+    values = np.asarray(objectives, dtype=np.float64)
+    if values.shape != (len(sequences), 2):
+        raise ValueError("Candidate objectives must have shape [N, 2].")
     rows: list[dict[str, object]] = []
     for index, sequence in enumerate(sequences):
         row = _flatten_record(records[index])
         row.update(
             {
                 "sequence": sequence,
-                "F1": float(objectives[index, 0]),
-                "F2": float(objectives[index, 1]),
-                "F3": float(objectives[index, 2]),
+                "F1": float(values[index, 0]),
+                "F2": float(values[index, 1]),
                 "constraint_violation": float(violations[index]),
                 "feasible": bool(violations[index] <= 1e-12),
             }
@@ -132,7 +129,10 @@ def _write_candidate_csv(
         rows.append(row)
     path.parent.mkdir(parents=True, exist_ok=True)
     if not rows:
-        path.write_text("sequence,F1,F2,F3,constraint_violation,feasible\n", encoding="utf-8")
+        path.write_text(
+            "sequence,F1,F2,constraint_violation,feasible\n",
+            encoding="utf-8",
+        )
         return
     fieldnames: list[str] = []
     for row in rows:
@@ -152,10 +152,10 @@ def _write_scored_batch(
 ) -> dict[str, object]:
     property_mask = elite_quality_mask(batch.objectives, elite_config)
     elite_mask = np.asarray(batch.feasible, dtype=bool) & property_mask
-    records = []
+    records: list[dict[str, object]] = []
     for index, record in enumerate(batch.records):
         annotated = dict(record)
-        annotated["broad_target_property_rule_met"] = bool(property_mask[index])
+        annotated["target_property_rule_met"] = bool(property_mask[index])
         annotated["target_quality_candidate"] = bool(elite_mask[index])
         records.append(annotated)
     _write_candidate_csv(
@@ -166,11 +166,7 @@ def _write_scored_batch(
         records,
     )
     metrics: dict[str, object] = dict(
-        summarize_proposal_quality(
-            batch.objectives,
-            batch.feasible,
-            elite_config,
-        )
+        summarize_proposal_quality(batch.objectives, batch.feasible, elite_config)
     )
     unique_count = len(set(batch.sequences))
     proposal_count = int(metrics["proposal_count"])
@@ -183,67 +179,55 @@ def _write_scored_batch(
             "target_quality_definition": {
                 "min_broad_activity_score": elite_config.min_broad_activity_score,
                 "min_hc50_um": elite_config.min_hc50_um,
-                "min_p_soluble": elite_config.min_p_soluble,
                 "near_activity_margin": elite_config.near_activity_margin,
                 "near_log10_hc50_margin": elite_config.near_log10_hc50_margin,
-                "near_solubility_margin": elite_config.near_solubility_margin,
             },
+            "objective_median": (
+                [float(value) for value in np.median(batch.objectives, axis=0)]
+                if len(batch.objectives)
+                else [None, None]
+            ),
         }
     )
     return metrics
 
 
-def _load_decoder(
+def _load_vae_models(
+    encoder_path: str | Path | None,
     decoder_path: str | Path,
     *,
     latent_dim: int,
     max_length: int,
-    label: str = "decoder",
-) -> Any:
-    try:
-        from tensorflow import keras
-    except ModuleNotFoundError as exc:  # pragma: no cover
-        raise ModuleNotFoundError("TensorFlow is required to sample the VAE decoder.") from exc
-    from .vae.seq_vae import load_decoder
+) -> tuple[object | None, object]:
+    from .vae.seq_vae import load_decoder, load_encoder
 
     decoder = load_decoder(str(Path(decoder_path)))
-    if int(decoder.input_shape[-1]) != int(latent_dim):
-        raise ValueError(
-            f"{label.capitalize()} latent width {decoder.input_shape[-1]} "
-            f"does not match {latent_dim}."
-        )
+    if int(decoder.input_shape[-1]) != latent_dim:
+        raise ValueError("VAE Decoder latent width does not match vae.latent_dim.")
     if int(decoder.output_shape[1]) < max_length:
-        raise ValueError(
-            f"Requested sequence length exceeds the {label} output length."
-        )
-    return decoder
+        raise ValueError("Requested sequence length exceeds Decoder output length.")
+    encoder = None if encoder_path is None else load_encoder(str(Path(encoder_path)))
+    return encoder, decoder
 
 
 @dataclass(frozen=True)
 class VAEPopulationResult:
-    """Decoded VAE proposals and latent-search diagnostics."""
+    """Decoded proposals with latent-guidance diagnostics."""
 
     sequences: tuple[str, ...]
-    latent_optimization: dict[str, object]
+    latent_guidance: dict[str, object]
     latent_history: tuple[dict[str, object], ...]
-    sampled_latents: np.ndarray | None = None
-    latent_origin_ids: tuple[str, ...] = ()
-    source_decoder_id: str | None = None
+    sampled_latents: np.ndarray
+    latent_origin_ids: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        if self.sampled_latents is None:
-            if self.latent_origin_ids or self.source_decoder_id is not None:
-                raise ValueError("Latent metadata requires sampled_latents.")
-            return
         latents = np.asarray(self.sampled_latents, dtype=np.float32).copy()
         if latents.ndim != 2 or latents.shape[0] != len(self.sequences):
             raise ValueError("sampled_latents must align with generated sequences.")
-        if not np.all(np.isfinite(latents)):
-            raise ValueError("sampled_latents contain non-finite values.")
         if len(self.latent_origin_ids) != len(self.sequences):
             raise ValueError("latent_origin_ids must align with generated sequences.")
-        if not self.source_decoder_id:
-            raise ValueError("source_decoder_id is required with sampled_latents.")
+        if not np.all(np.isfinite(latents)):
+            raise ValueError("sampled_latents contain a non-finite value.")
         latents.setflags(write=False)
         object.__setattr__(self, "sampled_latents", latents)
 
@@ -251,8 +235,11 @@ class VAEPopulationResult:
 def _generate_vae_population_result(
     decoder_path: str | Path,
     *,
+    property_predictor: DifferentiablePropertyPredictor | None,
+    guidance_config: TchebycheffConfig,
     encoder_path: str | Path | None = None,
     latent_center_sequences: Sequence[str] = (),
+    latent_center_origin_ids: Sequence[str] = (),
     latent_dim: int,
     population_size: int,
     min_length: int,
@@ -263,62 +250,46 @@ def _generate_vae_population_result(
     local_scale: float = 0.35,
     max_batches: int = 12,
     seed: int = 2025,
-    property_surrogate_path: str | Path | None = None,
-    latent_hypervolume_config: LatentHypervolumeConfig | None = None,
 ) -> VAEPopulationResult:
-    """Generate global and optional elite-centred latent proposals."""
-
     if not 0.0 <= local_fraction <= 1.0:
         raise ValueError("local_fraction must be in [0, 1].")
     if not np.isfinite(local_scale) or local_scale < 0.0:
         raise ValueError("local_scale must be finite and non-negative.")
-
-    decoder = _load_decoder(
+    encoder, decoder = _load_vae_models(
+        encoder_path,
         decoder_path,
         latent_dim=latent_dim,
         max_length=max_length,
     )
     rng = np.random.default_rng(seed)
+    target_count = max(population_size, population_size * oversample_factor)
     unique: dict[str, tuple[np.ndarray, str]] = {}
-    source_decoder_id = str(Path(decoder_path).resolve())
-    batch_size = max(population_size, population_size * oversample_factor)
-    hypervolume_config = (
-        latent_hypervolume_config
-        if latent_hypervolume_config is not None
-        else LatentHypervolumeConfig(enabled=False)
-    )
-    surrogate = None
-    if hypervolume_config.enabled and property_surrogate_path is not None:
-        surrogate = load_property_surrogate(
-            property_surrogate_path,
-            latent_dim=latent_dim,
-        )
-    if not hypervolume_config.enabled:
-        skip_reason: str | None = "disabled"
-    elif property_surrogate_path is None:
-        skip_reason = "no_active_validated_surrogate"
-    else:
-        skip_reason = None
-    batch_summaries: list[dict[str, object]] = []
-    history: list[dict[str, object]] = []
-    decode_batches_attempted = 0
     center_mean: np.ndarray | None = None
     center_std: np.ndarray | None = None
+    center_origins: tuple[str, ...] = ()
     if latent_center_sequences:
-        if encoder_path is None:
+        if encoder is None:
             raise ValueError("encoder_path is required for elite-centred sampling.")
-        from .vae.seq_vae import load_encoder
-
-        encoder = load_encoder(str(Path(encoder_path)))
-        center_tokens = encode_sequences(
-            latent_center_sequences,
+        tokens = encode_sequences(
+            list(latent_center_sequences),
             max_length=int(encoder.input_shape[1]),
         )
-        mean, log_variance, _ = encoder.predict(center_tokens, verbose=0)
+        mean, log_variance, _ = encoder.predict(tokens, verbose=0)
         center_mean = np.asarray(mean, dtype=np.float32)
         center_std = np.exp(0.5 * np.asarray(log_variance, dtype=np.float32))
-        if center_mean.shape[1] != latent_dim:
-            raise ValueError("Elite latent centres do not match vae.latent_dim.")
+        center_origins = (
+            tuple(str(value) for value in latent_center_origin_ids)
+            if latent_center_origin_ids
+            else tuple(f"elite:{index}" for index in range(len(center_mean)))
+        )
+        if len(center_origins) != len(center_mean):
+            raise ValueError("latent_center_origin_ids must align with centres.")
+    elif latent_center_origin_ids:
+        raise ValueError("latent_center_origin_ids require centre sequences.")
+
+    batch_summaries: list[dict[str, object]] = []
+    history: list[dict[str, object]] = []
+    batch_size = target_count
     for batch_index in range(max_batches):
         local_count = (
             int(round(batch_size * local_fraction))
@@ -326,149 +297,99 @@ def _generate_vae_population_result(
             else 0
         )
         global_count = batch_size - local_count
-        latent_parts: list[np.ndarray] = []
+        parts: list[np.ndarray] = []
+        origins: list[str] = []
         if local_count:
-            center_indices = rng.integers(0, len(center_mean), size=local_count)
+            if center_std is None:
+                raise RuntimeError("Elite latent centres are incomplete.")
+            selected = rng.integers(0, len(center_mean), size=local_count)
             noise = rng.normal(size=(local_count, latent_dim)).astype(np.float32)
-            latent_parts.append(
-                center_mean[center_indices]
-                + local_scale * center_std[center_indices] * noise
+            parts.append(
+                center_mean[selected] + local_scale * center_std[selected] * noise
             )
+            origins.extend(f"local:{center_origins[index]}" for index in selected)
         if global_count:
-            latent_parts.append(
+            parts.append(
                 rng.normal(size=(global_count, latent_dim)).astype(np.float32)
             )
-        z = np.concatenate(latent_parts, axis=0)
-        rng.shuffle(z, axis=0)
-        origin_ids = tuple(
-            f"{source_decoder_id}:seed={seed}:batch={batch_index}:row={row}"
-            for row in range(len(z))
-        )
-        if surrogate is not None:
-            optimization = optimize_latents(
-                surrogate,
-                z,
-                hypervolume_config,
-                seed=int(hypervolume_config.seed + seed + batch_index),
+            origins.extend(
+                f"global:seed={seed}:batch={batch_index}:row={row}"
+                for row in range(global_count)
             )
-            z = optimization.latents
-            batch_summaries.append(
-                {
-                    "batch": batch_index,
-                    "applied": optimization.applied,
-                    "reason": optimization.reason,
-                    "initial_approximate_hypervolume": (
-                        optimization.initial_hypervolume
-                    ),
-                    "final_approximate_hypervolume": (
-                        optimization.final_hypervolume
-                    ),
-                    "mean_rms_displacement": (
-                        optimization.mean_rms_displacement
-                    ),
-                    "max_rms_displacement": optimization.max_rms_displacement,
-                    "effective_seed": optimization.effective_seed,
-                }
-            )
-            history.extend(
-                {
-                    "batch": batch_index,
-                    **asdict(step),
-                }
-                for step in optimization.history
-            )
+        latents = np.concatenate(parts, axis=0)
+        permutation = rng.permutation(len(latents))
+        latents = latents[permutation]
+        origins = [origins[int(index)] for index in permutation]
         lengths = rng.integers(
             min_length,
             max_length + 1,
-            size=batch_size,
+            size=len(latents),
             dtype=np.int32,
         )
+        if guidance_config.enabled:
+            if property_predictor is None:
+                raise ValueError("Enabled latent guidance requires a property predictor.")
+            guidance = optimize_latents(
+                decoder,
+                property_predictor,
+                latents,
+                lengths,
+                guidance_config,
+                preference_offset=batch_index * len(latents),
+            )
+            latents = guidance.latents
+            batch_summaries.append(
+                {
+                    "batch": batch_index,
+                    "applied": guidance.applied,
+                    "reason": guidance.reason,
+                    "initial_mean_objectives": guidance.initial_mean_objectives,
+                    "final_mean_objectives": guidance.final_mean_objectives,
+                    "mean_rms_displacement": guidance.mean_rms_displacement,
+                    "max_rms_displacement": guidance.max_rms_displacement,
+                }
+            )
+            history.extend(
+                {"batch": batch_index, **asdict(step)} for step in guidance.history
+            )
         sequences = sample_decoder(
             decoder,
-            z,
+            latents,
             lengths,
             temperature=temperature,
             seed=int(rng.integers(0, 2**31 - 1)),
         )
-        if len(sequences) != len(z):
-            raise RuntimeError("The VAE decoder returned a misaligned sequence batch.")
-        decode_batches_attempted += 1
+        if len(sequences) != len(latents):
+            raise RuntimeError("Decoder returned a misaligned sequence batch.")
         for row, sequence in enumerate(sequences):
             if sequence:
-                unique.setdefault(sequence, (z[row].copy(), origin_ids[row]))
-        if len(unique) >= batch_size:
+                unique.setdefault(sequence, (latents[row].copy(), origins[row]))
+        if len(unique) >= target_count:
             break
     if not unique:
-        raise RuntimeError("The VAE decoder did not produce any non-empty sequence.")
-    initial_hypervolumes = [
-        float(batch["initial_approximate_hypervolume"])
-        for batch in batch_summaries
-    ]
-    final_hypervolumes = [
-        float(batch["final_approximate_hypervolume"])
-        for batch in batch_summaries
-    ]
-    optimized_batches = sum(bool(batch["applied"]) for batch in batch_summaries)
-    if surrogate is not None and optimized_batches == 0:
-        skip_reason = "no_batch_improved"
-    latent_optimization: dict[str, object] = {
-        "enabled": hypervolume_config.enabled,
-        "applied": optimized_batches > 0,
-        "skip_reason": skip_reason,
-        "surrogate_path": (
-            None
-            if property_surrogate_path is None
-            else str(Path(property_surrogate_path))
-        ),
-        "batches_attempted": len(batch_summaries),
-        "batches_optimized": optimized_batches,
-        "decode_batches_attempted": decode_batches_attempted,
-        "direction_samples": hypervolume_config.direction_samples,
-        "configured_steps": hypervolume_config.steps,
-        "reference_point": list(hypervolume_config.reference_point),
-        "mean_initial_approximate_hypervolume": (
-            None
-            if not initial_hypervolumes
-            else float(np.mean(initial_hypervolumes))
-        ),
-        "mean_final_approximate_hypervolume": (
-            None
-            if not final_hypervolumes
-            else float(np.mean(final_hypervolumes))
-        ),
-        "mean_rms_displacement": (
-            0.0
-            if not batch_summaries
-            else float(
-                np.mean(
-                    [float(batch["mean_rms_displacement"]) for batch in batch_summaries]
-                )
-            )
-        ),
-        "max_rms_displacement": (
-            0.0
-            if not batch_summaries
-            else max(
-                float(batch["max_rms_displacement"])
-                for batch in batch_summaries
-            )
-        ),
-        "batches": batch_summaries,
-    }
-    selected_sequences = tuple(list(unique)[:batch_size])
+        raise RuntimeError("Decoder did not produce any non-empty sequence.")
+    selected_sequences = tuple(list(unique)[:target_count])
     selected_latents = np.stack(
         [unique[sequence][0] for sequence in selected_sequences]
-    ).astype(np.float32, copy=False)
-    selected_origins = tuple(
-        unique[sequence][1] for sequence in selected_sequences
     )
+    selected_origins = tuple(unique[sequence][1] for sequence in selected_sequences)
+    applied = sum(bool(item["applied"]) for item in batch_summaries)
+    summary: dict[str, object] = {
+        "enabled": guidance_config.enabled,
+        "applied": applied > 0,
+        "batches_attempted": len(batch_summaries),
+        "batches_applied": applied,
+        "steps": guidance_config.steps,
+        "preference_vectors": guidance_config.preference_vectors,
+        "ideal_point": guidance_config.ideal_point,
+        "batches": batch_summaries,
+    }
     return VAEPopulationResult(
-        sequences=selected_sequences,
-        latent_optimization=latent_optimization,
-        latent_history=tuple(history),
-        sampled_latents=selected_latents,
-        latent_origin_ids=selected_origins,
-        source_decoder_id=source_decoder_id,
+        selected_sequences,
+        summary,
+        tuple(history),
+        selected_latents,
+        selected_origins,
     )
 
 
@@ -477,6 +398,7 @@ def generate_vae_population(
     *,
     encoder_path: str | Path | None = None,
     latent_center_sequences: Sequence[str] = (),
+    latent_center_origin_ids: Sequence[str] = (),
     latent_dim: int,
     population_size: int,
     min_length: int,
@@ -488,12 +410,13 @@ def generate_vae_population(
     max_batches: int = 12,
     seed: int = 2025,
 ) -> list[str]:
-    """Generate VAE proposals without directional latent optimization."""
-
     result = _generate_vae_population_result(
         decoder_path,
+        property_predictor=None,
+        guidance_config=TchebycheffConfig(enabled=False, show_progress=False),
         encoder_path=encoder_path,
         latent_center_sequences=latent_center_sequences,
+        latent_center_origin_ids=latent_center_origin_ids,
         latent_dim=latent_dim,
         population_size=population_size,
         min_length=min_length,
@@ -511,27 +434,29 @@ def generate_vae_population(
 def generate_directional_vae_population(
     decoder_path: str | Path,
     *,
+    property_predictor: DifferentiablePropertyPredictor,
+    tchebycheff_config: TchebycheffConfig,
     encoder_path: str | Path | None = None,
     latent_center_sequences: Sequence[str] = (),
+    latent_center_origin_ids: Sequence[str] = (),
     latent_dim: int,
     population_size: int,
     min_length: int,
     max_length: int,
     temperature: float,
-    property_surrogate_path: str | Path | None,
-    latent_hypervolume_config: LatentHypervolumeConfig,
     oversample_factor: int = 3,
     local_fraction: float = 0.70,
     local_scale: float = 0.35,
     max_batches: int = 12,
     seed: int = 2025,
 ) -> VAEPopulationResult:
-    """Generate proposals after optional directional optimization of one z batch."""
-
     return _generate_vae_population_result(
         decoder_path,
+        property_predictor=property_predictor,
+        guidance_config=tchebycheff_config,
         encoder_path=encoder_path,
         latent_center_sequences=latent_center_sequences,
+        latent_center_origin_ids=latent_center_origin_ids,
         latent_dim=latent_dim,
         population_size=population_size,
         min_length=min_length,
@@ -542,8 +467,6 @@ def generate_directional_vae_population(
         local_scale=local_scale,
         max_batches=max_batches,
         seed=seed,
-        property_surrogate_path=property_surrogate_path,
-        latent_hypervolume_config=latent_hypervolume_config,
     )
 
 
@@ -557,66 +480,32 @@ def generate_fixed_vae_samples(
     temperature: float,
     seed: int,
 ) -> list[str]:
-    """Generate a fixed comparison batch while retaining duplicate sequences."""
-
     if sample_count < 1:
         raise ValueError("sample_count must be positive.")
-    if min_length < 1 or max_length < min_length:
-        raise ValueError("Invalid fixed-sampling length range.")
-    decoder = _load_decoder(
+    _, decoder = _load_vae_models(
+        None,
         decoder_path,
         latent_dim=latent_dim,
         max_length=max_length,
     )
     rng = np.random.default_rng(seed)
-    z = rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
+    latents = rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
     lengths = rng.integers(
-        min_length, max_length + 1, size=sample_count, dtype=np.int32
+        min_length,
+        max_length + 1,
+        size=sample_count,
+        dtype=np.int32,
     )
     sequences = sample_decoder(
         decoder,
-        z,
+        latents,
         lengths,
         temperature=temperature,
         seed=int(rng.integers(0, 2**31 - 1)),
     )
     if len(sequences) != sample_count:
-        raise RuntimeError("The VAE decoder returned an incomplete fixed sample.")
+        raise RuntimeError("Decoder returned an incomplete fixed sample.")
     return sequences
-
-
-def _construct_predictors(config: Mapping[str, Any], base_dir: Path):
-    mic_config = config["mic"]
-    hemo_config = config["hemopi2"]
-    sol_config = config["solrnn"]
-    toxin_config = config["toxinpred3"]
-    mic = SpeciesConditionedMICPredictor(
-        resolve_path(base_dir, mic_config["model_path"]),
-        resolve_path(base_dir, mic_config["metadata_path"]),
-    )
-    hemo_python = hemo_config.get("python_executable") or sys.executable
-    hemo = HemoPI2Predictor(
-        tool_dir=resolve_path(base_dir, hemo_config["tool_dir"]),
-        python_executable=hemo_python,
-        batch_size=int(hemo_config.get("batch_size", 512)),
-        timeout_seconds=float(hemo_config.get("timeout_seconds", 900)),
-        max_length=int(hemo_config.get("max_length", 40)),
-    )
-    sol = SolRNNPredictor(
-        resolve_path(base_dir, sol_config["model_dir"]),
-        batch_size=int(sol_config.get("batch_size", 256)),
-        verify_checksums=bool(sol_config.get("verify_checksums", True)),
-    )
-    toxin_python = toxin_config.get("python_executable") or sys.executable
-    toxin = ToxinPred3Predictor(
-        tool_dir=resolve_path(base_dir, toxin_config["tool_dir"]),
-        python_executable=toxin_python,
-        threshold=float(toxin_config.get("threshold", 0.38)),
-        model=int(toxin_config.get("model", 2)),
-        batch_size=int(toxin_config.get("batch_size", 512)),
-        timeout_seconds=float(toxin_config.get("timeout_seconds", 900)),
-    )
-    return mic, hemo, sol, toxin
 
 
 def _save_nsga_result(cycle_dir: Path, result: NSGA2Result) -> None:
@@ -636,12 +525,11 @@ def _save_nsga_result(cycle_dir: Path, result: NSGA2Result) -> None:
         ranks=result.ranks,
         crowding=result.crowding_distance,
     )
-    pareto_violations = np.zeros(len(result.pareto_sequences), dtype=np.float64)
     _write_candidate_csv(
         cycle_dir / "pareto_candidates.csv",
         result.pareto_sequences,
         result.pareto_objectives,
-        pareto_violations,
+        np.zeros(len(result.pareto_sequences), dtype=np.float64),
         result.pareto_records,
     )
     write_fasta(
@@ -654,42 +542,38 @@ def _save_nsga_result(cycle_dir: Path, result: NSGA2Result) -> None:
     _write_json(cycle_dir / "generation_history.json", result.history)
 
 
-def _merge_elite_candidates(
+def _merge_elites(
     archive: CandidateArchive,
     result: NSGA2Result,
-    elite_config: EliteSelectionConfig,
+    config: EliteSelectionConfig,
 ) -> CandidateArchive:
-    elite = elite_quality_mask(result.pareto_objectives, elite_config)
-    in_domain = np.asarray(
-        [bool(record.get("solrnn_in_domain", False)) for record in result.pareto_records],
-        dtype=bool,
+    mask = elite_quality_mask(result.pareto_objectives, config)
+    return archive.merge(
+        tuple(
+            sequence
+            for index, sequence in enumerate(result.pareto_sequences)
+            if mask[index]
+        ),
+        result.pareto_objectives[mask],
+        tuple(
+            record
+            for index, record in enumerate(result.pareto_records)
+            if mask[index]
+        ),
     )
-    elite &= in_domain
-    sequences = tuple(
-        sequence
-        for index, sequence in enumerate(result.pareto_sequences)
-        if elite[index]
-    )
-    records = tuple(
-        record
-        for index, record in enumerate(result.pareto_records)
-        if elite[index]
-    )
-    return archive.merge(sequences, result.pareto_objectives[elite], records)
 
 
 def _write_final_candidates(output_dir: Path, archive: CandidateArchive) -> None:
-    violations = np.zeros(len(archive.sequences), dtype=np.float64)
-    records = []
+    records: list[dict[str, object]] = []
     for record in archive.records:
         annotated = dict(record)
-        annotated["broad_elite_final_candidate"] = True
+        annotated["final_pareto_elite"] = True
         records.append(annotated)
     _write_candidate_csv(
         output_dir / "final_candidates.csv",
         archive.sequences,
         archive.objectives,
-        violations,
+        np.zeros(len(archive.sequences), dtype=np.float64),
         records,
     )
     write_fasta(
@@ -701,63 +585,18 @@ def _write_final_candidates(output_dir: Path, archive: CandidateArchive) -> None
     )
 
 
-def _write_property_dataset(path: Path, dataset: PropertyDataset) -> None:
-    """Persist the frozen-predictor labels used to train g(z)."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(
-            ["sequence", "broad_activity_score", "log10_hc50", "p_soluble"]
-        )
-        for sequence, values in zip(dataset.sequences, dataset.values):
-            writer.writerow([sequence, *[float(value) for value in values]])
-
-
-def _write_property_dataset_npz(path: Path, dataset: PropertyDataset) -> None:
-    """Persist labels and optional generation latents without pickle objects."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    latent_width = (
-        0 if dataset.sampled_latents is None else dataset.sampled_latents.shape[1]
-    )
-    latents = (
-        np.empty((len(dataset.sequences), latent_width), dtype=np.float32)
-        if dataset.sampled_latents is None
-        else dataset.sampled_latents
-    )
-    np.savez_compressed(
-        path,
-        sequences=np.asarray(dataset.sequences, dtype=str),
-        properties=dataset.values,
-        property_names=np.asarray(
-            ["broad_activity_score", "log10_hc50", "p_soluble"],
-            dtype=str,
-        ),
-        sampled_latents=latents,
-        sampled_latent_mask=dataset.sampled_latent_mask,
-        latent_origin_ids=np.asarray(
-            [value or "" for value in dataset.latent_origin_ids],
-            dtype=str,
-        ),
-        source_decoder_ids=np.asarray(
-            [value or "" for value in dataset.source_decoder_ids],
-            dtype=str,
-        ),
-    )
-
-
-def _write_latent_history(
+def _write_guidance_history(
     path: Path,
     history: Sequence[Mapping[str, object]],
 ) -> None:
-    """Persist the step-by-step latent hypervolume trajectory."""
-
     fieldnames = [
         "batch",
         "step",
         "loss",
-        "approximate_hypervolume",
+        "property_loss",
+        "distance_loss",
+        "mean_f1",
+        "mean_f2",
         "mean_rms_displacement",
         "max_rms_displacement",
     ]
@@ -773,110 +612,82 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     pipeline_config = config["pipeline"]
     if "outer_cycles" in pipeline_config:
         raise ValueError(
-            "pipeline.outer_cycles is obsolete; configure adaptive limits in "
-            "the top-level stopping section."
+            "pipeline.outer_cycles is obsolete; use the top-level stopping section."
         )
     vae_config = config["vae"]
-    nsga_values = dict(config["nsga2"])
     constraint_config = ConstraintConfig(
         **_known_kwargs(ConstraintConfig, config.get("constraints", {}))
     )
+    nsga_values = dict(config["nsga2"])
     generations = int(nsga_values.get("generations", 10))
-    if generations != 10 and not bool(pipeline_config.get("allow_nonstandard_generations", False)):
-        raise ValueError(
-            "The production pipeline requires exactly 10 NSGA-II generations. "
-            "Set pipeline.allow_nonstandard_generations only for tests."
-        )
+    if generations != 10 and not bool(
+        pipeline_config.get("allow_nonstandard_generations", False)
+    ):
+        raise ValueError("The formal pipeline requires exactly 10 NSGA-II generations.")
     nsga_values["generations"] = generations
     nsga_values["constraints"] = constraint_config
     nsga_config = NSGA2Config(**_known_kwargs(NSGA2Config, nsga_values))
-    try:
-        import tensorflow as tf
-    except ModuleNotFoundError as exc:  # pragma: no cover - dependency failure
-        raise ModuleNotFoundError(
-            "TensorFlow is required for VAE sampling and frozen model inference."
-        ) from exc
-    set_global_determinism(nsga_config.seed, tf)
     stopping_config = IterationStopConfig(
         **_known_kwargs(IterationStopConfig, config.get("stopping", {}))
     )
+    elite_config = EliteSelectionConfig(
+        **_known_kwargs(EliteSelectionConfig, config.get("elite_selection", {}))
+    )
+    update_config = VAEUpdateConfig(
+        **_known_kwargs(VAEUpdateConfig, config.get("vae_update", {}))
+    )
+    guidance_config = TchebycheffConfig(
+        **_known_kwargs(TchebycheffConfig, config.get("tchebycheff", {}))
+    )
+    try:
+        import tensorflow as tf
+    except ModuleNotFoundError as exc:  # pragma: no cover
+        raise ModuleNotFoundError("TensorFlow is required for generation.") from exc
+    set_global_determinism(nsga_config.seed, tf)
+
     output_dir = resolve_path(base_dir, pipeline_config["output_dir"])
     intermediate_dir = resolve_path(base_dir, pipeline_config["intermediate_dir"])
     if output_dir == intermediate_dir:
-        raise ValueError("pipeline.output_dir and pipeline.intermediate_dir must differ.")
-    if output_dir.exists() and any(output_dir.iterdir()):
-        raise FileExistsError(
-            f"Output directory is not empty: {output_dir}. Choose a new pipeline.output_dir "
-            "for each run so stale final results cannot be mistaken for current results."
-        )
+        raise ValueError("pipeline output and intermediate directories must differ.")
     cycles_dir = intermediate_dir / "cycles"
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise FileExistsError(f"Output directory is not empty: {output_dir}")
     if cycles_dir.exists() and any(cycles_dir.iterdir()):
-        raise FileExistsError(
-            f"Cycle directory is not empty: {cycles_dir}. Choose a new "
-            "pipeline.intermediate_dir for each run."
-        )
+        raise FileExistsError(f"Cycle directory is not empty: {cycles_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
     intermediate_dir.mkdir(parents=True, exist_ok=True)
     _write_json(intermediate_dir / "resolved_config.json", config)
-    cache_path = resolve_path(base_dir, pipeline_config["prediction_cache"])
 
-    mic, hemo, sol, toxin = _construct_predictors(config["predictors"], base_dir)
+    predictor_config = config["predictor"]
+    property_predictor = DifferentiablePropertyPredictor(
+        resolve_path(base_dir, predictor_config["model_path"]),
+        resolve_path(base_dir, predictor_config["metadata_path"]),
+    )
     evaluator = CandidateEvaluator(
-        mic_predictor=mic,
-        hemopi2_predictor=hemo,
-        solrnn_predictor=sol,
-        toxinpred3_predictor=toxin,
+        property_predictor=property_predictor,
         constraint_config=constraint_config,
-        cache_path=cache_path,
-        cache_namespace=str(pipeline_config.get("cache_namespace", "official-models-v1")),
-        require_solrnn_in_domain=bool(
-            pipeline_config.get("require_solrnn_in_domain", True)
+        cache_path=resolve_path(base_dir, pipeline_config["prediction_cache"]),
+        cache_namespace=str(
+            pipeline_config.get("cache_namespace", "two-objective-model-v1")
         ),
     )
     current_encoder = resolve_path(base_dir, vae_config["encoder_path"])
     current_decoder = resolve_path(base_dir, vae_config["decoder_path"])
     uniref_path = resolve_path(base_dir, vae_config["uniref_csv"])
-    elite_config = EliteSelectionConfig(
-        **_known_kwargs(
-            EliteSelectionConfig,
-            config.get("elite_selection", {}),
-        )
-    )
-    update_config = VAEUpdateConfig(
-        **_known_kwargs(VAEUpdateConfig, config.get("vae_update", {}))
-    )
-    surrogate_config = PropertySurrogateConfig(
-        **_known_kwargs(
-            PropertySurrogateConfig,
-            config.get("property_surrogate", {}),
-        )
-    )
-    hypervolume_values = config.get("latent_hypervolume")
-    hypervolume_config = (
-        LatentHypervolumeConfig(enabled=False)
-        if hypervolume_values is None
-        else LatentHypervolumeConfig(
-            **_known_kwargs(LatentHypervolumeConfig, hypervolume_values)
-        )
-    )
     replay_pool: list[str] | None = None
+    archive = empty_candidate_archive()
     cycle_summaries: list[dict[str, object]] = []
-    candidate_archive = empty_candidate_archive()
-    property_dataset = PropertyDataset((), np.empty((0, 3), dtype=np.float32))
-    current_surrogate: Path | None = None
-    latent_center_sequences: tuple[str, ...] = ()
+    latent_centres: tuple[str, ...] = ()
+    latent_centre_origins: tuple[str, ...] = ()
     previous_monitor_fraction: float | None = None
     stagnant_count = 0
+    update_ever_succeeded = False
     stop_reason: str | None = None
     try:
-        cycles = range(stopping_config.max_cycles)
-        if bool(pipeline_config.get("show_progress", False)):
-            try:
-                from tqdm.auto import tqdm
-            except ModuleNotFoundError as exc:  # pragma: no cover
-                raise ModuleNotFoundError(
-                    "tqdm is required when pipeline.show_progress is enabled."
-                ) from exc
+        cycles: Sequence[int] = range(stopping_config.max_cycles)
+        if bool(pipeline_config.get("show_progress", True)):
+            from tqdm.auto import tqdm
+
             cycles = tqdm(
                 cycles,
                 total=stopping_config.max_cycles,
@@ -884,9 +695,11 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 unit="cycle",
             )
         for cycle in cycles:
+            updated_vae_has_been_evaluated = update_ever_succeeded
             cycle_dir = cycles_dir / f"cycle_{cycle:03d}"
             cycle_dir.mkdir(parents=True, exist_ok=True)
             seed = int(nsga_config.seed + cycle * 10_000)
+
             fixed_sequences = generate_fixed_vae_samples(
                 current_decoder,
                 latent_dim=int(vae_config["latent_dim"]),
@@ -909,16 +722,21 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 fixed_batch,
                 elite_config,
             )
-            fixed_metrics["measurement_scope"] = (
-                "fixed_decoder_samples_for_cross_cycle_comparison"
+            fixed_metrics.update(
+                {
+                    "measurement_scope": "fixed_decoder_samples",
+                    "seed": stopping_config.monitor_seed,
+                }
             )
-            fixed_metrics["seed"] = stopping_config.monitor_seed
             _write_json(cycle_dir / "vae_fixed_metrics.json", fixed_metrics)
 
-            proposal_generation = generate_directional_vae_population(
+            generation = generate_directional_vae_population(
                 current_decoder,
+                property_predictor=property_predictor,
+                tchebycheff_config=guidance_config,
                 encoder_path=current_encoder,
-                latent_center_sequences=latent_center_sequences,
+                latent_center_sequences=latent_centres,
+                latent_center_origin_ids=latent_centre_origins,
                 latent_dim=int(vae_config["latent_dim"]),
                 population_size=nsga_config.population_size,
                 min_length=constraint_config.min_length,
@@ -928,46 +746,30 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 local_fraction=float(vae_config.get("local_fraction", 0.70)),
                 local_scale=float(vae_config.get("local_scale", 0.35)),
                 seed=seed,
-                property_surrogate_path=(
-                    current_surrogate if cycle > 0 else None
-                ),
-                latent_hypervolume_config=hypervolume_config,
             )
-            initial = list(proposal_generation.sequences)
-            latent_optimization = dict(proposal_generation.latent_optimization)
-            if (
-                cycle == 0
-                and hypervolume_config.enabled
-                and not latent_optimization["applied"]
-            ):
-                latent_optimization["skip_reason"] = (
-                    "initial_cycle_collects_surrogate_training_data"
-                )
-            _write_json(
-                cycle_dir / "latent_hypervolume.json",
-                latent_optimization,
-            )
-            _write_latent_history(
-                cycle_dir / "latent_hypervolume_history.csv",
-                proposal_generation.latent_history,
+            initial = list(generation.sequences)
+            _write_json(cycle_dir / "latent_guidance.json", generation.latent_guidance)
+            _write_guidance_history(
+                cycle_dir / "latent_guidance_history.csv",
+                generation.latent_history,
             )
             _write_json(
                 cycle_dir / "latent_sampling.json",
                 {
                     "mode": (
                         "elite_centred_plus_global"
-                        if latent_center_sequences
+                        if latent_centres
                         else "global_standard_normal"
                     ),
-                    "elite_centres": len(latent_center_sequences),
+                    "elite_centres": len(latent_centres),
                     "local_fraction": (
                         float(vae_config.get("local_fraction", 0.70))
-                        if latent_center_sequences
+                        if latent_centres
                         else 0.0
                     ),
                     "local_scale": float(vae_config.get("local_scale", 0.35)),
-                    "hypervolume_optimization_applied": bool(
-                        latent_optimization["applied"]
+                    "tchebycheff_applied": bool(
+                        generation.latent_guidance["applied"]
                     ),
                 },
             )
@@ -979,22 +781,21 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 cycle_dir / "vae_proposals.fasta",
             )
             proposal_batch = evaluator.evaluate(initial)
-            if tuple(proposal_batch.sequences) != proposal_generation.sequences:
-                raise RuntimeError(
-                    "Proposal evaluation changed sequence order; latent pairs are unsafe."
-                )
             proposal_metrics = _write_scored_batch(
                 cycle_dir / "vae_proposals_scored.csv",
                 proposal_batch,
                 elite_config,
             )
-            proposal_metrics["measurement_scope"] = (
-                "unique_vae_proposals_before_nsga2"
-            )
-            proposal_metrics["latent_hypervolume_applied"] = bool(
-                latent_optimization["applied"]
+            proposal_metrics.update(
+                {
+                    "measurement_scope": "unique_vae_proposals_before_nsga2",
+                    "tchebycheff_applied": bool(
+                        generation.latent_guidance["applied"]
+                    ),
+                }
             )
             _write_json(cycle_dir / "vae_proposal_metrics.json", proposal_metrics)
+
             cycle_nsga_config = NSGA2Config(
                 **{
                     **asdict(nsga_config),
@@ -1004,62 +805,20 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             )
             result = run_nsga2(initial, evaluator, cycle_nsga_config)
             if result.generations_completed != generations:
-                raise RuntimeError("NSGA-II did not complete the configured generations.")
+                raise RuntimeError("NSGA-II did not complete configured generations.")
             _save_nsga_result(cycle_dir, result)
 
-            cycle_property_data = merge_property_datasets(
-                property_dataset_from_records(
-                    fixed_batch.sequences,
-                    fixed_batch.records,
-                ),
-                property_dataset_from_records(
-                    proposal_batch.sequences,
-                    proposal_batch.records,
-                    sampled_latents=proposal_generation.sampled_latents,
-                    latent_origin_ids=(
-                        proposal_generation.latent_origin_ids
-                        if proposal_generation.sampled_latents is not None
-                        else None
-                    ),
-                    source_decoder_id=proposal_generation.source_decoder_id,
-                ),
-                property_dataset_from_records(
-                    result.evaluated_sequences,
-                    result.evaluated_records,
-                ),
-            )
-            property_dataset = merge_property_datasets(
-                property_dataset,
-                cycle_property_data,
-            )
-            _write_property_dataset(
-                cycle_dir / "property_surrogate_training_data.csv",
-                property_dataset,
-            )
-            _write_property_dataset_npz(
-                cycle_dir / "property_surrogate_training_data.npz",
-                property_dataset,
-            )
-            previous_archive = candidate_archive
-            candidate_archive = _merge_elite_candidates(
+            previous_archive = archive
+            archive = _merge_elites(previous_archive, result, elite_config)
+            archive_gain = relative_archive_hypervolume_gain(
                 previous_archive,
-                result,
-                elite_config,
+                archive,
             )
-            archive_hypervolume_gain = relative_archive_hypervolume_gain(
-                previous_archive,
-                candidate_archive,
-            )
-
-            initial_feasible = (
+            feasible_initial = (
                 result.initial_constraint_violation <= nsga_config.constraint_tolerance
             )
-            in_domain = [
-                bool(record.get("solrnn_in_domain", False))
-                for record in result.pareto_records
-            ]
-            if not len(result.pareto_sequences) or not np.any(initial_feasible):
-                elite_selection = {
+            if not len(result.pareto_sequences) or not np.any(feasible_initial):
+                elite_selection: dict[str, object] = {
                     "accepted": False,
                     "reasons": ["empty_pareto_or_no_feasible_initial_population"],
                     "metrics": {"pareto_size": len(result.pareto_sequences)},
@@ -1067,175 +826,179 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 }
             else:
                 decision = select_elite_sequences(
-                    result.initial_objectives[initial_feasible],
+                    result.initial_objectives[feasible_initial],
                     result.pareto_objectives,
                     result.pareto_sequences,
-                    in_domain=in_domain,
                     config=elite_config,
                 )
                 elite_selection = _jsonable(decision)
-            _write_json(
-                cycle_dir / "elite_selection.json",
-                elite_selection,
-            )
-
+            _write_json(cycle_dir / "elite_selection.json", elite_selection)
             elite_indices = tuple(
                 int(index) for index in elite_selection["elite_indices"]
             )
-            elite_sequences = tuple(
-                result.pareto_sequences[index] for index in elite_indices
-            )
+            elites = tuple(result.pareto_sequences[index] for index in elite_indices)
             write_fasta(
                 (
                     (f"elite_{index + 1:04d}", sequence)
-                    for index, sequence in enumerate(elite_sequences)
+                    for index, sequence in enumerate(elites)
                 ),
                 cycle_dir / "vae_update_elites.fasta",
             )
 
-            vae_updated = False
-            update_result: dict[str, object] | None = None
             completed_cycles = cycle + 1
-            update_requested = bool(
+            update_allowed = can_update_vae(completed_cycles, stopping_config)
+            stop_before_update = assess_iteration_stop(
+                completed_cycles=completed_cycles,
+                previous_monitor_target_fraction=previous_monitor_fraction,
+                current_monitor_target_fraction=float(
+                    fixed_metrics["target_quality_fraction"]
+                ),
+                archive_hypervolume_gain=archive_gain,
+                final_candidate_count=len(archive.sequences),
+                vae_updated=False,
+                updated_vae_has_been_evaluated=updated_vae_has_been_evaluated,
+                previous_stagnant_count=stagnant_count,
+                config=stopping_config,
+            )
+            base_update_requested = bool(
                 elite_selection["accepted"]
                 and pipeline_config.get("update_vae", True)
             )
-            update_allowed = can_update_vae(completed_cycles, stopping_config)
-            enough_property_data = (
-                len(property_dataset.sequences) >= surrogate_config.min_samples
+            update_requested = bool(
+                base_update_requested and not stop_before_update.should_stop
             )
-            if update_requested and update_allowed and enough_property_data:
+            vae_updated = False
+            update_result: dict[str, object] | None = None
+            if update_requested and update_allowed:
                 if replay_pool is None:
                     replay_pool = sample_uniref_replay(
                         uniref_path,
                         int(vae_config.get("replay_pool_size", 4096)),
-                        sequence_column=str(vae_config.get("sequence_column", "sequence")),
+                        sequence_column=str(
+                            vae_config.get("sequence_column", "sequence")
+                        ),
                         max_length=update_config.max_length,
                         seed=update_config.seed,
                     )
                 candidate = update_vae(
                     current_encoder,
                     current_decoder,
-                    elite_sequences,
+                    elites,
                     replay_pool,
-                    property_dataset,
+                    property_predictor,
                     cycle_dir / "vae_candidate",
                     config=update_config,
-                    surrogate_config=surrogate_config,
-                    existing_surrogate_path=current_surrogate,
-                    property_prediction_function=(
-                        evaluator.predict_property_records
-                    ),
+                    guidance_config=guidance_config,
                 )
                 update_result = _jsonable(candidate)
                 update_result["adopted_for_next_cycle"] = bool(candidate.accepted)
+                _write_json(cycle_dir / "vae_update_result.json", update_result)
                 if candidate.accepted:
                     current_encoder = Path(candidate.encoder_path)
                     current_decoder = Path(candidate.decoder_path)
-                    current_surrogate = Path(candidate.surrogate_path)
-                    latent_center_sequences = elite_sequences
+                    latent_centres = elites
+                    groups = kmer_jaccard_groups(
+                        elites,
+                        kmer_size=3,
+                        jaccard_threshold=0.5,
+                    )
+                    latent_centre_origins = tuple(
+                        f"elite_similarity_group:{int(group)}"
+                        for group in groups.labels
+                    )
                     vae_updated = True
-                _write_json(cycle_dir / "vae_update_result.json", update_result)
-            elif update_requested and not enough_property_data:
+                    update_ever_succeeded = True
+            elif base_update_requested:
+                reason = (
+                    "iteration_stopping_before_next_cycle"
+                    if stop_before_update.should_stop
+                    else "no_later_cycle_available_to_use_updated_vae"
+                )
                 update_result = {
                     "accepted": False,
                     "adopted_for_next_cycle": False,
                     "skipped": True,
-                    "reasons": ["insufficient_property_examples_for_surrogate"],
-                    "available_property_examples": len(property_dataset.sequences),
-                    "required_property_examples": surrogate_config.min_samples,
-                }
-                _write_json(cycle_dir / "vae_update_result.json", update_result)
-            elif update_requested:
-                update_result = {
-                    "accepted": False,
-                    "adopted_for_next_cycle": False,
-                    "skipped": True,
-                    "reasons": ["no_later_cycle_available_to_use_updated_vae"],
+                    "reasons": [reason],
                 }
                 _write_json(cycle_dir / "vae_update_result.json", update_result)
 
-            stop_decision = assess_iteration_stop(
+            stop = assess_iteration_stop(
                 completed_cycles=completed_cycles,
                 previous_monitor_target_fraction=previous_monitor_fraction,
                 current_monitor_target_fraction=float(
                     fixed_metrics["target_quality_fraction"]
                 ),
-                archive_hypervolume_gain=archive_hypervolume_gain,
-                final_candidate_count=len(candidate_archive.sequences),
+                archive_hypervolume_gain=archive_gain,
+                final_candidate_count=len(archive.sequences),
                 vae_updated=vae_updated,
+                updated_vae_has_been_evaluated=updated_vae_has_been_evaluated,
                 previous_stagnant_count=stagnant_count,
                 config=stopping_config,
             )
-            stagnant_count = stop_decision.stagnant_count
-
-            summary = {
+            stagnant_count = stop.stagnant_count
+            cycle_summary = {
                 "cycle": cycle,
                 "generations_completed": result.generations_completed,
                 "evaluated_unique_sequences": result.evaluation_count,
                 "vae_proposal_count": len(initial),
                 "vae_proposal_metrics": proposal_metrics,
-                "latent_hypervolume": latent_optimization,
+                "latent_guidance": generation.latent_guidance,
                 "vae_fixed_metrics": fixed_metrics,
                 "pareto_size": len(result.pareto_sequences),
-                "cross_cycle_final_candidate_count": len(
-                    candidate_archive.sequences
-                ),
-                "cross_cycle_archive_hypervolume_gain": archive_hypervolume_gain,
-                "elite_count": len(elite_sequences),
+                "cross_cycle_final_candidate_count": len(archive.sequences),
+                "cross_cycle_archive_hypervolume_gain": archive_gain,
+                "elite_count": len(elites),
                 "elite_selection_accepted": bool(elite_selection["accepted"]),
-                "property_surrogate_examples": len(property_dataset.sequences),
                 "vae_update_allowed": update_allowed,
                 "vae_updated": vae_updated,
                 "active_encoder_after_cycle": str(current_encoder),
                 "active_decoder_after_cycle": str(current_decoder),
-                "active_property_surrogate_after_cycle": (
-                    None if current_surrogate is None else str(current_surrogate)
-                ),
-                "latent_centres_for_next_cycle": len(latent_center_sequences),
+                "latent_centres_for_next_cycle": len(latent_centres),
                 "update_result": update_result,
-                "stopping": _jsonable(stop_decision),
+                "stopping": _jsonable(stop),
             }
-            cycle_summaries.append(summary)
-            _write_json(cycle_dir / "summary.json", summary)
+            cycle_summaries.append(cycle_summary)
+            _write_json(cycle_dir / "summary.json", cycle_summary)
             previous_monitor_fraction = float(
                 fixed_metrics["target_quality_fraction"]
             )
             print(
                 f"cycle={cycle:03d} generations={result.generations_completed} "
-                f"final_candidates={len(candidate_archive.sequences)} "
+                f"final_candidates={len(archive.sequences)} "
                 f"vae_updated={vae_updated} stagnant={stagnant_count}"
             )
-            if stop_decision.should_stop:
-                stop_reason = stop_decision.reason
+            if stop.should_stop:
+                stop_reason = stop.reason
                 break
     finally:
         evaluator.close()
 
-    _write_final_candidates(output_dir, candidate_archive)
+    _write_final_candidates(output_dir, archive)
     summary = {
         "config": str(Path(config_path).resolve()),
+        "objective_count": 2,
+        "objectives": [
+            "F1=-broad_standardized_source_Activity",
+            "F2=-log10(HC50_uM)",
+        ],
         "cycles_completed": len(cycle_summaries),
         "stop_reason": stop_reason,
-        "final_candidate_count": len(candidate_archive.sequences),
+        "final_candidate_count": len(archive.sequences),
         "final_candidates_fasta": str(output_dir / "final_candidates.fasta"),
         "final_candidates_csv": str(output_dir / "final_candidates.csv"),
         "cycles": cycle_summaries,
         "final_encoder": str(current_encoder),
         "final_decoder": str(current_decoder),
-        "final_property_surrogate": (
-            None if current_surrogate is None else str(current_surrogate)
-        ),
+        "property_model": str(property_predictor.model_path),
         "vae_model_type": "small_transformer_vae",
-        "formal_pareto_stage": "10-generation discrete sequence NSGA-II only",
-        "elite_definition_count": 1,
-        "predictors_frozen": True,
+        "latent_guidance": "preference-guided smooth Tchebycheff",
+        "formal_pareto_stage": "10-generation discrete sequence NSGA-II per outer cycle",
+        "predictor_frozen": True,
         "reproducibility": {
-            "nsga_seed": int(nsga_config.seed),
-            "vae_update_seed": int(update_config.seed),
-            "property_surrogate_seed": int(surrogate_config.seed),
-            "latent_hypervolume_seed": int(hypervolume_config.seed),
-            "fixed_monitor_seed": int(stopping_config.monitor_seed),
+            "nsga_seed": nsga_config.seed,
+            "vae_update_seed": update_config.seed,
+            "tchebycheff_seed": guidance_config.seed,
+            "fixed_monitor_seed": stopping_config.monitor_seed,
             "tensorflow_deterministic_ops": True,
         },
         "evaluator_cache_key": evaluator.evaluator_key,
@@ -1247,14 +1010,12 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Generate AMP candidates with VAE proposals and iterative NSGA-II."
+        description="Generate AMP candidates with iterative two-objective NSGA-II."
     )
     parser.add_argument(
         "--config",
         default=str(
-            Path(__file__).resolve().parent
-            / "configs"
-            / "iterative_nsga2.json"
+            Path(__file__).resolve().parent / "configs" / "iterative_nsga2.json"
         ),
     )
     args = parser.parse_args()

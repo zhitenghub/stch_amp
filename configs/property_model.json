@@ -1,39 +1,41 @@
 {
   "project_root": "..",
   "data": {
-    "data_dir": "data",
+    "activity_data_dir": "data",
     "species": ["EC", "EF", "ES", "KP", "PA", "SA"],
-    "min_length": 1,
-    "drop_invalid": false,
-    "activity_interpretation": "Source Activity score: larger values mean stronger activity; it is not assumed to be calibrated MIC or pMIC"
+    "hc50_csvs": [
+      "external/hemopi2/Dataset/cross_val_dataset.csv",
+      "external/hemopi2/Dataset/independent_dataset.csv"
+    ]
   },
   "split": {
     "train_fraction": 0.8,
     "validation_fraction": 0.1,
     "test_fraction": 0.1,
-    "seed": 17,
+    "seed": 29,
     "similarity_kmer_size": 3,
     "similarity_jaccard_threshold": 0.5
   },
   "model": {
-    "max_length": 50,
-    "aa_embedding_dim": 32,
-    "species_embedding_dim": 8,
-    "conv_filters": 96,
-    "kernel_sizes": [3, 5, 7],
+    "max_length": 60,
+    "model_dim": 64,
+    "num_heads": 4,
+    "feed_forward_dim": 128,
+    "transformer_blocks": 2,
     "dense_units": 128,
-    "dropout": 0.2
+    "dropout": 0.1
   },
   "training": {
-    "seed": 17,
+    "seed": 29,
     "epochs": 100,
     "batch_size": 128,
-    "learning_rate": 0.001,
+    "learning_rate": 0.0003,
     "huber_delta": 1.0,
     "early_stopping_patience": 12,
     "early_stopping_min_delta": 0.0001,
+    "gradient_clip_norm": 1.0,
     "verbose": 1,
-    "output_dir": "${AMP_OUTPUT_ROOT}/training/mic"
+    "output_dir": "${AMP_OUTPUT_ROOT}/training/properties"
   },
   "aggregation": {
     "mean_weight": 0.7,

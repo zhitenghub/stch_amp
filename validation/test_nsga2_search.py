@@ -33,8 +33,7 @@ class ToyEvaluator:
                 - sequence.count("E")
             )
             hydrophobic = sum(residue in "AILMFWYV" for residue in sequence) / len(sequence)
-            diversity = len(set(sequence)) / len(sequence)
-            objectives.append([-charge, abs(hydrophobic - 0.45), -diversity])
+            objectives.append([-charge, abs(hydrophobic - 0.45)])
             records.append({"sequence": sequence, "charge": charge})
         return (
             np.asarray(objectives, dtype=np.float64),
@@ -92,11 +91,11 @@ def test_repair_produces_a_feasible_canonical_sequence():
 def test_constrained_non_dominated_sort_and_crowding_are_correct():
     objectives = np.asarray(
         [
-            [0.0, 2.0, 2.0],
-            [2.0, 0.0, 2.0],
-            [2.0, 2.0, 0.0],
-            [3.0, 3.0, 3.0],
-            [-10.0, -10.0, -10.0],
+            [0.0, 2.0],
+            [1.0, 1.0],
+            [2.0, 0.0],
+            [3.0, 3.0],
+            [-10.0, -10.0],
         ]
     )
     violations = np.asarray([0.0, 0.0, 0.0, 0.0, 1.0])
@@ -106,7 +105,8 @@ def test_constrained_non_dominated_sort_and_crowding_are_correct():
     assert set(fronts[1]) == {3}
     assert set(fronts[2]) == {4}
     distances = crowding_distance(objectives, fronts[0])
-    assert np.all(np.isinf(distances))
+    assert np.count_nonzero(np.isinf(distances)) == 2
+    assert np.count_nonzero(np.isfinite(distances)) == 1
 
 
 def test_discrete_operators_support_fragments_replacement_insertion_and_deletion():
@@ -148,18 +148,18 @@ def test_nsga2_runs_exactly_ten_generations_with_unique_feasible_population():
     assert [row.generation for row in result.history] == list(range(11))
     assert len(result.population) == config.population_size
     assert len(set(result.population)) == config.population_size
-    assert result.objectives.shape == (config.population_size, 3)
+    assert result.objectives.shape == (config.population_size, 2)
     assert result.constraint_violation.shape == (config.population_size,)
     assert len(result.records) == config.population_size
     assert len(result.initial_population) == config.population_size
-    assert result.initial_objectives.shape == (config.population_size, 3)
+    assert result.initial_objectives.shape == (config.population_size, 2)
     assert result.initial_constraint_violation.shape == (config.population_size,)
     assert len(result.initial_records) == config.population_size
     assert len(set(result.initial_population)) == config.population_size
     assert evaluator.calls > 0
     assert result.evaluation_count >= config.population_size
     assert len(result.evaluated_sequences) == result.evaluation_count
-    assert result.evaluated_objectives.shape == (result.evaluation_count, 3)
+    assert result.evaluated_objectives.shape == (result.evaluation_count, 2)
     assert result.evaluated_constraint_violation.shape == (result.evaluation_count,)
     assert len(result.evaluated_records) == result.evaluation_count
     assert all(
@@ -202,7 +202,7 @@ def test_all_external_constraints_infeasible_returns_empty_archive_cleanly():
     )
 
     assert result.pareto_sequences == ()
-    assert result.pareto_objectives.shape == (0, 3)
+    assert result.pareto_objectives.shape == (0, 2)
     assert result.pareto_records == ()
     assert np.all(result.constraint_violation > 0.0)
     assert all(row.feasible_count == 0 for row in result.history)
@@ -215,7 +215,7 @@ def test_evaluator_result_with_named_attributes_is_supported():
         NSGA2Config(population_size=8, generations=1, seed=27),
     )
 
-    assert result.objectives.shape == (8, 3)
+    assert result.objectives.shape == (8, 2)
     assert len(result.records) == 8
     assert result.generations_completed == 1
 

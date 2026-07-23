@@ -29,6 +29,7 @@ Thumbs.db
 
 # Generated outputs and logs
 outputs/
+backup/
 logs/
 .cache/
 wandb/
@@ -50,8 +51,14 @@ wandb/
 # Large UniRef pretraining data
 data/uniref-cropped.csv
 
-# External predictors downloaded by setup_external_predictors.py
-external/hemopi2/
+# Large external predictor assets; retain the small HC50 source data and license
+external/hemopi2/*
+!external/hemopi2/Dataset/
+external/hemopi2/Dataset/*
+!external/hemopi2/Dataset/cross_val_dataset.csv
+!external/hemopi2/Dataset/independent_dataset.csv
+!external/hemopi2/LICENSE.txt
+!external/hemopi2/SOURCE_INFO.json
 external/toxinpred3/
 external/peptide_dashboard/
 
