@@ -32,7 +32,11 @@
     "local_scale": 0.35
   },
   "predictor": {
-    "mic_model_path": "${AMP_OUTPUT_ROOT}/training/properties/mic_model.keras",
+    "mic_model_paths": [
+      "${AMP_OUTPUT_ROOT}/training/properties/mic_model_seed_29.keras",
+      "${AMP_OUTPUT_ROOT}/training/properties/mic_model_seed_47.keras",
+      "${AMP_OUTPUT_ROOT}/training/properties/mic_model_seed_71.keras"
+    ],
     "mic_metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/mic_metadata.json",
     "hc50_model_path": "${AMP_OUTPUT_ROOT}/training/properties/hc50_model.keras",
     "hc50_metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/hc50_metadata.json"

@@ -407,10 +407,10 @@ def load_mic_rows(
             errors="coerce",
         )
         selected["Species"] = str(species_name)
-        if "DBAASP_ID" in frame:
-            selected["DBAASP_ID"] = frame["DBAASP_ID"].fillna("").astype(str)
+        if "Database_ID" in frame:
+            selected["Database_ID"] = frame["Database_ID"].fillna("").astype(str)
         else:
-            selected["DBAASP_ID"] = ""
+            selected["Database_ID"] = ""
         frames.append(selected)
     combined = pd.concat(frames, ignore_index=True)
     valid = (
@@ -431,8 +431,8 @@ def load_mic_rows(
         .agg(
             Log10MIC_uM=("Log10MIC_uM", "median"),
             SourceRows=("Log10MIC_uM", "size"),
-            DBAASP_IDs=(
-                "DBAASP_ID",
+            Database_IDs=(
+                "Database_ID",
                 lambda values: ";".join(sorted(set(value for value in values if value))),
             ),
         )
@@ -725,7 +725,10 @@ class PropertyPrediction:
     mic_um_by_species: np.ndarray
     log10_mic_by_species: np.ndarray
     standardized_log10_mic_by_species: np.ndarray
+    standardized_mic_uncertainty_by_species: np.ndarray
+    log10_mic_uncertainty_by_species: np.ndarray
     broad_log10_mic_score: np.ndarray
+    broad_log10_mic_uncertainty: np.ndarray
     log10_hc50: np.ndarray
     hc50_um: np.ndarray
     standardized_log10_hc50: np.ndarray
@@ -738,17 +741,21 @@ class DifferentiablePropertyPredictor:
     def __init__(
         self,
         *,
-        mic_model_path: str | Path,
+        mic_model_paths: Sequence[str | Path],
         mic_metadata_path: str | Path,
         hc50_model_path: str | Path,
         hc50_metadata_path: str | Path,
     ) -> None:
-        self.mic_model_path = Path(mic_model_path).expanduser().resolve()
+        self.mic_model_paths = tuple(
+            Path(path).expanduser().resolve() for path in mic_model_paths
+        )
+        if not self.mic_model_paths:
+            raise ValueError("At least one MIC model path is required.")
         self.mic_metadata_path = Path(mic_metadata_path).expanduser().resolve()
         self.hc50_model_path = Path(hc50_model_path).expanduser().resolve()
         self.hc50_metadata_path = Path(hc50_metadata_path).expanduser().resolve()
         paths = (
-            self.mic_model_path,
+            *self.mic_model_paths,
             self.mic_metadata_path,
             self.hc50_model_path,
             self.hc50_metadata_path,
@@ -802,19 +809,22 @@ class DifferentiablePropertyPredictor:
         ):
             raise ValueError("Broad-spectrum aggregation weights must sum to one.")
 
-        self.mic_model = keras.models.load_model(
-            self.mic_model_path,
-            compile=False,
+        self.mic_models = tuple(
+            keras.models.load_model(path, compile=False)
+            for path in self.mic_model_paths
         )
         self.hc50_model = keras.models.load_model(
             self.hc50_model_path,
             compile=False,
         )
-        self.mic_model.trainable = False
+        for model in self.mic_models:
+            model.trainable = False
         self.hc50_model.trainable = False
         self.cache_signature = {
             "adapter_source_sha256": _sha256_file(Path(__file__).resolve()),
-            "mic_model_sha256": _sha256_file(self.mic_model_path),
+            "mic_model_sha256": [
+                _sha256_file(path) for path in self.mic_model_paths
+            ],
             "mic_metadata_sha256": _sha256_file(self.mic_metadata_path),
             "hc50_model_sha256": _sha256_file(self.hc50_model_path),
             "hc50_metadata_sha256": _sha256_file(self.hc50_metadata_path),
@@ -845,10 +855,21 @@ class DifferentiablePropertyPredictor:
             tf.range(species_count, dtype=tf.int32),
             [tf.shape(probabilities)[0]],
         )
-        values = self.mic_model(
-            [repeated_probabilities, repeated_lengths, species_indices],
-            training=False,
+        member_values = tf.stack(
+            [
+                model(
+                    [
+                        repeated_probabilities,
+                        repeated_lengths,
+                        species_indices,
+                    ],
+                    training=False,
+                )
+                for model in self.mic_models
+            ],
+            axis=0,
         )
+        values = tf.reduce_mean(member_values, axis=0)
         return tf.reshape(values, [-1, species_count])
 
     def standardized_hc50_predictions(
@@ -891,6 +912,9 @@ class DifferentiablePropertyPredictor:
                 empty_species,
                 empty_species,
                 empty_species,
+                empty_species,
+                empty_species,
+                empty,
                 empty,
                 empty,
                 empty,
@@ -909,14 +933,26 @@ class DifferentiablePropertyPredictor:
             np.arange(species_count, dtype=np.int32),
             len(normalized),
         )
-        mic_z = np.asarray(
-            self.mic_model.predict(
-                [repeated_probabilities, repeated_lengths, species_indices],
-                batch_size=batch_size,
-                verbose=0,
-            ),
-            dtype=np.float32,
-        ).reshape(len(normalized), species_count)
+        member_mic_z = np.stack(
+            [
+                np.asarray(
+                    model.predict(
+                        [
+                            repeated_probabilities,
+                            repeated_lengths,
+                            species_indices,
+                        ],
+                        batch_size=batch_size,
+                        verbose=0,
+                    ),
+                    dtype=np.float32,
+                ).reshape(len(normalized), species_count)
+                for model in self.mic_models
+            ],
+            axis=0,
+        )
+        mic_z = member_mic_z.mean(axis=0)
+        mic_z_uncertainty = member_mic_z.std(axis=0)
         hc50_z = np.asarray(
             self.hc50_model.predict(
                 [probabilities, lengths],
@@ -925,13 +961,22 @@ class DifferentiablePropertyPredictor:
             ),
             dtype=np.float32,
         ).reshape(-1)
-        if not np.all(np.isfinite(mic_z)) or not np.all(np.isfinite(hc50_z)):
+        if (
+            not np.all(np.isfinite(mic_z))
+            or not np.all(np.isfinite(mic_z_uncertainty))
+            or not np.all(np.isfinite(hc50_z))
+        ):
             raise RuntimeError("A property predictor returned a non-finite value.")
 
         log10_mic = mic_z * self.mic_scales[None, :] + self.mic_means[None, :]
+        log10_mic_uncertainty = (
+            mic_z_uncertainty * self.mic_scales[None, :]
+        )
         mic_um = np.power(10.0, np.clip(log10_mic, -8.0, 8.0))
-        broad_mic = self.mean_weight * mic_z.mean(axis=1)
-        broad_mic += self.weakest_weight * mic_z.max(axis=1)
+        member_broad_mic = self.mean_weight * member_mic_z.mean(axis=2)
+        member_broad_mic += self.weakest_weight * member_mic_z.max(axis=2)
+        broad_mic = member_broad_mic.mean(axis=0)
+        broad_mic_uncertainty = member_broad_mic.std(axis=0)
         log10_hc50 = hc50_z * self.hc50_scale + self.hc50_mean
         hc50_um = np.power(10.0, np.clip(log10_hc50, -8.0, 8.0))
         objectives = np.column_stack((broad_mic, -log10_hc50)).astype(np.float32)
@@ -940,7 +985,10 @@ class DifferentiablePropertyPredictor:
             mic_um.astype(np.float32),
             log10_mic.astype(np.float32),
             mic_z.astype(np.float32),
+            mic_z_uncertainty.astype(np.float32),
+            log10_mic_uncertainty.astype(np.float32),
             broad_mic.astype(np.float32),
+            broad_mic_uncertainty.astype(np.float32),
             log10_hc50.astype(np.float32),
             hc50_um.astype(np.float32),
             hc50_z.astype(np.float32),

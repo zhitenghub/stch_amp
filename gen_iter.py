@@ -664,7 +664,10 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
 
     predictor_config = config["predictor"]
     property_predictor = DifferentiablePropertyPredictor(
-        mic_model_path=resolve_path(base_dir, predictor_config["mic_model_path"]),
+        mic_model_paths=[
+            resolve_path(base_dir, path)
+            for path in predictor_config["mic_model_paths"]
+        ],
         mic_metadata_path=resolve_path(
             base_dir,
             predictor_config["mic_metadata_path"],
@@ -1005,7 +1008,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         "final_encoder": str(current_encoder),
         "final_decoder": str(current_decoder),
         "property_models": {
-            "mic": str(property_predictor.mic_model_path),
+            "mic": [
+                str(path) for path in property_predictor.mic_model_paths
+            ],
             "hc50": str(property_predictor.hc50_model_path),
         },
         "vae_model_type": "small_transformer_vae",

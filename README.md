@@ -36,12 +36,12 @@ Decoder 生成离散序列
 
 性质预测器中的 Transformer 与 Transformer-VAE 是不同模型：
 
-- MIC 模型：一个序列 Transformer 加菌种 Embedding；同一条肽分别输入 EC、EF、
-  ES、KP、PA、SA 条件，得到六个 MIC；
+- MIC 模型：3 个结构相同、初始化不同的序列 Transformer；每个模型加入菌种
+  Embedding，同一条肽分别输入 EC、EF、ES、KP、PA、SA 条件，最终取集成均值；
 - HC50 模型：独立序列 Transformer 加可微分理化特征，包括组成、疏水性、净电荷、
   芳香族比例、正电比例、疏水矩和长度。
 
-两个模型都接收氨基酸概率矩阵，因此性质梯度可以传到潜变量和 VAE Decoder。
+两类模型都接收氨基酸概率矩阵，因此性质梯度可以传到潜变量和 VAE Decoder。
 
 ### MIC 标签
 
@@ -68,7 +68,8 @@ F1 = 广谱标准化 log10 MIC
 F2 = -log10(HC50/μM)
 ```
 
-两项均最小化。两个回归模型均采用简单的 `Huber + 小权重排序损失`。
+两项均最小化。两类回归模型均采用简单的 `Huber + 小权重排序损失`。
+MIC 模型间标准差会随候选结果保存，用于检查预测不确定性，但不加入优化目标。
 
 ### 数据划分
 
@@ -140,6 +141,7 @@ CUDA_VISIBLE_DEVICES=1 ./run.sh --experiment experiment_05
 
 - `data/uniref-cropped.csv`：VAE 预训练与更新回放；
 - `data/{EC,EF,ES,KP,PA,SA}.csv`：六菌种 MIC 标签；
+- `data/mic_expansion_report.json`：EF、ES、PA 的 DBAASP/DRAMP 扩充来源与数量；
 - `external/hemopi2/Dataset/`：连续 HC50 训练与独立测试数据。
 
 ```text
@@ -147,7 +149,7 @@ outputs/experiment_NN/
 ├── training/
 │   ├── vae/
 │   └── properties/
-│       ├── mic_model.keras / mic_metadata.json
+│       ├── mic_model_seed_*.keras / mic_metadata.json
 │       ├── hc50_model.keras / hc50_metadata.json
 │       └── normalized_*.csv / *_split_manifest.csv
 ├── intermediate/
