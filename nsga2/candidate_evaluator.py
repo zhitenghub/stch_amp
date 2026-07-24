@@ -35,6 +35,12 @@ def _value(result: object, *names: str) -> Any:
     )
 
 
+def _optional_value(result: object, name: str) -> Any | None:
+    if isinstance(result, Mapping):
+        return result.get(name)
+    return getattr(result, name, None)
+
+
 def _to_jsonable(value: Any) -> Any:
     if isinstance(value, np.generic):
         return value.item()
@@ -178,6 +184,24 @@ class CandidateEvaluator:
             _value(prediction, "standardized_log10_mic_by_species"),
             dtype=np.float64,
         )
+        mic_uncertainty_value = _optional_value(
+            prediction,
+            "log10_mic_uncertainty_by_species",
+        )
+        broad_uncertainty_value = _optional_value(
+            prediction,
+            "broad_log10_mic_uncertainty",
+        )
+        mic_uncertainty = (
+            None
+            if mic_uncertainty_value is None
+            else np.asarray(mic_uncertainty_value, dtype=np.float64)
+        )
+        broad_uncertainty = (
+            None
+            if broad_uncertainty_value is None
+            else np.asarray(broad_uncertainty_value, dtype=np.float64)
+        )
         species = tuple(str(value) for value in _value(prediction, "species"))
         count = len(valid_sequences)
         if objectives.shape != (count, 2):
@@ -188,6 +212,13 @@ class CandidateEvaluator:
             for values in (mic_um, log10_mic, standardized_mic)
         ):
             raise RuntimeError("Property predictor returned invalid species shape.")
+        if (
+            mic_uncertainty is not None
+            and mic_uncertainty.shape != expected_species_shape
+        ):
+            raise RuntimeError("MIC uncertainty has an invalid species shape.")
+        if broad_uncertainty is not None and broad_uncertainty.shape != (count,):
+            raise RuntimeError("Broad MIC uncertainty has an invalid shape.")
         arrays = (
             objectives,
             broad_mic,
@@ -199,6 +230,16 @@ class CandidateEvaluator:
         )
         if not all(np.all(np.isfinite(values)) for values in arrays):
             raise RuntimeError("Property predictor returned a non-finite value.")
+        if (
+            mic_uncertainty is not None
+            and not np.all(np.isfinite(mic_uncertainty))
+        ):
+            raise RuntimeError("MIC uncertainty contains a non-finite value.")
+        if (
+            broad_uncertainty is not None
+            and not np.all(np.isfinite(broad_uncertainty))
+        ):
+            raise RuntimeError("Broad MIC uncertainty contains a non-finite value.")
         if np.any(hc50 <= 0.0) or np.any(mic_um <= 0.0):
             raise RuntimeError("Property predictor returned a non-positive concentration.")
 
@@ -225,6 +266,15 @@ class CandidateEvaluator:
                     },
                 }
             )
+            if broad_uncertainty is not None:
+                records[sequence]["broad_log10_mic_uncertainty"] = float(
+                    broad_uncertainty[index]
+                )
+            if mic_uncertainty is not None:
+                records[sequence]["log10_mic_uncertainty_by_species"] = {
+                    name: float(mic_uncertainty[index, column])
+                    for column, name in enumerate(species)
+                }
         return records
 
     def evaluate(self, sequences: Sequence[str]) -> EvaluationBatch:

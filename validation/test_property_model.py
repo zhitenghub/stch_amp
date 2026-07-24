@@ -34,7 +34,7 @@ def test_mic_loader_converts_activity_to_explicit_mic(tmp_path):
             {
                 "Sequence": ["ACDE", "FGHI"],
                 "Activity": [-1.0, -2.0],
-                "DBAASP_ID": [1, 2],
+                "Database_ID": ["DBAASP:1", "DBAASP:2"],
             }
         ).to_csv(tmp_path / f"{species}.csv", index=False)
 
@@ -122,7 +122,7 @@ def test_both_soft_input_models_pass_gradient_and_reload(tmp_path):
         encoding="utf-8",
     )
     predictor = DifferentiablePropertyPredictor(
-        mic_model_path=mic_path,
+        mic_model_paths=[mic_path],
         mic_metadata_path=mic_metadata_path,
         hc50_model_path=hc50_path,
         hc50_metadata_path=hc50_metadata_path,
@@ -131,6 +131,7 @@ def test_both_soft_input_models_pass_gradient_and_reload(tmp_path):
 
     assert result.objectives.shape == (1, 2)
     assert result.mic_um_by_species.shape == (1, 2)
+    assert result.log10_mic_uncertainty_by_species.shape == (1, 2)
     assert np.isfinite(result.hc50_um[0])
 
 

@@ -270,8 +270,32 @@ def _predict_standardized(
     return np.concatenate(outputs) if outputs else np.empty(0, dtype=np.float32)
 
 
+def _predict_standardized_ensemble(
+    models: Sequence[keras.Model],
+    rows: pd.DataFrame,
+    *,
+    max_length: int,
+    batch_size: int,
+    species_to_index: Mapping[str, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    member_predictions = np.stack(
+        [
+            _predict_standardized(
+                model,
+                rows,
+                max_length=max_length,
+                batch_size=batch_size,
+                species_to_index=species_to_index,
+            )
+            for model in models
+        ],
+        axis=0,
+    )
+    return member_predictions.mean(axis=0), member_predictions.std(axis=0)
+
+
 def _mic_metrics(
-    model: keras.Model,
+    models: Sequence[keras.Model],
     rows: pd.DataFrame,
     *,
     species: Sequence[str],
@@ -281,8 +305,8 @@ def _mic_metrics(
     batch_size: int,
 ) -> dict[str, object]:
     species_to_index = {name: index for index, name in enumerate(species)}
-    standardized = _predict_standardized(
-        model,
+    standardized, standardized_uncertainty = _predict_standardized_ensemble(
+        models,
         rows,
         max_length=max_length,
         batch_size=batch_size,
@@ -298,6 +322,9 @@ def _mic_metrics(
         "overall": regression_metrics(observed, predictions),
         "by_species": {},
         "scale": "log10(MIC_uM); lower is stronger",
+        "mean_standardized_ensemble_std": float(
+            standardized_uncertainty.mean()
+        ),
     }
     for name in species:
         mask = rows["Species"].to_numpy(dtype=str) == name
@@ -450,6 +477,7 @@ def main() -> None:
     training_config = config["training"]
     aggregation = config["aggregation"]
     seed = int(training_config["seed"])
+    hc50_seed = int(training_config.get("hc50_seed", seed))
     set_global_determinism(seed, tf)
 
     mean_weight = float(aggregation["mean_weight"])
@@ -477,23 +505,49 @@ def main() -> None:
     )
     mic_means, mic_scales = mic_splits["train"].attrs["normalization"]
     mic_species_weights = mic_splits["train"].attrs["species_weights"]
-    mic_model = build_mic_model(
-        max_length=max_length,
-        species_count=len(species),
-        **model_config["mic"],
-    )
     species_to_index = {name: index for index, name in enumerate(species)}
-    mic_history = train_regressor(
-        mic_model,
-        mic_splits["train"],
-        mic_splits["validation"],
-        max_length=max_length,
-        species_to_index=species_to_index,
-        **_training_arguments(training_config),
+    mic_seeds = tuple(
+        int(value)
+        for value in training_config.get("mic_ensemble_seeds", [seed])
     )
+    if not mic_seeds or len(mic_seeds) != len(set(mic_seeds)):
+        raise ValueError("mic_ensemble_seeds must contain unique integer seeds.")
+    mic_models: list[keras.Model] = []
+    mic_histories: list[list[dict[str, float | int]]] = []
+    mic_model_paths: list[Path] = []
+    for member_index, member_seed in enumerate(mic_seeds, start=1):
+        print(
+            f"Training MIC ensemble member {member_index}/{len(mic_seeds)} "
+            f"with seed {member_seed}"
+        )
+        set_global_determinism(member_seed, tf)
+        mic_model = build_mic_model(
+            max_length=max_length,
+            species_count=len(species),
+            **model_config["mic"],
+        )
+        training_arguments = _training_arguments(training_config)
+        training_arguments["seed"] = member_seed
+        history = train_regressor(
+            mic_model,
+            mic_splits["train"],
+            mic_splits["validation"],
+            max_length=max_length,
+            species_to_index=species_to_index,
+            **training_arguments,
+        )
+        model_path = output_dir / f"mic_model_seed_{member_seed}.keras"
+        mic_model.save(model_path)
+        _write_history(
+            output_dir / f"mic_training_log_seed_{member_seed}.csv",
+            history,
+        )
+        mic_models.append(mic_model)
+        mic_histories.append(history)
+        mic_model_paths.append(model_path)
     mic_metrics = {
         name: _mic_metrics(
-            mic_model,
+            mic_models,
             frame,
             species=species,
             means=mic_means,
@@ -503,9 +557,6 @@ def main() -> None:
         )
         for name, frame in mic_splits.items()
     }
-    mic_model_path = output_dir / "mic_model.keras"
-    mic_model.save(mic_model_path)
-    _write_history(output_dir / "mic_training_log.csv", mic_history)
     mic_manifest = pd.concat(mic_splits.values(), ignore_index=True)
     mic_manifest.to_csv(output_dir / "mic_split_manifest.csv", index=False)
     mic_rows.to_csv(output_dir / "normalized_mic.csv", index=False)
@@ -513,7 +564,9 @@ def main() -> None:
         mic_splits["train"].attrs.get("similarity_grouping", {})
     )
     mic_metadata = {
-        "model_type": "species_conditioned_differentiable_transformer",
+        "model_type": (
+            "species_conditioned_differentiable_transformer_ensemble"
+        ),
         "target": "log10(MIC_uM)",
         "target_conversion": "log10(MIC_uM) = -source Activity",
         "target_direction": "lower is stronger",
@@ -554,10 +607,23 @@ def main() -> None:
         },
         "training": {
             "epochs_requested": int(training_config["epochs"]),
-            "epochs_completed": len(mic_history),
-            "best_validation_loss": float(
-                min(row["val_loss"] for row in mic_history)
-            ),
+            "ensemble_size": len(mic_models),
+            "member_seeds": list(mic_seeds),
+            "members": [
+                {
+                    "seed": member_seed,
+                    "model_file": model_path.name,
+                    "epochs_completed": len(history),
+                    "best_validation_loss": float(
+                        min(row["val_loss"] for row in history)
+                    ),
+                }
+                for member_seed, model_path, history in zip(
+                    mic_seeds,
+                    mic_model_paths,
+                    mic_histories,
+                )
+            ],
             "loss": "Huber + same-species pairwise ranking",
             "species_balance": {
                 "method": "inverse training-row count, normalized to mean one",
@@ -566,7 +632,6 @@ def main() -> None:
                 },
             },
             "ranking_weight": float(training_config["ranking_weight"]),
-            "seed": seed,
         },
         "metrics": mic_metrics,
     }
@@ -595,17 +660,20 @@ def main() -> None:
     hc50_test_rows["StandardizedTarget"] = (
         hc50_test_rows["Log10HC50_uM"].to_numpy(dtype=np.float32) - hc50_mean
     ) / hc50_scale
+    set_global_determinism(hc50_seed, tf)
     hc50_model = build_hc50_model(
         max_length=max_length,
         **model_config["hc50"],
     )
+    hc50_training_arguments = _training_arguments(training_config)
+    hc50_training_arguments["seed"] = hc50_seed
     hc50_history = train_regressor(
         hc50_model,
         hc50_splits["train"],
         hc50_splits["validation"],
         max_length=max_length,
         species_to_index=None,
-        **_training_arguments(training_config),
+        **hc50_training_arguments,
     )
     hc50_metrics = {
         name: _hc50_metrics(
@@ -682,7 +750,7 @@ def main() -> None:
             ),
             "loss": "Huber + pairwise ranking",
             "ranking_weight": float(training_config["ranking_weight"]),
-            "seed": seed,
+            "seed": hc50_seed,
         },
         "metrics": hc50_metrics,
     }
@@ -694,13 +762,13 @@ def main() -> None:
             "broad-spectrum log10 MIC; minimize",
             "log10 HC50; maximize",
         ],
-        "mic_model": str(mic_model_path),
+        "mic_models": [str(path) for path in mic_model_paths],
         "mic_metadata": str(output_dir / "mic_metadata.json"),
         "hc50_model": str(hc50_model_path),
         "hc50_metadata": str(output_dir / "hc50_metadata.json"),
     }
     _write_json(output_dir / "training_summary.json", summary)
-    print(f"Saved MIC predictor to {mic_model_path}")
+    print(f"Saved {len(mic_model_paths)} MIC predictors to {output_dir}")
     print(f"Saved HC50 predictor to {hc50_model_path}")
 
 

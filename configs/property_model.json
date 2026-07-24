@@ -45,6 +45,8 @@
   },
   "training": {
     "seed": 29,
+    "mic_ensemble_seeds": [29, 47, 71],
+    "hc50_seed": 71,
     "epochs": 100,
     "batch_size": 128,
     "learning_rate": 0.0003,
