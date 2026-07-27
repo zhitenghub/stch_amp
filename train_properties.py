@@ -17,7 +17,9 @@ from tensorflow import keras
 from .config_io import load_config, resolve_path
 from .predictors.property_model import (
     DEFAULT_SPECIES,
+    build_hc50_audit_model,
     build_hc50_model,
+    build_mic_audit_model,
     build_mic_model,
     load_hc50_rows,
     load_mic_rows,
@@ -29,6 +31,7 @@ from .predictors.property_model import (
     similarity_group_split,
 )
 from .reproducibility import set_global_determinism
+from .sequence.sequence_constraints import net_charge
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -276,7 +279,7 @@ def _predict_standardized_ensemble(
     *,
     max_length: int,
     batch_size: int,
-    species_to_index: Mapping[str, int],
+    species_to_index: Mapping[str, int] | None,
 ) -> tuple[np.ndarray, np.ndarray]:
     member_predictions = np.stack(
         [
@@ -294,6 +297,46 @@ def _predict_standardized_ensemble(
     return member_predictions.mean(axis=0), member_predictions.std(axis=0)
 
 
+def _stratified_regression_metrics(
+    rows: pd.DataFrame,
+    observed: np.ndarray,
+    predictions: np.ndarray,
+) -> dict[str, object]:
+    """Report predictor error in length and estimated-charge regions."""
+
+    if len(rows) != len(observed) or len(rows) != len(predictions):
+        raise ValueError("Rows, observations and predictions must align.")
+    lengths = rows["Sequence"].astype(str).str.len().to_numpy(dtype=np.int32)
+    charges = np.asarray(
+        [net_charge(sequence) for sequence in rows["Sequence"].astype(str)],
+        dtype=np.float64,
+    )
+    length_masks = {
+        "1-19": (lengths >= 1) & (lengths <= 19),
+        "20-29": (lengths >= 20) & (lengths <= 29),
+        "30-35": (lengths >= 30) & (lengths <= 35),
+        "36-40": (lengths >= 36) & (lengths <= 40),
+        "41-60": (lengths >= 41) & (lengths <= 60),
+    }
+    charge_masks = {
+        "<=0": charges <= 0.0,
+        "(0,4]": (charges > 0.0) & (charges <= 4.0),
+        "(4,8]": (charges > 4.0) & (charges <= 8.0),
+        ">8": charges > 8.0,
+    }
+    return {
+        "by_length_aa": {
+            name: regression_metrics(observed[mask], predictions[mask])
+            for name, mask in length_masks.items()
+        },
+        "by_net_charge": {
+            name: regression_metrics(observed[mask], predictions[mask])
+            for name, mask in charge_masks.items()
+        },
+        "net_charge_definition": "K + R + 0.1H - D - E",
+    }
+
+
 def _mic_metrics(
     models: Sequence[keras.Model],
     rows: pd.DataFrame,
@@ -303,6 +346,7 @@ def _mic_metrics(
     scales: np.ndarray,
     max_length: int,
     batch_size: int,
+    include_stratified: bool = False,
 ) -> dict[str, object]:
     species_to_index = {name: index for index, name in enumerate(species)}
     standardized, standardized_uncertainty = _predict_standardized_ensemble(
@@ -332,33 +376,51 @@ def _mic_metrics(
             observed[mask],
             predictions[mask],
         )
+    if include_stratified:
+        result["stratified"] = _stratified_regression_metrics(
+            rows,
+            observed,
+            predictions,
+        )
     return result
 
 
 def _hc50_metrics(
-    model: keras.Model,
+    models: Sequence[keras.Model],
     rows: pd.DataFrame,
     *,
     mean: float,
     scale: float,
     max_length: int,
     batch_size: int,
+    include_stratified: bool = False,
 ) -> dict[str, object]:
-    standardized = _predict_standardized(
-        model,
+    standardized, standardized_uncertainty = _predict_standardized_ensemble(
+        models,
         rows,
         max_length=max_length,
         batch_size=batch_size,
         species_to_index=None,
     )
     predictions = standardized * scale + mean
-    return {
+    observed = rows["Log10HC50_uM"].to_numpy(dtype=np.float64)
+    result: dict[str, object] = {
         **regression_metrics(
-            rows["Log10HC50_uM"].to_numpy(dtype=np.float64),
+            observed,
             predictions,
         ),
         "scale": "log10(HC50_uM); higher is safer",
+        "mean_standardized_ensemble_std": float(
+            standardized_uncertainty.mean()
+        ),
     }
+    if include_stratified:
+        result["stratified"] = _stratified_regression_metrics(
+            rows,
+            observed,
+            predictions,
+        )
+    return result
 
 
 def _write_history(
@@ -450,6 +512,252 @@ def _prepare_hc50_splits(
     return splits
 
 
+def _bootstrap_similarity_groups(
+    rows: pd.DataFrame,
+    *,
+    seed: int,
+    required_column: str | None = None,
+) -> pd.DataFrame:
+    """Sample complete similarity groups with replacement."""
+
+    if "SimilarityGroup" not in rows:
+        raise ValueError("SimilarityGroup is required for cluster bootstrap.")
+    group_ids = np.asarray(sorted(rows["SimilarityGroup"].unique()))
+    if not len(group_ids):
+        raise ValueError("At least one similarity group is required.")
+    required_values = (
+        set(rows[required_column].astype(str))
+        if required_column is not None
+        else set()
+    )
+    rng = np.random.default_rng(seed)
+    for _ in range(128):
+        selected = rng.choice(group_ids, size=len(group_ids), replace=True)
+        sampled = pd.concat(
+            [
+                rows.loc[rows["SimilarityGroup"] == group_id]
+                for group_id in selected
+            ],
+            ignore_index=True,
+        )
+        if required_column is None or set(
+            sampled[required_column].astype(str)
+        ) == required_values:
+            sampled.attrs["bootstrap"] = {
+                "seed": seed,
+                "source_group_count": int(len(group_ids)),
+                "sampled_group_draws": int(len(selected)),
+                "unique_sampled_groups": int(len(np.unique(selected))),
+                "rows": int(len(sampled)),
+            }
+            return sampled
+    raise RuntimeError("Cluster bootstrap could not retain every required group value.")
+
+
+def _select_support_sequences(
+    rows: pd.DataFrame,
+    *,
+    count: int,
+    seed: int,
+) -> tuple[str, ...]:
+    """Select diverse labeled training sequences for a support reference."""
+
+    if count < 1:
+        raise ValueError("Support reference count must be positive.")
+    unique = rows.loc[:, ["Sequence", "SimilarityGroup"]].drop_duplicates(
+        "Sequence"
+    )
+    if unique.empty:
+        raise ValueError("Support reference data are empty.")
+    rng = np.random.default_rng(seed)
+    group_ids = np.asarray(sorted(unique["SimilarityGroup"].unique()))
+    rng.shuffle(group_ids)
+    selected_indices: list[int] = []
+    for group_id in group_ids:
+        candidates = unique.index[
+            unique["SimilarityGroup"] == group_id
+        ].to_numpy(dtype=np.int64)
+        selected_indices.append(int(rng.choice(candidates)))
+        if len(selected_indices) >= count:
+            break
+    if len(selected_indices) < min(count, len(unique)):
+        selected_set = set(selected_indices)
+        remaining = np.asarray(
+            [index for index in unique.index if index not in selected_set],
+            dtype=np.int64,
+        )
+        rng.shuffle(remaining)
+        needed = min(count, len(unique)) - len(selected_indices)
+        selected_indices.extend(int(index) for index in remaining[:needed])
+    return tuple(
+        unique.loc[index, "Sequence"]
+        for index in selected_indices
+    )
+
+
+def _feature_embeddings(
+    model: keras.Model,
+    sequences: Sequence[str],
+    *,
+    layer_name: str,
+    max_length: int,
+    batch_size: int,
+) -> np.ndarray:
+    """Extract unit-normalized sequence representations from one model."""
+
+    extractor = keras.Model(
+        model.inputs[:2],
+        model.get_layer(layer_name).output,
+    )
+    values: list[np.ndarray] = []
+    for start in range(0, len(sequences), batch_size):
+        selected = sequences[start : start + batch_size]
+        probabilities, lengths = one_hot_inputs(selected, max_length)
+        batch = np.asarray(
+            extractor([probabilities, lengths], training=False),
+            dtype=np.float32,
+        )
+        values.append(batch)
+    embeddings = np.concatenate(values, axis=0)
+    norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+    return embeddings / np.maximum(norms, 1e-12)
+
+
+def _knn_distances(
+    queries: np.ndarray,
+    references: np.ndarray,
+    *,
+    k: int,
+) -> np.ndarray:
+    """Return the mean Euclidean distance to the k nearest references."""
+
+    if queries.ndim != 2 or references.ndim != 2:
+        raise ValueError("Queries and references must be two-dimensional.")
+    if queries.shape[1] != references.shape[1]:
+        raise ValueError("Query and reference embedding widths differ.")
+    if not 1 <= k <= len(references):
+        raise ValueError("k must not exceed the number of references.")
+    squared = np.maximum(
+        2.0 - 2.0 * np.matmul(queries, references.T),
+        0.0,
+    )
+    nearest = np.partition(squared, kth=k - 1, axis=1)[:, :k]
+    return np.sqrt(nearest).mean(axis=1)
+
+
+def _build_support_artifact(
+    path: Path,
+    *,
+    mic_models: Sequence[keras.Model],
+    hc50_models: Sequence[keras.Model],
+    mic_train: pd.DataFrame,
+    mic_calibration: pd.DataFrame,
+    hc50_train: pd.DataFrame,
+    hc50_calibration: pd.DataFrame,
+    max_length: int,
+    batch_size: int,
+    reference_count: int,
+    k: int,
+    quantile: float,
+    seed: int,
+) -> dict[str, object]:
+    """Save labeled-data embedding references and calibrated distances."""
+
+    if not 0.5 < quantile < 1.0:
+        raise ValueError("Support distance quantile must be between 0.5 and 1.")
+    mic_references = _select_support_sequences(
+        mic_train,
+        count=reference_count,
+        seed=seed,
+    )
+    hc50_references = _select_support_sequences(
+        hc50_train,
+        count=reference_count,
+        seed=seed + 1,
+    )
+    mic_calibration_sequences = tuple(
+        mic_calibration["Sequence"].drop_duplicates().astype(str)
+    )
+    hc50_calibration_sequences = tuple(
+        hc50_calibration["Sequence"].drop_duplicates().astype(str)
+    )
+    if not mic_calibration_sequences or not hc50_calibration_sequences:
+        raise ValueError("Support calibration sequences cannot be empty.")
+
+    mic_reference_embeddings: list[np.ndarray] = []
+    mic_thresholds: list[float] = []
+    for model in mic_models:
+        references = _feature_embeddings(
+            model,
+            mic_references,
+            layer_name="mic_output_norm",
+            max_length=max_length,
+            batch_size=batch_size,
+        )
+        calibration = _feature_embeddings(
+            model,
+            mic_calibration_sequences,
+            layer_name="mic_output_norm",
+            max_length=max_length,
+            batch_size=batch_size,
+        )
+        distances = _knn_distances(calibration, references, k=k)
+        mic_reference_embeddings.append(references)
+        mic_thresholds.append(
+            max(float(np.quantile(distances, quantile)), 1e-6)
+        )
+
+    hc50_reference_embeddings: list[np.ndarray] = []
+    hc50_thresholds: list[float] = []
+    for model in hc50_models:
+        references = _feature_embeddings(
+            model,
+            hc50_references,
+            layer_name="hc50_dense",
+            max_length=max_length,
+            batch_size=batch_size,
+        )
+        calibration = _feature_embeddings(
+            model,
+            hc50_calibration_sequences,
+            layer_name="hc50_dense",
+            max_length=max_length,
+            batch_size=batch_size,
+        )
+        distances = _knn_distances(calibration, references, k=k)
+        hc50_reference_embeddings.append(references)
+        hc50_thresholds.append(
+            max(float(np.quantile(distances, quantile)), 1e-6)
+        )
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        path,
+        mic_reference_embeddings=np.stack(mic_reference_embeddings),
+        hc50_reference_embeddings=np.stack(hc50_reference_embeddings),
+        mic_distance_thresholds=np.asarray(mic_thresholds, dtype=np.float32),
+        hc50_distance_thresholds=np.asarray(hc50_thresholds, dtype=np.float32),
+    )
+    return {
+        "file": str(path),
+        "reference_source": "property-specific labeled training splits",
+        "calibration_source": {
+            "mic": "similarity-group MIC validation split",
+            "hc50": "similarity-group HC50 validation split",
+        },
+        "embedding_layers": {
+            "mic": "mic_output_norm",
+            "hc50": "hc50_dense",
+        },
+        "mic_reference_count": len(mic_references),
+        "hc50_reference_count": len(hc50_references),
+        "k": k,
+        "distance_quantile": quantile,
+        "mic_distance_thresholds": mic_thresholds,
+        "hc50_distance_thresholds": hc50_thresholds,
+    }
+
+
 def _training_arguments(config: Mapping[str, object]) -> dict[str, object]:
     return {
         "epochs": int(config["epochs"]),
@@ -477,7 +785,9 @@ def main() -> None:
     training_config = config["training"]
     aggregation = config["aggregation"]
     seed = int(training_config["seed"])
-    hc50_seed = int(training_config.get("hc50_seed", seed))
+    bootstrap_groups = bool(
+        training_config.get("bootstrap_similarity_groups", True)
+    )
     set_global_determinism(seed, tf)
 
     mean_weight = float(aggregation["mean_weight"])
@@ -515,6 +825,7 @@ def main() -> None:
     mic_models: list[keras.Model] = []
     mic_histories: list[list[dict[str, float | int]]] = []
     mic_model_paths: list[Path] = []
+    mic_bootstrap: list[dict[str, object]] = []
     for member_index, member_seed in enumerate(mic_seeds, start=1):
         print(
             f"Training MIC ensemble member {member_index}/{len(mic_seeds)} "
@@ -526,11 +837,20 @@ def main() -> None:
             species_count=len(species),
             **model_config["mic"],
         )
+        member_train_rows = (
+            _bootstrap_similarity_groups(
+                mic_splits["train"],
+                seed=member_seed,
+                required_column="Species",
+            )
+            if bootstrap_groups
+            else mic_splits["train"]
+        )
         training_arguments = _training_arguments(training_config)
         training_arguments["seed"] = member_seed
         history = train_regressor(
             mic_model,
-            mic_splits["train"],
+            member_train_rows,
             mic_splits["validation"],
             max_length=max_length,
             species_to_index=species_to_index,
@@ -545,6 +865,18 @@ def main() -> None:
         mic_models.append(mic_model)
         mic_histories.append(history)
         mic_model_paths.append(model_path)
+        mic_bootstrap.append(
+            dict(
+                member_train_rows.attrs.get(
+                    "bootstrap",
+                    {
+                        "seed": member_seed,
+                        "method": "disabled",
+                        "rows": int(len(member_train_rows)),
+                    },
+                )
+            )
+        )
     mic_metrics = {
         name: _mic_metrics(
             mic_models,
@@ -554,6 +886,7 @@ def main() -> None:
             scales=mic_scales,
             max_length=max_length,
             batch_size=int(training_config["batch_size"]),
+            include_stratified=name == "test",
         )
         for name, frame in mic_splits.items()
     }
@@ -581,8 +914,8 @@ def main() -> None:
             "mean_weight": mean_weight,
             "weakest_weight": weakest_weight,
             "formula": (
-                "mean_weight * mean(standardized log10 MIC) + "
-                "weakest_weight * max(standardized log10 MIC)"
+                "mean_weight * mean(log10 MIC_uM) + "
+                "weakest_weight * max(log10 MIC_uM)"
             ),
         },
         "data": {
@@ -617,11 +950,13 @@ def main() -> None:
                     "best_validation_loss": float(
                         min(row["val_loss"] for row in history)
                     ),
+                    "bootstrap": bootstrap,
                 }
-                for member_seed, model_path, history in zip(
+                for member_seed, model_path, history, bootstrap in zip(
                     mic_seeds,
                     mic_model_paths,
                     mic_histories,
+                    mic_bootstrap,
                 )
             ],
             "loss": "Huber + same-species pairwise ranking",
@@ -635,7 +970,6 @@ def main() -> None:
         },
         "metrics": mic_metrics,
     }
-    _write_json(output_dir / "mic_metadata.json", mic_metadata)
 
     hc50_train_rows = load_hc50_rows(
         resolve_path(base_dir, data_config["hc50_train_csv"]),
@@ -660,38 +994,80 @@ def main() -> None:
     hc50_test_rows["StandardizedTarget"] = (
         hc50_test_rows["Log10HC50_uM"].to_numpy(dtype=np.float32) - hc50_mean
     ) / hc50_scale
-    set_global_determinism(hc50_seed, tf)
-    hc50_model = build_hc50_model(
-        max_length=max_length,
-        **model_config["hc50"],
+    hc50_seeds = tuple(
+        int(value)
+        for value in training_config.get("hc50_ensemble_seeds", [seed])
     )
-    hc50_training_arguments = _training_arguments(training_config)
-    hc50_training_arguments["seed"] = hc50_seed
-    hc50_history = train_regressor(
-        hc50_model,
-        hc50_splits["train"],
-        hc50_splits["validation"],
-        max_length=max_length,
-        species_to_index=None,
-        **hc50_training_arguments,
-    )
+    if not hc50_seeds or len(hc50_seeds) != len(set(hc50_seeds)):
+        raise ValueError("hc50_ensemble_seeds must contain unique integer seeds.")
+    hc50_models: list[keras.Model] = []
+    hc50_histories: list[list[dict[str, float | int]]] = []
+    hc50_model_paths: list[Path] = []
+    hc50_bootstrap: list[dict[str, object]] = []
+    for member_index, member_seed in enumerate(hc50_seeds, start=1):
+        print(
+            f"Training HC50 ensemble member {member_index}/{len(hc50_seeds)} "
+            f"with seed {member_seed}"
+        )
+        set_global_determinism(member_seed, tf)
+        hc50_model = build_hc50_model(
+            max_length=max_length,
+            **model_config["hc50"],
+        )
+        member_train_rows = (
+            _bootstrap_similarity_groups(
+                hc50_splits["train"],
+                seed=member_seed,
+            )
+            if bootstrap_groups
+            else hc50_splits["train"]
+        )
+        hc50_training_arguments = _training_arguments(training_config)
+        hc50_training_arguments["seed"] = member_seed
+        history = train_regressor(
+            hc50_model,
+            member_train_rows,
+            hc50_splits["validation"],
+            max_length=max_length,
+            species_to_index=None,
+            **hc50_training_arguments,
+        )
+        model_path = output_dir / f"hc50_model_seed_{member_seed}.keras"
+        hc50_model.save(model_path)
+        _write_history(
+            output_dir / f"hc50_training_log_seed_{member_seed}.csv",
+            history,
+        )
+        hc50_models.append(hc50_model)
+        hc50_histories.append(history)
+        hc50_model_paths.append(model_path)
+        hc50_bootstrap.append(
+            dict(
+                member_train_rows.attrs.get(
+                    "bootstrap",
+                    {
+                        "seed": member_seed,
+                        "method": "disabled",
+                        "rows": int(len(member_train_rows)),
+                    },
+                )
+            )
+        )
     hc50_metrics = {
         name: _hc50_metrics(
-            hc50_model,
+            hc50_models,
             frame,
             mean=hc50_mean,
             scale=hc50_scale,
             max_length=max_length,
             batch_size=int(training_config["batch_size"]),
+            include_stratified=name == "independent_test",
         )
         for name, frame in {
             **hc50_splits,
             "independent_test": hc50_test_rows,
         }.items()
     }
-    hc50_model_path = output_dir / "hc50_model.keras"
-    hc50_model.save(hc50_model_path)
-    _write_history(output_dir / "hc50_training_log.csv", hc50_history)
     hc50_manifest = pd.concat(hc50_splits.values(), ignore_index=True)
     hc50_manifest.to_csv(output_dir / "hc50_split_manifest.csv", index=False)
     hc50_train_rows.to_csv(output_dir / "normalized_hc50_train.csv", index=False)
@@ -700,7 +1076,9 @@ def main() -> None:
         hc50_splits["train"].attrs.get("similarity_grouping", {})
     )
     hc50_metadata = {
-        "model_type": "independent_differentiable_transformer_physicochemical",
+        "model_type": (
+            "independent_differentiable_transformer_physicochemical_ensemble"
+        ),
         "target": "log10(HC50_uM)",
         "target_direction": "higher is safer",
         "max_length": max_length,
@@ -744,17 +1122,146 @@ def main() -> None:
         },
         "training": {
             "epochs_requested": int(training_config["epochs"]),
-            "epochs_completed": len(hc50_history),
-            "best_validation_loss": float(
-                min(row["val_loss"] for row in hc50_history)
-            ),
+            "ensemble_size": len(hc50_models),
+            "member_seeds": list(hc50_seeds),
+            "members": [
+                {
+                    "seed": member_seed,
+                    "model_file": model_path.name,
+                    "epochs_completed": len(history),
+                    "best_validation_loss": float(
+                        min(row["val_loss"] for row in history)
+                    ),
+                    "bootstrap": bootstrap,
+                }
+                for member_seed, model_path, history, bootstrap in zip(
+                    hc50_seeds,
+                    hc50_model_paths,
+                    hc50_histories,
+                    hc50_bootstrap,
+                )
+            ],
             "loss": "Huber + pairwise ranking",
             "ranking_weight": float(training_config["ranking_weight"]),
-            "seed": hc50_seed,
         },
         "metrics": hc50_metrics,
     }
+
+    support_path = output_dir / "property_support.npz"
+    support_metadata = _build_support_artifact(
+        support_path,
+        mic_models=mic_models,
+        hc50_models=hc50_models,
+        mic_train=mic_splits["train"],
+        mic_calibration=mic_splits["validation"],
+        hc50_train=hc50_splits["train"],
+        hc50_calibration=hc50_splits["validation"],
+        max_length=max_length,
+        batch_size=int(training_config["batch_size"]),
+        reference_count=int(training_config.get("support_reference_count", 1024)),
+        k=int(training_config.get("support_k", 5)),
+        quantile=float(training_config.get("support_distance_quantile", 0.95)),
+        seed=int(training_config.get("support_seed", seed + 101)),
+    )
+    _write_json(output_dir / "property_support_metadata.json", support_metadata)
+    mic_metadata["support_region"] = support_metadata
+    hc50_metadata["support_region"] = support_metadata
+    _write_json(output_dir / "mic_metadata.json", mic_metadata)
     _write_json(output_dir / "hc50_metadata.json", hc50_metadata)
+
+    audit_seed = int(training_config.get("audit_seed", seed + 211))
+    print("Training independent CNN audit predictors")
+    set_global_determinism(audit_seed, tf)
+    audit_mic_model = build_mic_audit_model(
+        max_length=max_length,
+        species_count=len(species),
+        **model_config["audit_mic"],
+    )
+    audit_mic_arguments = _training_arguments(training_config)
+    audit_mic_arguments["seed"] = audit_seed
+    audit_mic_history = train_regressor(
+        audit_mic_model,
+        mic_splits["train"],
+        mic_splits["validation"],
+        max_length=max_length,
+        species_to_index=species_to_index,
+        **audit_mic_arguments,
+    )
+    audit_mic_path = output_dir / "audit_mic_cnn.keras"
+    audit_mic_model.save(audit_mic_path)
+    _write_history(
+        output_dir / "audit_mic_training_log.csv",
+        audit_mic_history,
+    )
+
+    set_global_determinism(audit_seed + 1, tf)
+    audit_hc50_model = build_hc50_audit_model(
+        max_length=max_length,
+        **model_config["audit_hc50"],
+    )
+    audit_hc50_arguments = _training_arguments(training_config)
+    audit_hc50_arguments["seed"] = audit_seed + 1
+    audit_hc50_history = train_regressor(
+        audit_hc50_model,
+        hc50_splits["train"],
+        hc50_splits["validation"],
+        max_length=max_length,
+        species_to_index=None,
+        **audit_hc50_arguments,
+    )
+    audit_hc50_path = output_dir / "audit_hc50_cnn.keras"
+    audit_hc50_model.save(audit_hc50_path)
+    _write_history(
+        output_dir / "audit_hc50_training_log.csv",
+        audit_hc50_history,
+    )
+    audit_metadata = {
+        "role": (
+            "independent architecture audit only; excluded from Tchebycheff, "
+            "NSGA-II and VAE updates"
+        ),
+        "mic": {
+            "model_type": "species-conditioned sequence CNN",
+            "model_file": audit_mic_path.name,
+            "seed": audit_seed,
+            "epochs_completed": len(audit_mic_history),
+            "metrics": {
+                name: _mic_metrics(
+                    [audit_mic_model],
+                    frame,
+                    species=species,
+                    means=mic_means,
+                    scales=mic_scales,
+                    max_length=max_length,
+                    batch_size=int(training_config["batch_size"]),
+                    include_stratified=name == "test",
+                )
+                for name, frame in mic_splits.items()
+            },
+        },
+        "hc50": {
+            "model_type": "sequence CNN without explicit physicochemical features",
+            "model_file": audit_hc50_path.name,
+            "seed": audit_seed + 1,
+            "epochs_completed": len(audit_hc50_history),
+            "metrics": {
+                name: _hc50_metrics(
+                    [audit_hc50_model],
+                    frame,
+                    mean=hc50_mean,
+                    scale=hc50_scale,
+                    max_length=max_length,
+                    batch_size=int(training_config["batch_size"]),
+                    include_stratified=name == "independent_test",
+                )
+                for name, frame in {
+                    **hc50_splits,
+                    "independent_test": hc50_test_rows,
+                }.items()
+            },
+        },
+    }
+    _write_json(output_dir / "audit_metadata.json", audit_metadata)
 
     summary = {
         "objective_count": 2,
@@ -764,12 +1271,17 @@ def main() -> None:
         ],
         "mic_models": [str(path) for path in mic_model_paths],
         "mic_metadata": str(output_dir / "mic_metadata.json"),
-        "hc50_model": str(hc50_model_path),
+        "hc50_models": [str(path) for path in hc50_model_paths],
         "hc50_metadata": str(output_dir / "hc50_metadata.json"),
+        "support_artifact": str(support_path),
+        "audit_mic_model": str(audit_mic_path),
+        "audit_hc50_model": str(audit_hc50_path),
+        "audit_metadata": str(output_dir / "audit_metadata.json"),
     }
     _write_json(output_dir / "training_summary.json", summary)
     print(f"Saved {len(mic_model_paths)} MIC predictors to {output_dir}")
-    print(f"Saved HC50 predictor to {hc50_model_path}")
+    print(f"Saved {len(hc50_model_paths)} HC50 predictors to {output_dir}")
+    print(f"Saved independent CNN audit predictors to {output_dir}")
 
 
 if __name__ == "__main__":

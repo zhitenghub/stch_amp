@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
+from numbers import Integral
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -33,6 +34,34 @@ from ..vae.seq_vae import MaskedMeanPooling, TransformerBlock
 
 
 DEFAULT_SPECIES = ("EC", "EF", "ES", "KP", "PA", "SA")
+
+
+@dataclass(frozen=True)
+class RobustObjectiveConfig:
+    """Configuration for bounded, uncertainty-aware property objectives."""
+
+    mic_target_um: float = 16.0
+    hc50_target_um: float = 100.0
+    uncertainty_weight: float = 1.0
+    saturation_temperature: float = 0.25
+    ood_penalty_weight: float = 0.0
+    support_k: int = 5
+
+    def __post_init__(self) -> None:
+        for name in ("mic_target_um", "hc50_target_um", "saturation_temperature"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{name} must be positive and finite.")
+        for name in ("uncertainty_weight", "ood_penalty_weight"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be finite and non-negative.")
+        if (
+            isinstance(self.support_k, bool)
+            or not isinstance(self.support_k, Integral)
+            or self.support_k < 1
+        ):
+            raise ValueError("support_k must be a positive integer.")
 
 
 def _sha256_file(path: Path) -> str:
@@ -379,6 +408,146 @@ def build_hc50_model(
     )
 
 
+def _cnn_sequence_representation(
+    probabilities: keras.KerasTensor,
+    lengths: keras.KerasTensor,
+    *,
+    prefix: str,
+    max_length: int,
+    model_dim: int,
+    convolution_filters: int,
+    kernel_size: int,
+    dropout: float,
+) -> keras.KerasTensor:
+    """Build a small CNN representation for an independent audit model."""
+
+    mask = LengthMask(max_length, name=f"{prefix}_length_mask")(lengths)
+    states = ExpectedTokenEmbedding(
+        max_length,
+        model_dim,
+        name=f"{prefix}_expected_embedding",
+    )(probabilities)
+    states = layers.Conv1D(
+        convolution_filters,
+        kernel_size,
+        padding="same",
+        activation="gelu",
+        name=f"{prefix}_conv_1",
+    )(states)
+    states = layers.Dropout(dropout, name=f"{prefix}_dropout")(states)
+    states = layers.Conv1D(
+        convolution_filters,
+        kernel_size,
+        padding="same",
+        activation="gelu",
+        name=f"{prefix}_conv_2",
+    )(states)
+    pooled = MaskedMeanPooling(name=f"{prefix}_pooling")(states, mask=mask)
+    return layers.LayerNormalization(
+        epsilon=1e-6,
+        name=f"{prefix}_output_norm",
+    )(pooled)
+
+
+def build_mic_audit_model(
+    *,
+    max_length: int,
+    species_count: int,
+    model_dim: int = 32,
+    convolution_filters: int = 64,
+    kernel_size: int = 5,
+    species_embedding_dim: int = 12,
+    dense_units: int = 64,
+    dropout: float = 0.10,
+) -> keras.Model:
+    """Build a species-conditioned CNN used only for independent checking."""
+
+    if max_length < 1 or species_count < 2:
+        raise ValueError("max_length must be positive and species_count at least two.")
+    if kernel_size < 1:
+        raise ValueError("kernel_size must be positive.")
+    probabilities = keras.Input(
+        shape=(max_length, VOCAB_SIZE),
+        dtype="float32",
+        name="amino_acid_probabilities",
+    )
+    lengths = keras.Input(shape=(), dtype="int32", name="sequence_lengths")
+    species = keras.Input(shape=(), dtype="int32", name="species_index")
+    sequence_features = _cnn_sequence_representation(
+        probabilities,
+        lengths,
+        prefix="audit_mic",
+        max_length=max_length,
+        model_dim=model_dim,
+        convolution_filters=convolution_filters,
+        kernel_size=kernel_size,
+        dropout=dropout,
+    )
+    species_features = layers.Embedding(
+        species_count,
+        species_embedding_dim,
+        name="audit_mic_species_embedding",
+    )(species)
+    combined = layers.Concatenate(name="audit_mic_conditioned_features")(
+        [sequence_features, species_features]
+    )
+    combined = layers.Dense(
+        dense_units,
+        activation="gelu",
+        name="audit_mic_dense",
+    )(combined)
+    combined = layers.Dropout(dropout, name="audit_mic_dense_dropout")(combined)
+    output = layers.Dense(1, name="audit_standardized_log10_mic")(combined)
+    return keras.Model(
+        [probabilities, lengths, species],
+        output,
+        name="audit_species_conditioned_mic_cnn",
+    )
+
+
+def build_hc50_audit_model(
+    *,
+    max_length: int,
+    model_dim: int = 32,
+    convolution_filters: int = 64,
+    kernel_size: int = 5,
+    dense_units: int = 64,
+    dropout: float = 0.10,
+) -> keras.Model:
+    """Build a sequence CNN used only for independent HC50 checking."""
+
+    if max_length < 1 or kernel_size < 1:
+        raise ValueError("max_length and kernel_size must be positive.")
+    probabilities = keras.Input(
+        shape=(max_length, VOCAB_SIZE),
+        dtype="float32",
+        name="amino_acid_probabilities",
+    )
+    lengths = keras.Input(shape=(), dtype="int32", name="sequence_lengths")
+    sequence_features = _cnn_sequence_representation(
+        probabilities,
+        lengths,
+        prefix="audit_hc50",
+        max_length=max_length,
+        model_dim=model_dim,
+        convolution_filters=convolution_filters,
+        kernel_size=kernel_size,
+        dropout=dropout,
+    )
+    combined = layers.Dense(
+        dense_units,
+        activation="gelu",
+        name="audit_hc50_dense",
+    )(sequence_features)
+    combined = layers.Dropout(dropout, name="audit_hc50_dense_dropout")(combined)
+    output = layers.Dense(1, name="audit_standardized_log10_hc50")(combined)
+    return keras.Model(
+        [probabilities, lengths],
+        output,
+        name="audit_hc50_cnn",
+    )
+
+
 def load_mic_rows(
     data_dir: str | Path,
     species: Sequence[str] = DEFAULT_SPECIES,
@@ -719,7 +888,7 @@ def regression_metrics(
 
 @dataclass(frozen=True)
 class PropertyPrediction:
-    """MIC and HC50 predictions aligned with one sequence batch."""
+    """Raw and robust MIC/HC50 predictions aligned with one sequence batch."""
 
     species: tuple[str, ...]
     mic_um_by_species: np.ndarray
@@ -729,36 +898,102 @@ class PropertyPrediction:
     log10_mic_uncertainty_by_species: np.ndarray
     broad_log10_mic_score: np.ndarray
     broad_log10_mic_uncertainty: np.ndarray
+    robust_log10_mic_by_species: np.ndarray
+    robust_broad_log10_mic: np.ndarray
     log10_hc50: np.ndarray
     hc50_um: np.ndarray
     standardized_log10_hc50: np.ndarray
+    standardized_hc50_uncertainty: np.ndarray
+    log10_hc50_uncertainty: np.ndarray
+    robust_log10_hc50: np.ndarray
+    mic_target_loss: np.ndarray
+    hc50_target_loss: np.ndarray
+    mic_support_distance: np.ndarray
+    hc50_support_distance: np.ndarray
+    mic_ood_penalty: np.ndarray
+    hc50_ood_penalty: np.ndarray
     objectives: np.ndarray
 
 
+def _stable_standard_deviation(values: tf.Tensor, axis: int) -> tf.Tensor:
+    mean = tf.reduce_mean(values, axis=axis, keepdims=True)
+    variance = tf.reduce_mean(tf.square(values - mean), axis=axis)
+    return tf.sqrt(tf.maximum(variance, 0.0) + 1e-12)
+
+
+def _feature_extractor(model: keras.Model, layer_name: str) -> keras.Model:
+    """Return a two-input model exposing one sequence representation."""
+
+    try:
+        output = model.get_layer(layer_name).output
+    except ValueError as exc:
+        raise ValueError(
+            f"Model {model.name!r} does not expose support layer {layer_name!r}."
+        ) from exc
+    return keras.Model(
+        model.inputs[:2],
+        output,
+        name=f"{model.name}_{layer_name}_extractor",
+    )
+
+
 class DifferentiablePropertyPredictor:
-    """Load and apply two frozen differentiable sequence predictors."""
+    """Load frozen ensembles and expose two robust minimization objectives."""
 
     def __init__(
         self,
         *,
         mic_model_paths: Sequence[str | Path],
         mic_metadata_path: str | Path,
-        hc50_model_path: str | Path,
+        hc50_model_paths: Sequence[str | Path] | None = None,
+        hc50_model_path: str | Path | None = None,
         hc50_metadata_path: str | Path,
+        support_path: str | Path | None = None,
+        objective_config: RobustObjectiveConfig | None = None,
     ) -> None:
+        self.objective_config = objective_config or RobustObjectiveConfig()
         self.mic_model_paths = tuple(
             Path(path).expanduser().resolve() for path in mic_model_paths
         )
         if not self.mic_model_paths:
             raise ValueError("At least one MIC model path is required.")
+        if hc50_model_paths is not None and hc50_model_path is not None:
+            raise ValueError(
+                "Use hc50_model_paths or hc50_model_path, not both."
+            )
+        selected_hc50_paths: Sequence[str | Path]
+        if hc50_model_paths is not None:
+            selected_hc50_paths = hc50_model_paths
+        elif hc50_model_path is not None:
+            selected_hc50_paths = (hc50_model_path,)
+        else:
+            raise ValueError("At least one HC50 model path is required.")
+        self.hc50_model_paths = tuple(
+            Path(path).expanduser().resolve() for path in selected_hc50_paths
+        )
+        if not self.hc50_model_paths:
+            raise ValueError("At least one HC50 model path is required.")
+        self.hc50_model_path = self.hc50_model_paths[0]
         self.mic_metadata_path = Path(mic_metadata_path).expanduser().resolve()
-        self.hc50_model_path = Path(hc50_model_path).expanduser().resolve()
         self.hc50_metadata_path = Path(hc50_metadata_path).expanduser().resolve()
+        self.support_path = (
+            None
+            if support_path is None
+            else Path(support_path).expanduser().resolve()
+        )
+        if (
+            self.objective_config.ood_penalty_weight > 0.0
+            and self.support_path is None
+        ):
+            raise ValueError(
+                "support_path is required when ood_penalty_weight is positive."
+            )
         paths = (
             *self.mic_model_paths,
             self.mic_metadata_path,
-            self.hc50_model_path,
+            *self.hc50_model_paths,
             self.hc50_metadata_path,
+            *((self.support_path,) if self.support_path is not None else ()),
         )
         missing = [str(path) for path in paths if not path.is_file()]
         if missing:
@@ -813,21 +1048,40 @@ class DifferentiablePropertyPredictor:
             keras.models.load_model(path, compile=False)
             for path in self.mic_model_paths
         )
-        self.hc50_model = keras.models.load_model(
-            self.hc50_model_path,
-            compile=False,
+        self.hc50_models = tuple(
+            keras.models.load_model(path, compile=False)
+            for path in self.hc50_model_paths
         )
         for model in self.mic_models:
             model.trainable = False
-        self.hc50_model.trainable = False
+        for model in self.hc50_models:
+            model.trainable = False
+
+        self._mic_feature_extractors: tuple[keras.Model, ...] = ()
+        self._hc50_feature_extractors: tuple[keras.Model, ...] = ()
+        self._mic_support: np.ndarray | None = None
+        self._hc50_support: np.ndarray | None = None
+        self._mic_support_thresholds: np.ndarray | None = None
+        self._hc50_support_thresholds: np.ndarray | None = None
+        if self.support_path is not None:
+            self._load_support_artifact(self.support_path)
+
         self.cache_signature = {
             "adapter_source_sha256": _sha256_file(Path(__file__).resolve()),
             "mic_model_sha256": [
                 _sha256_file(path) for path in self.mic_model_paths
             ],
             "mic_metadata_sha256": _sha256_file(self.mic_metadata_path),
-            "hc50_model_sha256": _sha256_file(self.hc50_model_path),
+            "hc50_model_sha256": [
+                _sha256_file(path) for path in self.hc50_model_paths
+            ],
             "hc50_metadata_sha256": _sha256_file(self.hc50_metadata_path),
+            "support_sha256": (
+                None
+                if self.support_path is None
+                else _sha256_file(self.support_path)
+            ),
+            "robust_objectives": asdict(self.objective_config),
             "species_order": self.species,
             "max_length": self.max_length,
             "runtime_versions": {
@@ -837,13 +1091,74 @@ class DifferentiablePropertyPredictor:
             },
         }
 
-    def standardized_mic_predictions(
+    def _load_support_artifact(self, path: Path) -> None:
+        with np.load(path, allow_pickle=False) as artifact:
+            required = {
+                "mic_reference_embeddings",
+                "hc50_reference_embeddings",
+                "mic_distance_thresholds",
+                "hc50_distance_thresholds",
+            }
+            missing = required.difference(artifact.files)
+            if missing:
+                raise ValueError(
+                    f"Support artifact is missing arrays: {sorted(missing)}"
+                )
+            mic_support = np.asarray(
+                artifact["mic_reference_embeddings"],
+                dtype=np.float32,
+            )
+            hc50_support = np.asarray(
+                artifact["hc50_reference_embeddings"],
+                dtype=np.float32,
+            )
+            mic_thresholds = np.asarray(
+                artifact["mic_distance_thresholds"],
+                dtype=np.float32,
+            )
+            hc50_thresholds = np.asarray(
+                artifact["hc50_distance_thresholds"],
+                dtype=np.float32,
+            )
+        if mic_support.ndim != 3 or mic_support.shape[0] != len(self.mic_models):
+            raise ValueError("MIC support embeddings do not align with MIC models.")
+        if (
+            hc50_support.ndim != 3
+            or hc50_support.shape[0] != len(self.hc50_models)
+        ):
+            raise ValueError("HC50 support embeddings do not align with HC50 models.")
+        if mic_thresholds.shape != (len(self.mic_models),):
+            raise ValueError("MIC support thresholds have the wrong shape.")
+        if hc50_thresholds.shape != (len(self.hc50_models),):
+            raise ValueError("HC50 support thresholds have the wrong shape.")
+        arrays = (mic_support, hc50_support, mic_thresholds, hc50_thresholds)
+        if not all(np.all(np.isfinite(value)) for value in arrays):
+            raise ValueError("Support artifact contains non-finite values.")
+        if np.any(mic_thresholds <= 0.0) or np.any(hc50_thresholds <= 0.0):
+            raise ValueError("Support distance thresholds must be positive.")
+        if (
+            mic_support.shape[1] < self.objective_config.support_k
+            or hc50_support.shape[1] < self.objective_config.support_k
+        ):
+            raise ValueError("Support artifact has fewer references than support_k.")
+        self._mic_feature_extractors = tuple(
+            _feature_extractor(model, "mic_output_norm")
+            for model in self.mic_models
+        )
+        self._hc50_feature_extractors = tuple(
+            _feature_extractor(model, "hc50_dense")
+            for model in self.hc50_models
+        )
+        self._mic_support = mic_support
+        self._hc50_support = hc50_support
+        self._mic_support_thresholds = mic_thresholds
+        self._hc50_support_thresholds = hc50_thresholds
+
+    def _member_standardized_mic(
         self,
         probabilities: tf.Tensor,
         lengths: tf.Tensor,
     ) -> tf.Tensor:
-        """Predict standardized log10 MIC for every configured species."""
-
         species_count = len(self.species)
         repeated_probabilities = tf.repeat(
             probabilities,
@@ -855,7 +1170,7 @@ class DifferentiablePropertyPredictor:
             tf.range(species_count, dtype=tf.int32),
             [tf.shape(probabilities)[0]],
         )
-        member_values = tf.stack(
+        members = tf.stack(
             [
                 model(
                     [
@@ -869,8 +1184,220 @@ class DifferentiablePropertyPredictor:
             ],
             axis=0,
         )
-        values = tf.reduce_mean(member_values, axis=0)
-        return tf.reshape(values, [-1, species_count])
+        return tf.reshape(
+            members,
+            [len(self.mic_models), -1, species_count],
+        )
+
+    def _member_standardized_hc50(
+        self,
+        probabilities: tf.Tensor,
+        lengths: tf.Tensor,
+    ) -> tf.Tensor:
+        return tf.stack(
+            [
+                tf.reshape(
+                    model([probabilities, lengths], training=False),
+                    [-1],
+                )
+                for model in self.hc50_models
+            ],
+            axis=0,
+        )
+
+    def _support_distance(
+        self,
+        probabilities: tf.Tensor,
+        lengths: tf.Tensor,
+        *,
+        extractors: Sequence[keras.Model],
+        references: np.ndarray | None,
+        thresholds: np.ndarray | None,
+    ) -> tuple[tf.Tensor, tf.Tensor]:
+        count = tf.shape(probabilities)[0]
+        if references is None or thresholds is None:
+            zeros = tf.zeros([count], dtype=probabilities.dtype)
+            return zeros, zeros
+        distances: list[tf.Tensor] = []
+        excesses: list[tf.Tensor] = []
+        for index, extractor in enumerate(extractors):
+            features = extractor([probabilities, lengths], training=False)
+            features = tf.nn.l2_normalize(features, axis=1)
+            reference = tf.convert_to_tensor(
+                references[index],
+                dtype=features.dtype,
+            )
+            squared = tf.maximum(
+                2.0 - 2.0 * tf.linalg.matmul(
+                    features,
+                    reference,
+                    transpose_b=True,
+                ),
+                0.0,
+            )
+            nearest_squared = -tf.math.top_k(
+                -squared,
+                k=self.objective_config.support_k,
+                sorted=False,
+            ).values
+            distance = tf.reduce_mean(
+                tf.sqrt(tf.maximum(nearest_squared, 1e-12)),
+                axis=1,
+            )
+            threshold = tf.cast(thresholds[index], distance.dtype)
+            distances.append(distance)
+            excesses.append(tf.nn.relu(distance / threshold - 1.0))
+        return (
+            tf.reduce_mean(tf.stack(distances, axis=0), axis=0),
+            tf.reduce_mean(tf.stack(excesses, axis=0), axis=0),
+        )
+
+    def objective_components(
+        self,
+        probabilities: tf.Tensor,
+        lengths: tf.Tensor,
+    ) -> dict[str, tf.Tensor]:
+        """Return raw predictions and robust bounded objective components."""
+
+        mic_member_z = self._member_standardized_mic(probabilities, lengths)
+        mic_means = tf.convert_to_tensor(self.mic_means, dtype=mic_member_z.dtype)
+        mic_scales = tf.convert_to_tensor(self.mic_scales, dtype=mic_member_z.dtype)
+        mic_member_log = (
+            mic_member_z * mic_scales[None, None, :]
+            + mic_means[None, None, :]
+        )
+        mic_z = tf.reduce_mean(mic_member_z, axis=0)
+        mic_z_uncertainty = _stable_standard_deviation(mic_member_z, axis=0)
+        mic_log = tf.reduce_mean(mic_member_log, axis=0)
+        mic_log_uncertainty = _stable_standard_deviation(
+            mic_member_log,
+            axis=0,
+        )
+        robust_mic_log = mic_log + tf.cast(
+            self.objective_config.uncertainty_weight,
+            mic_log.dtype,
+        ) * mic_log_uncertainty
+        member_broad_mic = (
+            self.mean_weight * tf.reduce_mean(mic_member_log, axis=2)
+            + self.weakest_weight * tf.reduce_max(mic_member_log, axis=2)
+        )
+        broad_mic = tf.reduce_mean(member_broad_mic, axis=0)
+        broad_mic_uncertainty = _stable_standard_deviation(
+            member_broad_mic,
+            axis=0,
+        )
+        robust_broad_mic = (
+            self.mean_weight * tf.reduce_mean(robust_mic_log, axis=1)
+            + self.weakest_weight * tf.reduce_max(robust_mic_log, axis=1)
+        )
+
+        hc50_member_z = self._member_standardized_hc50(
+            probabilities,
+            lengths,
+        )
+        hc50_member_log = (
+            hc50_member_z * tf.cast(self.hc50_scale, hc50_member_z.dtype)
+            + tf.cast(self.hc50_mean, hc50_member_z.dtype)
+        )
+        hc50_z = tf.reduce_mean(hc50_member_z, axis=0)
+        hc50_z_uncertainty = _stable_standard_deviation(
+            hc50_member_z,
+            axis=0,
+        )
+        hc50_log = tf.reduce_mean(hc50_member_log, axis=0)
+        hc50_log_uncertainty = _stable_standard_deviation(
+            hc50_member_log,
+            axis=0,
+        )
+        robust_hc50_log = hc50_log - tf.cast(
+            self.objective_config.uncertainty_weight,
+            hc50_log.dtype,
+        ) * hc50_log_uncertainty
+
+        temperature = tf.cast(
+            self.objective_config.saturation_temperature,
+            mic_log.dtype,
+        )
+        mic_target = tf.cast(
+            math.log10(self.objective_config.mic_target_um),
+            mic_log.dtype,
+        )
+        hc50_target = tf.cast(
+            math.log10(self.objective_config.hc50_target_um),
+            hc50_log.dtype,
+        )
+        per_species_mic_loss = temperature * tf.nn.softplus(
+            (robust_mic_log - mic_target) / temperature
+        )
+        mic_target_loss = (
+            self.mean_weight * tf.reduce_mean(per_species_mic_loss, axis=1)
+            + self.weakest_weight * tf.reduce_max(per_species_mic_loss, axis=1)
+        )
+        hc50_target_loss = temperature * tf.nn.softplus(
+            (hc50_target - robust_hc50_log) / temperature
+        )
+
+        mic_support_distance, mic_support_excess = self._support_distance(
+            probabilities,
+            lengths,
+            extractors=self._mic_feature_extractors,
+            references=self._mic_support,
+            thresholds=self._mic_support_thresholds,
+        )
+        hc50_support_distance, hc50_support_excess = self._support_distance(
+            probabilities,
+            lengths,
+            extractors=self._hc50_feature_extractors,
+            references=self._hc50_support,
+            thresholds=self._hc50_support_thresholds,
+        )
+        ood_weight = tf.cast(
+            self.objective_config.ood_penalty_weight,
+            mic_target_loss.dtype,
+        )
+        mic_ood_penalty = ood_weight * mic_support_excess
+        hc50_ood_penalty = ood_weight * hc50_support_excess
+        objectives = tf.stack(
+            [
+                mic_target_loss + mic_ood_penalty,
+                hc50_target_loss + hc50_ood_penalty,
+            ],
+            axis=1,
+        )
+        return {
+            "mic_z": mic_z,
+            "mic_z_uncertainty": mic_z_uncertainty,
+            "mic_log": mic_log,
+            "mic_log_uncertainty": mic_log_uncertainty,
+            "broad_mic": broad_mic,
+            "broad_mic_uncertainty": broad_mic_uncertainty,
+            "robust_mic_log": robust_mic_log,
+            "robust_broad_mic": robust_broad_mic,
+            "hc50_z": hc50_z,
+            "hc50_z_uncertainty": hc50_z_uncertainty,
+            "hc50_log": hc50_log,
+            "hc50_log_uncertainty": hc50_log_uncertainty,
+            "robust_hc50_log": robust_hc50_log,
+            "mic_target_loss": mic_target_loss,
+            "hc50_target_loss": hc50_target_loss,
+            "mic_support_distance": mic_support_distance,
+            "hc50_support_distance": hc50_support_distance,
+            "mic_ood_penalty": mic_ood_penalty,
+            "hc50_ood_penalty": hc50_ood_penalty,
+            "objectives": objectives,
+        }
+
+    def standardized_mic_predictions(
+        self,
+        probabilities: tf.Tensor,
+        lengths: tf.Tensor,
+    ) -> tf.Tensor:
+        """Predict standardized log10 MIC for every configured species."""
+
+        return tf.reduce_mean(
+            self._member_standardized_mic(probabilities, lengths),
+            axis=0,
+        )
 
     def standardized_hc50_predictions(
         self,
@@ -879,9 +1406,9 @@ class DifferentiablePropertyPredictor:
     ) -> tf.Tensor:
         """Predict standardized log10 HC50."""
 
-        return tf.reshape(
-            self.hc50_model([probabilities, lengths], training=False),
-            [-1],
+        return tf.reduce_mean(
+            self._member_standardized_hc50(probabilities, lengths),
+            axis=0,
         )
 
     def guidance_objectives(
@@ -889,13 +1416,9 @@ class DifferentiablePropertyPredictor:
         probabilities: tf.Tensor,
         lengths: tf.Tensor,
     ) -> tf.Tensor:
-        """Return two standardized minimization objectives."""
+        """Return robust, target-saturating minimization objectives."""
 
-        mic = self.standardized_mic_predictions(probabilities, lengths)
-        broad_mic = self.mean_weight * tf.reduce_mean(mic, axis=1)
-        broad_mic += self.weakest_weight * tf.reduce_max(mic, axis=1)
-        hc50 = self.standardized_hc50_predictions(probabilities, lengths)
-        return tf.stack([broad_mic, -hc50], axis=1)
+        return self.objective_components(probabilities, lengths)["objectives"]
 
     def predict(
         self,
@@ -908,91 +1431,84 @@ class DifferentiablePropertyPredictor:
             empty_species = np.empty((0, len(self.species)), dtype=np.float32)
             empty = np.empty(0, dtype=np.float32)
             return PropertyPrediction(
-                self.species,
-                empty_species,
-                empty_species,
-                empty_species,
-                empty_species,
-                empty_species,
-                empty,
-                empty,
-                empty,
-                empty,
-                empty,
-                np.empty((0, 2), dtype=np.float32),
+                species=self.species,
+                mic_um_by_species=empty_species,
+                log10_mic_by_species=empty_species,
+                standardized_log10_mic_by_species=empty_species,
+                standardized_mic_uncertainty_by_species=empty_species,
+                log10_mic_uncertainty_by_species=empty_species,
+                broad_log10_mic_score=empty,
+                broad_log10_mic_uncertainty=empty,
+                robust_log10_mic_by_species=empty_species,
+                robust_broad_log10_mic=empty,
+                log10_hc50=empty,
+                hc50_um=empty,
+                standardized_log10_hc50=empty,
+                standardized_hc50_uncertainty=empty,
+                log10_hc50_uncertainty=empty,
+                robust_log10_hc50=empty,
+                mic_target_loss=empty,
+                hc50_target_loss=empty,
+                mic_support_distance=empty,
+                hc50_support_distance=empty,
+                mic_ood_penalty=empty,
+                hc50_ood_penalty=empty,
+                objectives=np.empty((0, 2), dtype=np.float32),
             )
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive.")
         probabilities, lengths = one_hot_inputs(normalized, self.max_length)
-        species_count = len(self.species)
-        repeated_probabilities = np.repeat(
-            probabilities,
-            repeats=species_count,
-            axis=0,
-        )
-        repeated_lengths = np.repeat(lengths, repeats=species_count)
-        species_indices = np.tile(
-            np.arange(species_count, dtype=np.int32),
-            len(normalized),
-        )
-        member_mic_z = np.stack(
-            [
-                np.asarray(
-                    model.predict(
-                        [
-                            repeated_probabilities,
-                            repeated_lengths,
-                            species_indices,
-                        ],
-                        batch_size=batch_size,
-                        verbose=0,
-                    ),
-                    dtype=np.float32,
-                ).reshape(len(normalized), species_count)
-                for model in self.mic_models
-            ],
-            axis=0,
-        )
-        mic_z = member_mic_z.mean(axis=0)
-        mic_z_uncertainty = member_mic_z.std(axis=0)
-        hc50_z = np.asarray(
-            self.hc50_model.predict(
-                [probabilities, lengths],
-                batch_size=batch_size,
-                verbose=0,
-            ),
-            dtype=np.float32,
-        ).reshape(-1)
-        if (
-            not np.all(np.isfinite(mic_z))
-            or not np.all(np.isfinite(mic_z_uncertainty))
-            or not np.all(np.isfinite(hc50_z))
-        ):
+        component_batches: dict[str, list[np.ndarray]] = {}
+        for start in range(0, len(normalized), batch_size):
+            stop = min(start + batch_size, len(normalized))
+            components = self.objective_components(
+                tf.convert_to_tensor(probabilities[start:stop], dtype=tf.float32),
+                tf.convert_to_tensor(lengths[start:stop], dtype=tf.int32),
+            )
+            for name, value in components.items():
+                component_batches.setdefault(name, []).append(
+                    np.asarray(value.numpy(), dtype=np.float32)
+                )
+        values = {
+            name: np.concatenate(parts, axis=0)
+            for name, parts in component_batches.items()
+        }
+        if not all(np.all(np.isfinite(value)) for value in values.values()):
             raise RuntimeError("A property predictor returned a non-finite value.")
-
-        log10_mic = mic_z * self.mic_scales[None, :] + self.mic_means[None, :]
-        log10_mic_uncertainty = (
-            mic_z_uncertainty * self.mic_scales[None, :]
+        mic_um = np.power(
+            10.0,
+            np.clip(values["mic_log"], -8.0, 8.0),
         )
-        mic_um = np.power(10.0, np.clip(log10_mic, -8.0, 8.0))
-        member_broad_mic = self.mean_weight * member_mic_z.mean(axis=2)
-        member_broad_mic += self.weakest_weight * member_mic_z.max(axis=2)
-        broad_mic = member_broad_mic.mean(axis=0)
-        broad_mic_uncertainty = member_broad_mic.std(axis=0)
-        log10_hc50 = hc50_z * self.hc50_scale + self.hc50_mean
-        hc50_um = np.power(10.0, np.clip(log10_hc50, -8.0, 8.0))
-        objectives = np.column_stack((broad_mic, -log10_hc50)).astype(np.float32)
+        hc50_um = np.power(
+            10.0,
+            np.clip(values["hc50_log"], -8.0, 8.0),
+        )
         return PropertyPrediction(
-            self.species,
-            mic_um.astype(np.float32),
-            log10_mic.astype(np.float32),
-            mic_z.astype(np.float32),
-            mic_z_uncertainty.astype(np.float32),
-            log10_mic_uncertainty.astype(np.float32),
-            broad_mic.astype(np.float32),
-            broad_mic_uncertainty.astype(np.float32),
-            log10_hc50.astype(np.float32),
-            hc50_um.astype(np.float32),
-            hc50_z.astype(np.float32),
-            objectives,
+            species=self.species,
+            mic_um_by_species=mic_um.astype(np.float32),
+            log10_mic_by_species=values["mic_log"],
+            standardized_log10_mic_by_species=values["mic_z"],
+            standardized_mic_uncertainty_by_species=values[
+                "mic_z_uncertainty"
+            ],
+            log10_mic_uncertainty_by_species=values["mic_log_uncertainty"],
+            broad_log10_mic_score=values["broad_mic"],
+            broad_log10_mic_uncertainty=values["broad_mic_uncertainty"],
+            robust_log10_mic_by_species=values["robust_mic_log"],
+            robust_broad_log10_mic=values["robust_broad_mic"],
+            log10_hc50=values["hc50_log"],
+            hc50_um=hc50_um.astype(np.float32),
+            standardized_log10_hc50=values["hc50_z"],
+            standardized_hc50_uncertainty=values["hc50_z_uncertainty"],
+            log10_hc50_uncertainty=values["hc50_log_uncertainty"],
+            robust_log10_hc50=values["robust_hc50_log"],
+            mic_target_loss=values["mic_target_loss"],
+            hc50_target_loss=values["hc50_target_loss"],
+            mic_support_distance=values["mic_support_distance"],
+            hc50_support_distance=values["hc50_support_distance"],
+            mic_ood_penalty=values["mic_ood_penalty"],
+            hc50_ood_penalty=values["hc50_ood_penalty"],
+            objectives=values["objectives"],
         )
 
 
@@ -1002,8 +1518,11 @@ __all__ = [
     "ExpectedTokenEmbedding",
     "LengthMask",
     "PropertyPrediction",
+    "RobustObjectiveConfig",
     "SoftPhysicochemicalFeatures",
+    "build_hc50_audit_model",
     "build_hc50_model",
+    "build_mic_audit_model",
     "build_mic_model",
     "load_hc50_rows",
     "load_mic_rows",

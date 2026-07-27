@@ -22,6 +22,7 @@ def test_preference_vectors_are_normalized_and_repeated():
     assert np.allclose(values.sum(axis=1), 1.0)
     assert np.allclose(values[0], [0.25, 0.75])
     assert np.allclose(values[2], values[0])
+    assert config.ideal_point == (0.0, 0.0)
 
 
 def test_smooth_tchebycheff_prefers_smaller_objectives():

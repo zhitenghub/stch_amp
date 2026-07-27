@@ -23,7 +23,7 @@ class TchebycheffConfig:
     preference_vectors: tuple[tuple[float, float], ...] = field(
         default_factory=lambda: ((0.2, 0.8), (0.5, 0.5), (0.8, 0.2))
     )
-    ideal_point: tuple[float, float] = (-2.0, -2.0)
+    ideal_point: tuple[float, float] = (0.0, 0.0)
     distance_weight: float = 0.10
     max_rms_displacement: float = 0.50
     decoder_temperature: float = 0.85

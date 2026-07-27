@@ -25,7 +25,7 @@ class ConstraintConfig:
     """Configurable hard constraints for generated linear AMP sequences."""
 
     min_length: int = 19
-    max_length: int = 40
+    max_length: int = 35
     alphabet: str = CANONICAL_AMINO_ACIDS
     min_unique_residues: int = 6
     max_dominant_fraction: float = 0.40
@@ -35,7 +35,7 @@ class ConstraintConfig:
     min_hydrophobic_fraction: float = 0.15
     max_hydrophobic_fraction: float = 0.75
     min_net_charge: float = -2.0
-    max_net_charge: float = 12.0
+    max_net_charge: float = 8.0
     repair_rounds: int = 12
 
     def __post_init__(self) -> None:
@@ -114,8 +114,10 @@ def _max_dipeptide_fraction(sequence: str) -> float:
     return max(counts.values()) / (len(sequence) - 1)
 
 
-def _net_charge(sequence: str) -> float:
-    counts = Counter(sequence)
+def net_charge(sequence: str) -> float:
+    """Estimate peptide charge as K + R + 0.1H - D - E."""
+
+    counts = Counter(_normalized_sequence(sequence))
     return float(
         counts["K"]
         + counts["R"]
@@ -157,7 +159,7 @@ def evaluate_sequence(
         if canonical_length
         else 0.0
     )
-    charge = _net_charge(canonical)
+    charge = net_charge(canonical)
 
     reasons: list[str] = []
     components: list[float] = []
@@ -447,6 +449,7 @@ __all__ = [
     "ConstraintConfig",
     "SequenceConstraintEvaluation",
     "evaluate_sequence",
+    "net_charge",
     "random_feasible_sequence",
     "repair_sequence",
 ]

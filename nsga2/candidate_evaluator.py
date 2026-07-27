@@ -35,12 +35,6 @@ def _value(result: object, *names: str) -> Any:
     )
 
 
-def _optional_value(result: object, name: str) -> Any | None:
-    if isinstance(result, Mapping):
-        return result.get(name)
-    return getattr(result, name, None)
-
-
 def _to_jsonable(value: Any) -> Any:
     if isinstance(value, np.generic):
         return value.item()
@@ -66,9 +60,9 @@ def _source_sha256(path: Path) -> str:
 class CandidateEvaluator:
     """Frozen two-objective evaluator independent of the VAE.
 
-    Both objectives are minimized: ``F1`` is broad standardized log10 MIC and
-    ``F2`` is negative predicted ``log10(HC50_uM)``. Sequence validity and
-    broad physicochemical checks are constraints, not extra objectives.
+    Both objectives are minimized target losses. Ensemble uncertainty and
+    representation-space extrapolation are already included in each objective.
+    Sequence validity remains a separate constraint.
     """
 
     def __init__(
@@ -77,7 +71,7 @@ class CandidateEvaluator:
         property_predictor: object,
         constraint_config: object,
         cache_path: str | Path | None = None,
-        cache_namespace: str = "mic-hc50-property-model-v2",
+        cache_namespace: str = "robust-mic-hc50-property-model-v3",
         infeasible_objective: float = 1_000.0,
     ) -> None:
         self.property_predictor = property_predictor
@@ -184,23 +178,53 @@ class CandidateEvaluator:
             _value(prediction, "standardized_log10_mic_by_species"),
             dtype=np.float64,
         )
-        mic_uncertainty_value = _optional_value(
-            prediction,
-            "log10_mic_uncertainty_by_species",
+        mic_uncertainty = np.asarray(
+            _value(prediction, "log10_mic_uncertainty_by_species"),
+            dtype=np.float64,
         )
-        broad_uncertainty_value = _optional_value(
-            prediction,
-            "broad_log10_mic_uncertainty",
+        robust_mic = np.asarray(
+            _value(prediction, "robust_log10_mic_by_species"),
+            dtype=np.float64,
         )
-        mic_uncertainty = (
-            None
-            if mic_uncertainty_value is None
-            else np.asarray(mic_uncertainty_value, dtype=np.float64)
+        broad_uncertainty = np.asarray(
+            _value(prediction, "broad_log10_mic_uncertainty"),
+            dtype=np.float64,
         )
-        broad_uncertainty = (
-            None
-            if broad_uncertainty_value is None
-            else np.asarray(broad_uncertainty_value, dtype=np.float64)
+        robust_broad_mic = np.asarray(
+            _value(prediction, "robust_broad_log10_mic"),
+            dtype=np.float64,
+        )
+        hc50_uncertainty = np.asarray(
+            _value(prediction, "log10_hc50_uncertainty"),
+            dtype=np.float64,
+        )
+        robust_hc50 = np.asarray(
+            _value(prediction, "robust_log10_hc50"),
+            dtype=np.float64,
+        )
+        mic_target_loss = np.asarray(
+            _value(prediction, "mic_target_loss"),
+            dtype=np.float64,
+        )
+        hc50_target_loss = np.asarray(
+            _value(prediction, "hc50_target_loss"),
+            dtype=np.float64,
+        )
+        mic_support_distance = np.asarray(
+            _value(prediction, "mic_support_distance"),
+            dtype=np.float64,
+        )
+        hc50_support_distance = np.asarray(
+            _value(prediction, "hc50_support_distance"),
+            dtype=np.float64,
+        )
+        mic_ood_penalty = np.asarray(
+            _value(prediction, "mic_ood_penalty"),
+            dtype=np.float64,
+        )
+        hc50_ood_penalty = np.asarray(
+            _value(prediction, "hc50_ood_penalty"),
+            dtype=np.float64,
         )
         species = tuple(str(value) for value in _value(prediction, "species"))
         count = len(valid_sequences)
@@ -209,37 +233,43 @@ class CandidateEvaluator:
         expected_species_shape = (count, len(species))
         if any(
             values.shape != expected_species_shape
-            for values in (mic_um, log10_mic, standardized_mic)
+            for values in (
+                mic_um,
+                log10_mic,
+                standardized_mic,
+                mic_uncertainty,
+                robust_mic,
+            )
         ):
             raise RuntimeError("Property predictor returned invalid species shape.")
-        if (
-            mic_uncertainty is not None
-            and mic_uncertainty.shape != expected_species_shape
-        ):
-            raise RuntimeError("MIC uncertainty has an invalid species shape.")
-        if broad_uncertainty is not None and broad_uncertainty.shape != (count,):
-            raise RuntimeError("Broad MIC uncertainty has an invalid shape.")
-        arrays = (
-            objectives,
+        scalar_arrays = (
             broad_mic,
+            broad_uncertainty,
+            robust_broad_mic,
             hc50,
             log10_hc50,
+            hc50_uncertainty,
+            robust_hc50,
+            mic_target_loss,
+            hc50_target_loss,
+            mic_support_distance,
+            hc50_support_distance,
+            mic_ood_penalty,
+            hc50_ood_penalty,
+        )
+        if any(values.shape != (count,) for values in scalar_arrays):
+            raise RuntimeError("Property predictor returned an invalid scalar shape.")
+        arrays = (
+            objectives,
             mic_um,
             log10_mic,
             standardized_mic,
+            mic_uncertainty,
+            robust_mic,
+            *scalar_arrays,
         )
         if not all(np.all(np.isfinite(values)) for values in arrays):
             raise RuntimeError("Property predictor returned a non-finite value.")
-        if (
-            mic_uncertainty is not None
-            and not np.all(np.isfinite(mic_uncertainty))
-        ):
-            raise RuntimeError("MIC uncertainty contains a non-finite value.")
-        if (
-            broad_uncertainty is not None
-            and not np.all(np.isfinite(broad_uncertainty))
-        ):
-            raise RuntimeError("Broad MIC uncertainty contains a non-finite value.")
         if np.any(hc50 <= 0.0) or np.any(mic_um <= 0.0):
             raise RuntimeError("Property predictor returned a non-positive concentration.")
 
@@ -247,11 +277,31 @@ class CandidateEvaluator:
             records[sequence].update(
                 {
                     "broad_log10_mic_score": float(broad_mic[index]),
+                    "broad_log10_mic_uncertainty": float(
+                        broad_uncertainty[index]
+                    ),
+                    "robust_broad_log10_mic": float(
+                        robust_broad_mic[index]
+                    ),
                     "mic_semantics": "MIC in uM; lower is stronger",
                     "F1": float(objectives[index, 0]),
+                    "mic_target_loss": float(mic_target_loss[index]),
+                    "mic_support_distance": float(
+                        mic_support_distance[index]
+                    ),
+                    "mic_ood_penalty": float(mic_ood_penalty[index]),
                     "hc50_um": float(hc50[index]),
                     "log10_hc50": float(log10_hc50[index]),
+                    "log10_hc50_uncertainty": float(
+                        hc50_uncertainty[index]
+                    ),
+                    "robust_log10_hc50": float(robust_hc50[index]),
                     "F2": float(objectives[index, 1]),
+                    "hc50_target_loss": float(hc50_target_loss[index]),
+                    "hc50_support_distance": float(
+                        hc50_support_distance[index]
+                    ),
+                    "hc50_ood_penalty": float(hc50_ood_penalty[index]),
                     "mic_um_by_species": {
                         name: float(mic_um[index, column])
                         for column, name in enumerate(species)
@@ -264,17 +314,16 @@ class CandidateEvaluator:
                         name: float(standardized_mic[index, column])
                         for column, name in enumerate(species)
                     },
+                    "log10_mic_uncertainty_by_species": {
+                        name: float(mic_uncertainty[index, column])
+                        for column, name in enumerate(species)
+                    },
+                    "robust_log10_mic_by_species": {
+                        name: float(robust_mic[index, column])
+                        for column, name in enumerate(species)
+                    },
                 }
             )
-            if broad_uncertainty is not None:
-                records[sequence]["broad_log10_mic_uncertainty"] = float(
-                    broad_uncertainty[index]
-                )
-            if mic_uncertainty is not None:
-                records[sequence]["log10_mic_uncertainty_by_species"] = {
-                    name: float(mic_uncertainty[index, column])
-                    for column, name in enumerate(species)
-                }
         return records
 
     def evaluate(self, sequences: Sequence[str]) -> EvaluationBatch:

@@ -4,7 +4,7 @@
     "output_dir": "${AMP_OUTPUT_ROOT}/intermediate/smoke/generation",
     "intermediate_dir": "${AMP_OUTPUT_ROOT}/intermediate/smoke/work",
     "prediction_cache": "${AMP_OUTPUT_ROOT}/intermediate/smoke/work/predictions.sqlite",
-    "cache_namespace": "mic-hc50-property-model-smoke-v2",
+    "cache_namespace": "robust-mic-hc50-property-model-smoke-v3",
     "update_vae": true,
     "show_progress": true,
     "allow_nonstandard_generations": false
@@ -38,12 +38,29 @@
       "${AMP_OUTPUT_ROOT}/training/properties/mic_model_seed_71.keras"
     ],
     "mic_metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/mic_metadata.json",
-    "hc50_model_path": "${AMP_OUTPUT_ROOT}/training/properties/hc50_model.keras",
-    "hc50_metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/hc50_metadata.json"
+    "hc50_model_paths": [
+      "${AMP_OUTPUT_ROOT}/training/properties/hc50_model_seed_31.keras",
+      "${AMP_OUTPUT_ROOT}/training/properties/hc50_model_seed_53.keras",
+      "${AMP_OUTPUT_ROOT}/training/properties/hc50_model_seed_79.keras"
+    ],
+    "hc50_metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/hc50_metadata.json",
+    "support_path": "${AMP_OUTPUT_ROOT}/training/properties/property_support.npz",
+    "robust_objectives": {
+      "mic_target_um": 16.0,
+      "hc50_target_um": 100.0,
+      "uncertainty_weight": 1.0,
+      "saturation_temperature": 0.25,
+      "ood_penalty_weight": 0.25,
+      "support_k": 5
+    },
+    "audit": {
+      "mic_model_path": "${AMP_OUTPUT_ROOT}/training/properties/audit_mic_cnn.keras",
+      "hc50_model_path": "${AMP_OUTPUT_ROOT}/training/properties/audit_hc50_cnn.keras"
+    }
   },
   "constraints": {
     "min_length": 19,
-    "max_length": 40,
+    "max_length": 35,
     "min_unique_residues": 6,
     "max_dominant_fraction": 0.4,
     "max_run_length": 4,
@@ -52,7 +69,7 @@
     "min_hydrophobic_fraction": 0.15,
     "max_hydrophobic_fraction": 0.75,
     "min_net_charge": -2.0,
-    "max_net_charge": 12.0,
+    "max_net_charge": 8.0,
     "repair_rounds": 12
   },
   "nsga2": {
@@ -73,8 +90,11 @@
     "min_pareto_size": 1,
     "min_elite_size": 1,
     "min_elite_fraction": 0.0,
-    "max_broad_log10_mic_score": 10.0,
-    "min_hc50_um": 0.001,
+    "max_robust_broad_log10_mic": 10.0,
+    "max_broad_log10_mic_uncertainty": 10.0,
+    "min_robust_hc50_um": 0.001,
+    "max_mic_ood_penalty": 1000.0,
+    "max_hc50_ood_penalty": 1000.0,
     "near_log10_mic_margin": 0.25,
     "near_log10_hc50_margin": 0.3,
     "min_unique_fraction": 0.0,
@@ -90,7 +110,7 @@
     "learning_rate": 0.03,
     "smooth_temperature": 0.1,
     "preference_vectors": [[0.2, 0.8], [0.5, 0.5], [0.8, 0.2]],
-    "ideal_point": [-2.0, -2.0],
+    "ideal_point": [0.0, 0.0],
     "distance_weight": 0.1,
     "max_rms_displacement": 0.5,
     "decoder_temperature": 0.85,
