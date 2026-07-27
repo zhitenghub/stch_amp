@@ -28,14 +28,27 @@ class FakePropertyPredictor:
         log10_mic = np.tile(np.arange(6, dtype=float), (count, 1))
         broad_mic = np.arange(count, dtype=float) + 0.5
         log_hc50 = np.arange(count, dtype=float) + 2.0
+        mic_uncertainty = np.full_like(log10_mic, 0.1)
         return {
             "species": ("EC", "EF", "ES", "KP", "PA", "SA"),
             "mic_um_by_species": 10.0**log10_mic,
             "log10_mic_by_species": log10_mic,
             "standardized_log10_mic_by_species": log10_mic / 10.0,
+            "log10_mic_uncertainty_by_species": mic_uncertainty,
+            "robust_log10_mic_by_species": log10_mic + mic_uncertainty,
             "broad_log10_mic_score": broad_mic,
+            "broad_log10_mic_uncertainty": np.full(count, 0.1),
+            "robust_broad_log10_mic": broad_mic + 0.1,
             "log10_hc50": log_hc50,
             "hc50_um": 10.0**log_hc50,
+            "log10_hc50_uncertainty": np.full(count, 0.1),
+            "robust_log10_hc50": log_hc50 - 0.1,
+            "mic_target_loss": broad_mic,
+            "hc50_target_loss": -log_hc50,
+            "mic_support_distance": np.zeros(count),
+            "hc50_support_distance": np.zeros(count),
+            "mic_ood_penalty": np.zeros(count),
+            "hc50_ood_penalty": np.zeros(count),
             "objectives": np.column_stack((broad_mic, -log_hc50)),
         }
 

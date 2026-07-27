@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -8,12 +9,14 @@ import pytest
 import amp_iterative_gen.gen_iter as pipeline
 from amp_iterative_gen.gen_iter import (
     VAEPopulationResult,
+    _write_independent_audit,
     _write_scored_batch,
     generate_directional_vae_population,
     generate_fixed_vae_samples,
     generate_vae_population,
 )
 from amp_iterative_gen.nsga2.candidate_evaluator import EvaluationBatch
+from amp_iterative_gen.predictors.property_model import RobustObjectiveConfig
 from amp_iterative_gen.vae.tchebycheff import (
     LatentGuidanceResult,
     TchebycheffConfig,
@@ -187,16 +190,51 @@ def test_directional_generation_optimizes_each_latent_batch(monkeypatch):
 
 
 def test_scored_batch_writes_two_objectives_and_quality_flags(tmp_path):
-    sequences = ("ACDEFG", "HIKLMN")
+    sequences = ("ACDEFG", "HIKLMN", "PQRSTV")
     batch = EvaluationBatch(
         sequences=sequences,
-        objectives=np.asarray([[-0.2, -2.2], [0.5, -1.0]], dtype=np.float64),
-        constraint_violation=np.zeros(2, dtype=np.float64),
-        feasible=np.ones(2, dtype=bool),
-        records=tuple({"sequence": sequence} for sequence in sequences),
+        objectives=np.asarray(
+            [[-0.2, -2.2], [0.5, -1.0], [-0.1, -2.1]],
+            dtype=np.float64,
+        ),
+        constraint_violation=np.zeros(3, dtype=np.float64),
+        feasible=np.ones(3, dtype=bool),
+        records=(
+            {
+                "sequence": sequences[0],
+                "broad_log10_mic_uncertainty": 0.2,
+                "robust_broad_log10_mic": -0.2,
+                "robust_log10_hc50": 2.2,
+                "mic_ood_penalty": 0.0,
+                "hc50_ood_penalty": 0.0,
+            },
+            {
+                "sequence": sequences[1],
+                "broad_log10_mic_uncertainty": 0.2,
+                "robust_broad_log10_mic": 0.5,
+                "robust_log10_hc50": 1.0,
+                "mic_ood_penalty": 0.0,
+                "hc50_ood_penalty": 0.0,
+            },
+            {
+                "sequence": sequences[2],
+                "broad_log10_mic_uncertainty": 0.4,
+                "robust_broad_log10_mic": -0.1,
+                "robust_log10_hc50": 2.1,
+                "mic_ood_penalty": 0.0,
+                "hc50_ood_penalty": 0.0,
+            },
+        ),
     )
     path = tmp_path / "scored.csv"
-    metrics = _write_scored_batch(path, batch, EliteSelectionConfig())
+    metrics = _write_scored_batch(
+        path,
+        batch,
+        EliteSelectionConfig(
+            max_robust_broad_log10_mic=0.0,
+            max_broad_log10_mic_uncertainty=0.35,
+        ),
+    )
 
     with path.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
@@ -204,5 +242,59 @@ def test_scored_batch_writes_two_objectives_and_quality_flags(tmp_path):
         name for name in rows[0] if name.startswith("F") and name[1:].isdigit()
     )
     assert objective_columns == ["F1", "F2"]
-    assert metrics["proposal_count"] == 2
+    assert metrics["proposal_count"] == 3
     assert metrics["target_quality_count"] == 1
+    assert rows[0]["mic_uncertainty_rule_met"] == "True"
+    assert rows[0]["support_region_rule_met"] == "True"
+    assert rows[2]["target_property_rule_met"] == "True"
+    assert rows[2]["mic_uncertainty_rule_met"] == "False"
+    assert rows[2]["target_quality_candidate"] == "False"
+
+
+def test_independent_audit_records_disagreement_without_changing_objectives(
+    tmp_path,
+):
+    class FakeAuditPredictor:
+        def predict(self, sequences):
+            assert sequences == ("ACDEFG", "HIKLMN")
+            return SimpleNamespace(
+                broad_log10_mic_score=np.asarray([1.0, 1.5]),
+                log10_hc50=np.asarray([2.2, 1.8]),
+            )
+
+    sequences = ("ACDEFG", "HIKLMN")
+    objectives = np.asarray([[0.1, 0.2], [0.3, 0.4]], dtype=np.float64)
+    records = (
+        {
+            "broad_log10_mic_score": 1.0,
+            "robust_broad_log10_mic": 1.1,
+            "log10_hc50": 2.2,
+            "robust_log10_hc50": 2.1,
+        },
+        {
+            "broad_log10_mic_score": 1.0,
+            "robust_broad_log10_mic": 1.1,
+            "log10_hc50": 2.2,
+            "robust_log10_hc50": 2.1,
+        },
+    )
+    path = tmp_path / "pareto_audit.csv"
+
+    summary = _write_independent_audit(
+        path,
+        sequences,
+        objectives,
+        records,
+        FakeAuditPredictor(),
+        RobustObjectiveConfig(
+            mic_target_um=16.0,
+            hc50_target_um=100.0,
+        ),
+    )
+
+    with path.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert summary["candidate_count"] == 2
+    assert summary["disagreement_count"] == 1
+    assert rows[0]["F1"] == "0.1"
+    assert rows[1]["audit_target_agreement"] == "False"

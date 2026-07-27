@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-from dataclasses import asdict, dataclass, fields, is_dataclass
+import math
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -22,7 +23,10 @@ from .nsga2.iteration_progress import (
     relative_archive_hypervolume_gain,
 )
 from .nsga2.nsga2_search import NSGA2Config, NSGA2Result, run_nsga2
-from .predictors.property_model import DifferentiablePropertyPredictor
+from .predictors.property_model import (
+    DifferentiablePropertyPredictor,
+    RobustObjectiveConfig,
+)
 from .reproducibility import set_global_determinism
 from .sequence.fasta_utils import encode_sequences, write_fasta
 from .sequence.similarity_groups import kmer_jaccard_groups
@@ -32,7 +36,10 @@ from .vae.tchebycheff import TchebycheffConfig, optimize_latents
 from .vae.vae_update import (
     EliteSelectionConfig,
     VAEUpdateConfig,
+    elite_candidate_mask,
     elite_quality_mask,
+    mic_uncertainty_quality_mask,
+    ood_quality_mask,
     sample_uniref_replay,
     select_elite_sequences,
     summarize_proposal_quality,
@@ -83,6 +90,8 @@ def _flatten_record(record: Mapping[str, Any]) -> dict[str, object]:
             "mic_um_by_species": "MIC_uM",
             "log10_mic_by_species": "log10_MIC_uM",
             "standardized_log10_mic_by_species": "z_log10_MIC",
+            "log10_mic_uncertainty_by_species": "std_log10_MIC",
+            "robust_log10_mic_by_species": "robust_log10_MIC",
         }
         if key in species_fields and isinstance(value, Mapping):
             prefix = species_fields[key]
@@ -152,12 +161,25 @@ def _write_scored_batch(
     batch: EvaluationBatch,
     elite_config: EliteSelectionConfig,
 ) -> dict[str, object]:
-    property_mask = elite_quality_mask(batch.objectives, elite_config)
-    elite_mask = np.asarray(batch.feasible, dtype=bool) & property_mask
+    property_mask = elite_quality_mask(
+        batch.objectives,
+        elite_config,
+        records=batch.records,
+    )
+    uncertainty_mask = mic_uncertainty_quality_mask(batch.records, elite_config)
+    support_mask = ood_quality_mask(batch.records, elite_config)
+    elite_mask = (
+        np.asarray(batch.feasible, dtype=bool)
+        & property_mask
+        & uncertainty_mask
+        & support_mask
+    )
     records: list[dict[str, object]] = []
     for index, record in enumerate(batch.records):
         annotated = dict(record)
         annotated["target_property_rule_met"] = bool(property_mask[index])
+        annotated["mic_uncertainty_rule_met"] = bool(uncertainty_mask[index])
+        annotated["support_region_rule_met"] = bool(support_mask[index])
         annotated["target_quality_candidate"] = bool(elite_mask[index])
         records.append(annotated)
     _write_candidate_csv(
@@ -168,7 +190,12 @@ def _write_scored_batch(
         records,
     )
     metrics: dict[str, object] = dict(
-        summarize_proposal_quality(batch.objectives, batch.feasible, elite_config)
+        summarize_proposal_quality(
+            batch.objectives,
+            batch.feasible,
+            elite_config,
+            records=batch.records,
+        )
     )
     unique_count = len(set(batch.sequences))
     proposal_count = int(metrics["proposal_count"])
@@ -179,10 +206,15 @@ def _write_scored_batch(
             "unique_count": unique_count,
             "unique_fraction": unique_count / max(len(batch.sequences), 1),
             "target_quality_definition": {
-                "max_broad_log10_mic_score": (
-                    elite_config.max_broad_log10_mic_score
+                "max_robust_broad_log10_mic": (
+                    elite_config.max_robust_broad_log10_mic
                 ),
-                "min_hc50_um": elite_config.min_hc50_um,
+                "max_broad_log10_mic_uncertainty": (
+                    elite_config.max_broad_log10_mic_uncertainty
+                ),
+                "min_robust_hc50_um": elite_config.min_robust_hc50_um,
+                "max_mic_ood_penalty": elite_config.max_mic_ood_penalty,
+                "max_hc50_ood_penalty": elite_config.max_hc50_ood_penalty,
                 "near_log10_mic_margin": elite_config.near_log10_mic_margin,
                 "near_log10_hc50_margin": elite_config.near_log10_hc50_margin,
             },
@@ -551,7 +583,11 @@ def _merge_elites(
     result: NSGA2Result,
     config: EliteSelectionConfig,
 ) -> CandidateArchive:
-    mask = elite_quality_mask(result.pareto_objectives, config)
+    mask = elite_candidate_mask(
+        result.pareto_objectives,
+        result.pareto_records,
+        config,
+    )
     return archive.merge(
         tuple(
             sequence
@@ -589,6 +625,146 @@ def _write_final_candidates(output_dir: Path, archive: CandidateArchive) -> None
     )
 
 
+def _rank_correlation(left: np.ndarray, right: np.ndarray) -> float | None:
+    if len(left) < 2 or np.std(left) <= 0.0 or np.std(right) <= 0.0:
+        return None
+
+    def average_ranks(values: np.ndarray) -> np.ndarray:
+        order = np.argsort(values, kind="mergesort")
+        ranks = np.empty(len(values), dtype=np.float64)
+        start = 0
+        while start < len(values):
+            stop = start + 1
+            while stop < len(values) and values[order[stop]] == values[order[start]]:
+                stop += 1
+            ranks[order[start:stop]] = (start + stop - 1) / 2.0
+            start = stop
+        return ranks
+
+    value = float(
+        np.corrcoef(average_ranks(left), average_ranks(right))[0, 1]
+    )
+    return value if np.isfinite(value) else None
+
+
+def _write_independent_audit(
+    path: Path,
+    sequences: Sequence[str],
+    main_objectives: np.ndarray,
+    main_records: Sequence[Mapping[str, object]],
+    audit_predictor: DifferentiablePropertyPredictor,
+    objective_config: RobustObjectiveConfig,
+) -> dict[str, object]:
+    """Check candidates with frozen CNNs that never guide optimization."""
+
+    if len(main_records) != len(sequences):
+        raise ValueError("Audit records must align with sequences.")
+    if not sequences:
+        _write_candidate_csv(
+            path,
+            (),
+            np.empty((0, 2), dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+            (),
+        )
+        return {
+            "candidate_count": 0,
+            "target_agreement_fraction": None,
+            "mic_rank_correlation": None,
+            "hc50_rank_correlation": None,
+        }
+    prediction = audit_predictor.predict(sequences)
+    primary_raw_mic = np.asarray(
+        [float(record["broad_log10_mic_score"]) for record in main_records],
+        dtype=np.float64,
+    )
+    primary_robust_mic = np.asarray(
+        [float(record["robust_broad_log10_mic"]) for record in main_records],
+        dtype=np.float64,
+    )
+    primary_raw_hc50 = np.asarray(
+        [float(record["log10_hc50"]) for record in main_records],
+        dtype=np.float64,
+    )
+    primary_robust_hc50 = np.asarray(
+        [float(record["robust_log10_hc50"]) for record in main_records],
+        dtype=np.float64,
+    )
+    audit_mic = np.asarray(
+        prediction.broad_log10_mic_score,
+        dtype=np.float64,
+    )
+    audit_hc50 = np.asarray(prediction.log10_hc50, dtype=np.float64)
+    expected_shape = (len(sequences),)
+    if audit_mic.shape != expected_shape or audit_hc50.shape != expected_shape:
+        raise RuntimeError("Independent audit predictions have invalid shapes.")
+    if not np.all(np.isfinite(audit_mic)) or not np.all(np.isfinite(audit_hc50)):
+        raise RuntimeError("Independent audit predictions contain non-finite values.")
+    mic_target = math.log10(objective_config.mic_target_um)
+    hc50_target = math.log10(objective_config.hc50_target_um)
+    main_pass = (
+        (primary_robust_mic <= mic_target)
+        & (primary_robust_hc50 >= hc50_target)
+    )
+    audit_pass = (audit_mic <= mic_target) & (audit_hc50 >= hc50_target)
+    records: list[dict[str, object]] = []
+    for index, main_record in enumerate(main_records):
+        record = dict(main_record)
+        record.update(
+            {
+                "audit_model_role": "independent_CNN_check_only",
+                "audit_broad_log10_mic": float(audit_mic[index]),
+                "audit_log10_hc50": float(audit_hc50[index]),
+                "audit_mic_delta_from_primary_raw": float(
+                    audit_mic[index] - primary_raw_mic[index]
+                ),
+                "audit_hc50_delta_from_primary_raw": float(
+                    audit_hc50[index] - primary_raw_hc50[index]
+                ),
+                "primary_robust_targets_met": bool(main_pass[index]),
+                "audit_targets_met": bool(audit_pass[index]),
+                "audit_target_agreement": bool(
+                    main_pass[index] == audit_pass[index]
+                ),
+            }
+        )
+        records.append(record)
+    _write_candidate_csv(
+        path,
+        sequences,
+        main_objectives,
+        np.zeros(len(sequences), dtype=np.float64),
+        records,
+    )
+    agreement = main_pass == audit_pass
+    summary: dict[str, object] = {
+        "candidate_count": len(sequences),
+        "role": (
+            "CNN audit only; excluded from latent guidance, NSGA-II and VAE update"
+        ),
+        "target_comparison": (
+            "primary pessimistic estimate versus audit point estimate"
+        ),
+        "mic_mean_absolute_difference_from_primary_raw_log10": float(
+            np.mean(np.abs(audit_mic - primary_raw_mic))
+        ),
+        "hc50_mean_absolute_difference_from_primary_raw_log10": float(
+            np.mean(np.abs(audit_hc50 - primary_raw_hc50))
+        ),
+        "mic_rank_correlation": _rank_correlation(primary_raw_mic, audit_mic),
+        "hc50_rank_correlation": _rank_correlation(
+            primary_raw_hc50,
+            audit_hc50,
+        ),
+        "primary_target_pass_count": int(np.count_nonzero(main_pass)),
+        "audit_target_pass_count": int(np.count_nonzero(audit_pass)),
+        "target_agreement_fraction": float(np.mean(agreement)),
+        "disagreement_count": int(np.count_nonzero(~agreement)),
+    }
+    _write_json(path.with_name(f"{path.stem}_summary.json"), summary)
+    return summary
+
+
 def _write_guidance_history(
     path: Path,
     history: Sequence[Mapping[str, object]],
@@ -614,6 +790,13 @@ def _write_guidance_history(
 def run_pipeline(config_path: str | Path) -> dict[str, object]:
     config, base_dir = load_config(config_path)
     pipeline_config = config["pipeline"]
+    predictor_config = config["predictor"]
+    robust_objective_config = RobustObjectiveConfig(
+        **_known_kwargs(
+            RobustObjectiveConfig,
+            predictor_config.get("robust_objectives", {}),
+        )
+    )
     if "outer_cycles" in pipeline_config:
         raise ValueError(
             "pipeline.outer_cycles is obsolete; use the top-level stopping section."
@@ -634,8 +817,17 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     stopping_config = IterationStopConfig(
         **_known_kwargs(IterationStopConfig, config.get("stopping", {}))
     )
+    elite_values = dict(config.get("elite_selection", {}))
+    elite_values.setdefault(
+        "max_robust_broad_log10_mic",
+        math.log10(robust_objective_config.mic_target_um),
+    )
+    elite_values.setdefault(
+        "min_robust_hc50_um",
+        robust_objective_config.hc50_target_um,
+    )
     elite_config = EliteSelectionConfig(
-        **_known_kwargs(EliteSelectionConfig, config.get("elite_selection", {}))
+        **_known_kwargs(EliteSelectionConfig, elite_values)
     )
     update_config = VAEUpdateConfig(
         **_known_kwargs(VAEUpdateConfig, config.get("vae_update", {}))
@@ -662,7 +854,6 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     intermediate_dir.mkdir(parents=True, exist_ok=True)
     _write_json(intermediate_dir / "resolved_config.json", config)
 
-    predictor_config = config["predictor"]
     property_predictor = DifferentiablePropertyPredictor(
         mic_model_paths=[
             resolve_path(base_dir, path)
@@ -672,13 +863,40 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             base_dir,
             predictor_config["mic_metadata_path"],
         ),
-        hc50_model_path=resolve_path(
-            base_dir,
-            predictor_config["hc50_model_path"],
-        ),
+        hc50_model_paths=[
+            resolve_path(base_dir, path)
+            for path in predictor_config["hc50_model_paths"]
+        ],
         hc50_metadata_path=resolve_path(
             base_dir,
             predictor_config["hc50_metadata_path"],
+        ),
+        support_path=resolve_path(
+            base_dir,
+            predictor_config["support_path"],
+        ),
+        objective_config=robust_objective_config,
+    )
+    audit_config = predictor_config["audit"]
+    audit_predictor = DifferentiablePropertyPredictor(
+        mic_model_paths=[
+            resolve_path(base_dir, audit_config["mic_model_path"])
+        ],
+        mic_metadata_path=resolve_path(
+            base_dir,
+            predictor_config["mic_metadata_path"],
+        ),
+        hc50_model_paths=[
+            resolve_path(base_dir, audit_config["hc50_model_path"])
+        ],
+        hc50_metadata_path=resolve_path(
+            base_dir,
+            predictor_config["hc50_metadata_path"],
+        ),
+        objective_config=replace(
+            robust_objective_config,
+            uncertainty_weight=0.0,
+            ood_penalty_weight=0.0,
         ),
     )
     evaluator = CandidateEvaluator(
@@ -825,6 +1043,14 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             if result.generations_completed != generations:
                 raise RuntimeError("NSGA-II did not complete configured generations.")
             _save_nsga_result(cycle_dir, result)
+            audit_summary = _write_independent_audit(
+                cycle_dir / "pareto_audit.csv",
+                result.pareto_sequences,
+                result.pareto_objectives,
+                result.pareto_records,
+                audit_predictor,
+                robust_objective_config,
+            )
 
             previous_archive = archive
             archive = _merge_elites(previous_archive, result, elite_config)
@@ -847,6 +1073,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     result.initial_objectives[feasible_initial],
                     result.pareto_objectives,
                     result.pareto_sequences,
+                    pareto_records=result.pareto_records,
                     config=elite_config,
                 )
                 elite_selection = _jsonable(decision)
@@ -963,6 +1190,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 "latent_guidance": generation.latent_guidance,
                 "vae_fixed_metrics": fixed_metrics,
                 "pareto_size": len(result.pareto_sequences),
+                "independent_audit": audit_summary,
                 "cross_cycle_final_candidate_count": len(archive.sequences),
                 "cross_cycle_archive_hypervolume_gain": archive_gain,
                 "elite_count": len(elites),
@@ -992,18 +1220,31 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         evaluator.close()
 
     _write_final_candidates(output_dir, archive)
+    final_audit = _write_independent_audit(
+        output_dir / "final_candidates_audited.csv",
+        archive.sequences,
+        archive.objectives,
+        archive.records,
+        audit_predictor,
+        robust_objective_config,
+    )
     summary = {
         "config": str(Path(config_path).resolve()),
         "objective_count": 2,
         "objectives": [
-            "F1=broad_standardized_log10_MIC_uM",
-            "F2=-log10(HC50_uM)",
+            "F1=saturated pessimistic MIC loss + MIC support penalty",
+            "F2=saturated pessimistic HC50 loss + HC50 support penalty",
         ],
+        "robust_objective_config": asdict(robust_objective_config),
         "cycles_completed": len(cycle_summaries),
         "stop_reason": stop_reason,
         "final_candidate_count": len(archive.sequences),
         "final_candidates_fasta": str(output_dir / "final_candidates.fasta"),
         "final_candidates_csv": str(output_dir / "final_candidates.csv"),
+        "final_candidates_audited_csv": str(
+            output_dir / "final_candidates_audited.csv"
+        ),
+        "final_independent_audit": final_audit,
         "cycles": cycle_summaries,
         "final_encoder": str(current_encoder),
         "final_decoder": str(current_decoder),
@@ -1011,12 +1252,22 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             "mic": [
                 str(path) for path in property_predictor.mic_model_paths
             ],
-            "hc50": str(property_predictor.hc50_model_path),
+            "hc50": [
+                str(path) for path in property_predictor.hc50_model_paths
+            ],
+            "support": str(property_predictor.support_path),
+            "independent_audit_mic": [
+                str(path) for path in audit_predictor.mic_model_paths
+            ],
+            "independent_audit_hc50": [
+                str(path) for path in audit_predictor.hc50_model_paths
+            ],
         },
         "vae_model_type": "small_transformer_vae",
         "latent_guidance": "preference-guided smooth Tchebycheff",
         "formal_pareto_stage": "10-generation discrete sequence NSGA-II per outer cycle",
         "predictor_frozen": True,
+        "audit_predictor_used_for_optimization": False,
         "reproducibility": {
             "nsga_seed": nsga_config.seed,
             "vae_update_seed": update_config.seed,

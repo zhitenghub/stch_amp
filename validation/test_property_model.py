@@ -8,13 +8,21 @@ import pytest
 
 from amp_iterative_gen.predictors.property_model import (
     DifferentiablePropertyPredictor,
+    RobustObjectiveConfig,
+    build_hc50_audit_model,
     build_hc50_model,
+    build_mic_audit_model,
     build_mic_model,
     load_mic_rows,
     pairwise_ranking_loss,
     regression_metrics,
 )
-from amp_iterative_gen.train_properties import train_regressor
+from amp_iterative_gen.train_properties import (
+    _bootstrap_similarity_groups,
+    _build_support_artifact,
+    _stratified_regression_metrics,
+    train_regressor,
+)
 
 
 def _model_parameters() -> dict[str, int | float]:
@@ -133,6 +141,221 @@ def test_both_soft_input_models_pass_gradient_and_reload(tmp_path):
     assert result.mic_um_by_species.shape == (1, 2)
     assert result.log10_mic_uncertainty_by_species.shape == (1, 2)
     assert np.isfinite(result.hc50_um[0])
+    assert result.robust_broad_log10_mic.shape == (1,)
+    assert result.log10_hc50_uncertainty.shape == (1,)
+
+
+def test_audit_cnns_use_a_different_soft_input_architecture():
+    tf = pytest.importorskip("tensorflow")
+    mic = build_mic_audit_model(
+        max_length=6,
+        species_count=2,
+        model_dim=8,
+        convolution_filters=8,
+        kernel_size=3,
+        species_embedding_dim=4,
+        dense_units=8,
+        dropout=0.0,
+    )
+    hc50 = build_hc50_audit_model(
+        max_length=6,
+        model_dim=8,
+        convolution_filters=8,
+        kernel_size=3,
+        dense_units=8,
+        dropout=0.0,
+    )
+    probabilities = tf.one_hot(
+        tf.constant([[1, 2, 3, 4, 0, 0]], dtype=tf.int32),
+        21,
+    )
+    lengths = tf.constant([4], dtype=tf.int32)
+
+    assert mic([probabilities, lengths, tf.constant([0])]).shape == (1, 1)
+    assert hc50([probabilities, lengths]).shape == (1, 1)
+    assert any("conv" in layer.name for layer in mic.layers)
+    assert not any("transformer" in layer.name for layer in mic.layers)
+
+
+def test_similarity_group_bootstrap_is_repeatable_and_keeps_species():
+    rows = pd.DataFrame(
+        {
+            "Sequence": ["AAAA", "CCCC", "DDDD", "EEEE", "FFFF", "GGGG"],
+            "Species": ["EC", "PA", "EC", "PA", "EC", "PA"],
+            "SimilarityGroup": [0, 0, 1, 1, 2, 2],
+            "StandardizedTarget": np.arange(6, dtype=float),
+        }
+    )
+
+    first = _bootstrap_similarity_groups(
+        rows,
+        seed=17,
+        required_column="Species",
+    )
+    repeated = _bootstrap_similarity_groups(
+        rows,
+        seed=17,
+        required_column="Species",
+    )
+
+    assert first["Sequence"].tolist() == repeated["Sequence"].tolist()
+    assert set(first["Species"]) == {"EC", "PA"}
+    assert first.attrs["bootstrap"]["sampled_group_draws"] == 3
+
+
+def test_support_artifact_uses_labeled_training_embeddings(tmp_path):
+    mic = build_mic_model(
+        max_length=6,
+        species_count=2,
+        species_embedding_dim=4,
+        **_model_parameters(),
+    )
+    hc50 = build_hc50_model(max_length=6, **_model_parameters())
+    training = pd.DataFrame(
+        {
+            "Sequence": ["ACDE", "FGHI", "KLMN", "PQRS"],
+            "SimilarityGroup": [0, 1, 2, 3],
+        }
+    )
+    calibration = pd.DataFrame(
+        {
+            "Sequence": ["ACDF", "FGHK"],
+            "SimilarityGroup": [4, 5],
+        }
+    )
+    path = tmp_path / "support.npz"
+
+    metadata = _build_support_artifact(
+        path,
+        mic_models=[mic],
+        hc50_models=[hc50],
+        mic_train=training,
+        mic_calibration=calibration,
+        hc50_train=training,
+        hc50_calibration=calibration,
+        max_length=6,
+        batch_size=2,
+        reference_count=3,
+        k=1,
+        quantile=0.95,
+        seed=5,
+    )
+
+    with np.load(path, allow_pickle=False) as artifact:
+        assert artifact["mic_reference_embeddings"].shape == (1, 3, 8)
+        assert artifact["hc50_reference_embeddings"].shape == (1, 3, 8)
+        assert artifact["mic_distance_thresholds"][0] > 0.0
+    assert metadata["reference_source"].startswith("property-specific")
+
+
+def test_robust_objectives_are_pessimistic_saturating_and_differentiable(
+    tmp_path,
+):
+    tf = pytest.importorskip("tensorflow")
+    mic_paths = []
+    hc50_paths = []
+    for index, bias in enumerate((-1.0, 1.0)):
+        mic = build_mic_model(
+            max_length=6,
+            species_count=2,
+            species_embedding_dim=4,
+            **_model_parameters(),
+        )
+        output = mic.get_layer("standardized_log10_mic")
+        kernel, output_bias = output.get_weights()
+        output.set_weights([np.zeros_like(kernel), np.full_like(output_bias, bias)])
+        path = tmp_path / f"mic_{index}.keras"
+        mic.save(path)
+        mic_paths.append(path)
+    for index, bias in enumerate((1.0, 3.0)):
+        hc50 = build_hc50_model(max_length=6, **_model_parameters())
+        output = hc50.get_layer("standardized_log10_hc50")
+        kernel, output_bias = output.get_weights()
+        output.set_weights([np.zeros_like(kernel), np.full_like(output_bias, bias)])
+        path = tmp_path / f"hc50_{index}.keras"
+        hc50.save(path)
+        hc50_paths.append(path)
+    mic_metadata = tmp_path / "mic.json"
+    hc50_metadata = tmp_path / "hc50.json"
+    mic_metadata.write_text(
+        json.dumps(
+            {
+                "species_order": ["EC", "PA"],
+                "max_length": 6,
+                "normalization": {
+                    "mean_by_species": [0.0, 0.0],
+                    "std_by_species": [1.0, 1.0],
+                },
+                "broad_spectrum_aggregation": {
+                    "mean_weight": 0.7,
+                    "weakest_weight": 0.3,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    hc50_metadata.write_text(
+        json.dumps(
+            {
+                "max_length": 6,
+                "normalization": {"mean": 0.0, "std": 1.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    support = tmp_path / "support.npz"
+    mic_references = np.zeros((2, 5, 8), dtype=np.float32)
+    hc50_references = np.zeros((2, 5, 8), dtype=np.float32)
+    mic_references[:, :, 0] = 1.0
+    hc50_references[:, :, 0] = 1.0
+    np.savez_compressed(
+        support,
+        mic_reference_embeddings=mic_references,
+        hc50_reference_embeddings=hc50_references,
+        mic_distance_thresholds=np.asarray([0.01, 0.01], dtype=np.float32),
+        hc50_distance_thresholds=np.asarray([0.01, 0.01], dtype=np.float32),
+    )
+    predictor = DifferentiablePropertyPredictor(
+        mic_model_paths=mic_paths,
+        mic_metadata_path=mic_metadata,
+        hc50_model_paths=hc50_paths,
+        hc50_metadata_path=hc50_metadata,
+        support_path=support,
+        objective_config=RobustObjectiveConfig(
+            mic_target_um=1.0,
+            hc50_target_um=1.0,
+            uncertainty_weight=1.0,
+            saturation_temperature=0.25,
+            ood_penalty_weight=0.25,
+            support_k=2,
+        ),
+    )
+    result = predictor.predict(["ACDE"])
+
+    assert result.log10_mic_by_species[0, 0] == pytest.approx(0.0, abs=1e-5)
+    assert result.robust_log10_mic_by_species[0, 0] == pytest.approx(
+        1.0,
+        abs=1e-5,
+    )
+    assert result.log10_hc50[0] == pytest.approx(2.0, abs=1e-5)
+    assert result.robust_log10_hc50[0] == pytest.approx(1.0, abs=1e-5)
+    assert result.mic_target_loss[0] > 0.9
+    assert result.hc50_target_loss[0] < 0.01
+    assert result.mic_ood_penalty[0] > 0.0
+    assert result.hc50_ood_penalty[0] > 0.0
+
+    logits = tf.Variable(tf.zeros((1, 6, 21), dtype=tf.float32))
+    with tf.GradientTape() as tape:
+        probabilities = tf.nn.softmax(logits, axis=-1)
+        loss = tf.reduce_sum(
+            predictor.guidance_objectives(
+                probabilities,
+                tf.constant([4], dtype=tf.int32),
+            )
+        )
+    gradient = tape.gradient(loss, logits)
+    assert gradient is not None
+    assert bool(tf.reduce_all(tf.math.is_finite(gradient)))
 
 
 def test_regression_metrics_include_rank_correlation():
@@ -143,6 +366,30 @@ def test_regression_metrics_include_rank_correlation():
 
     assert result["n"] == 3
     assert result["spearman_r"] == pytest.approx(1.0)
+
+
+def test_stratified_metrics_expose_length_and_charge_extrapolation():
+    rows = pd.DataFrame(
+        {
+            "Sequence": [
+                "ACFGILMNPQ",
+                "KK" + "A" * 18,
+                "K" * 6 + "A" * 24,
+                "K" * 9 + "A" * 29,
+                "A" * 45,
+            ]
+        }
+    )
+    observed = np.arange(5, dtype=np.float64)
+    predicted = observed + 1.0
+
+    metrics = _stratified_regression_metrics(rows, observed, predicted)
+
+    assert metrics["by_length_aa"]["1-19"]["n"] == 1
+    assert metrics["by_length_aa"]["36-40"]["n"] == 1
+    assert metrics["by_length_aa"]["41-60"]["mae"] == pytest.approx(1.0)
+    assert metrics["by_net_charge"]["(4,8]"]["n"] == 1
+    assert metrics["by_net_charge"][">8"]["n"] == 1
 
 
 def test_scalar_regressor_training_runs():

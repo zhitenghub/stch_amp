@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 import numpy as np
+import pytest
 
 from amp_iterative_gen.nsga2.nsga2_search import (
     NSGA2Config,
@@ -13,6 +14,7 @@ from amp_iterative_gen.nsga2.nsga2_search import (
 from amp_iterative_gen.sequence.sequence_constraints import (
     ConstraintConfig,
     evaluate_sequence,
+    net_charge,
     repair_sequence,
 )
 
@@ -73,6 +75,10 @@ def test_constraint_evaluation_reports_metrics_and_reasons():
     assert bad.violation > 0.0
     assert "too_few_unique_residues" in bad.reasons
     assert "homopolymer_run" in bad.reasons
+
+
+def test_net_charge_uses_the_same_estimate_as_sequence_constraints():
+    assert net_charge("KKHDE") == pytest.approx(0.1)
 
 
 def test_repair_produces_a_feasible_canonical_sequence():

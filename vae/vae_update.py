@@ -33,8 +33,11 @@ class EliteSelectionConfig:
     min_pareto_size: int = 12
     min_elite_size: int = 12
     min_elite_fraction: float = 0.30
-    max_broad_log10_mic_score: float = 0.0
-    min_hc50_um: float = 100.0
+    max_robust_broad_log10_mic: float = math.log10(16.0)
+    max_broad_log10_mic_uncertainty: float | None = None
+    min_robust_hc50_um: float = 100.0
+    max_mic_ood_penalty: float | None = 0.25
+    max_hc50_ood_penalty: float | None = 0.25
     near_log10_mic_margin: float = 0.25
     near_log10_hc50_margin: float = 0.30
     min_unique_fraction: float = 0.80
@@ -64,10 +67,28 @@ class EliteSelectionConfig:
                 raise ValueError(f"{name} must be finite and non-negative.")
         if not math.isfinite(self.min_hypervolume_improvement):
             raise ValueError("min_hypervolume_improvement must be finite.")
-        if not math.isfinite(self.max_broad_log10_mic_score):
-            raise ValueError("max_broad_log10_mic_score must be finite.")
-        if not math.isfinite(self.min_hc50_um) or self.min_hc50_um <= 0.0:
-            raise ValueError("min_hc50_um must be positive and finite.")
+        if not math.isfinite(self.max_robust_broad_log10_mic):
+            raise ValueError("max_robust_broad_log10_mic must be finite.")
+        if self.max_broad_log10_mic_uncertainty is not None and (
+            not math.isfinite(self.max_broad_log10_mic_uncertainty)
+            or self.max_broad_log10_mic_uncertainty < 0.0
+        ):
+            raise ValueError(
+                "max_broad_log10_mic_uncertainty must be finite and non-negative."
+            )
+        for name in ("max_mic_ood_penalty", "max_hc50_ood_penalty"):
+            value = getattr(self, name)
+            if value is not None and (
+                not math.isfinite(value) or value < 0.0
+            ):
+                raise ValueError(
+                    f"{name} must be finite and non-negative when set."
+                )
+        if (
+            not math.isfinite(self.min_robust_hc50_um)
+            or self.min_robust_hc50_um <= 0.0
+        ):
+            raise ValueError("min_robust_hc50_um must be positive and finite.")
 
 
 @dataclass(frozen=True)
@@ -142,13 +163,35 @@ def _validated_objectives(values: np.ndarray, name: str) -> np.ndarray:
 def elite_quality_mask(
     objectives: np.ndarray,
     config: EliteSelectionConfig | None = None,
+    *,
+    records: Sequence[Mapping[str, object]] | None = None,
 ) -> np.ndarray:
-    """Select candidates with one strict target and the other near threshold."""
+    """Select candidates using pessimistic physical predictions when available."""
 
     config = config or EliteSelectionConfig()
     values = _validated_objectives(objectives, "objectives")
+    if records is not None:
+        if len(records) != len(values):
+            raise ValueError("records must have one entry per objective row.")
+        robust_values: list[tuple[float, float]] = []
+        for record in records:
+            try:
+                mic = float(record["robust_broad_log10_mic"])
+                negative_hc50 = -float(record["robust_log10_hc50"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Elite records require robust MIC and HC50 predictions."
+                ) from exc
+            robust_values.append((mic, negative_hc50))
+        values = _validated_objectives(
+            np.asarray(robust_values, dtype=np.float64),
+            "robust_record_values",
+        )
     thresholds = np.asarray(
-        [config.max_broad_log10_mic_score, -math.log10(config.min_hc50_um)],
+        [
+            config.max_robust_broad_log10_mic,
+            -math.log10(config.min_robust_hc50_um),
+        ],
         dtype=np.float64,
     )
     margins = np.asarray(
@@ -160,16 +203,97 @@ def elite_quality_mask(
     return np.all(near, axis=1) & np.any(passed, axis=1)
 
 
+def mic_uncertainty_quality_mask(
+    records: Sequence[Mapping[str, object]],
+    config: EliteSelectionConfig | None = None,
+) -> np.ndarray:
+    """Return whether each candidate has acceptable MIC ensemble uncertainty."""
+
+    config = config or EliteSelectionConfig()
+    threshold = config.max_broad_log10_mic_uncertainty
+    if threshold is None:
+        return np.ones(len(records), dtype=bool)
+    mask = np.zeros(len(records), dtype=bool)
+    for index, record in enumerate(records):
+        value = record.get("broad_log10_mic_uncertainty")
+        try:
+            uncertainty = float(value)
+        except (TypeError, ValueError):
+            continue
+        mask[index] = bool(
+            math.isfinite(uncertainty)
+            and 0.0 <= uncertainty <= threshold
+        )
+    return mask
+
+
+def ood_quality_mask(
+    records: Sequence[Mapping[str, object]],
+    config: EliteSelectionConfig | None = None,
+) -> np.ndarray:
+    """Return whether each candidate remains close enough to labeled data."""
+
+    config = config or EliteSelectionConfig()
+    thresholds = (
+        ("mic_ood_penalty", config.max_mic_ood_penalty),
+        ("hc50_ood_penalty", config.max_hc50_ood_penalty),
+    )
+    mask = np.ones(len(records), dtype=bool)
+    for field_name, threshold in thresholds:
+        if threshold is None:
+            continue
+        property_mask = np.zeros(len(records), dtype=bool)
+        for index, record in enumerate(records):
+            try:
+                penalty = float(record[field_name])
+            except (KeyError, TypeError, ValueError):
+                continue
+            property_mask[index] = bool(
+                math.isfinite(penalty)
+                and 0.0 <= penalty <= threshold
+            )
+        mask &= property_mask
+    return mask
+
+
+def elite_candidate_mask(
+    objectives: np.ndarray,
+    records: Sequence[Mapping[str, object]] | None = None,
+    config: EliteSelectionConfig | None = None,
+) -> np.ndarray:
+    """Combine the two-property elite rule with optional uncertainty filtering."""
+
+    config = config or EliteSelectionConfig()
+    values = _validated_objectives(objectives, "objectives")
+    aligned_records: Sequence[Mapping[str, object]] = (
+        tuple({} for _ in range(len(values))) if records is None else records
+    )
+    if len(aligned_records) != len(values):
+        raise ValueError("records must have one entry per objective row.")
+    quality_mask = elite_quality_mask(
+        values,
+        config,
+        records=aligned_records if records is not None else None,
+    ) & mic_uncertainty_quality_mask(
+        aligned_records, config
+    )
+    if records is not None:
+        quality_mask &= ood_quality_mask(aligned_records, config)
+    return quality_mask
+
+
 def summarize_proposal_quality(
     objectives: np.ndarray,
     feasible: Sequence[bool] | np.ndarray,
     config: EliteSelectionConfig | None = None,
+    *,
+    records: Sequence[Mapping[str, object]] | None = None,
 ) -> dict[str, float | int]:
     values = _validated_objectives(objectives, "objectives")
     feasible_mask = np.asarray(feasible, dtype=bool)
     if feasible_mask.shape != (len(values),):
         raise ValueError("feasible must have one value per objective row.")
-    target = feasible_mask & elite_quality_mask(values, config)
+    target = feasible_mask & elite_candidate_mask(values, records, config)
     return {
         "proposal_count": len(values),
         "feasible_count": int(np.count_nonzero(feasible_mask)),
@@ -292,6 +416,7 @@ def select_elite_sequences(
     pareto_objectives: np.ndarray,
     pareto_sequences: Sequence[str],
     *,
+    pareto_records: Sequence[Mapping[str, object]] | None = None,
     config: EliteSelectionConfig | None = None,
 ) -> EliteSelectionDecision:
     """Select broad two-property elites and validate their diversity."""
@@ -301,7 +426,16 @@ def select_elite_sequences(
     values = _validated_objectives(pareto_objectives, "pareto_objectives")
     if len(values) != len(normalized):
         raise ValueError("pareto_objectives and pareto_sequences must align.")
-    mask = elite_quality_mask(values, config)
+    mask = elite_candidate_mask(values, pareto_records, config)
+    uncertainty_mask = mic_uncertainty_quality_mask(
+        tuple({} for _ in normalized) if pareto_records is None else pareto_records,
+        config,
+    )
+    ood_mask = (
+        np.ones(len(normalized), dtype=bool)
+        if pareto_records is None
+        else ood_quality_mask(pareto_records, config)
+    )
     elite_indices = tuple(int(index) for index in np.flatnonzero(mask))
     elites = [normalized[index] for index in elite_indices]
     diversity = sequence_set_metrics(
@@ -323,12 +457,21 @@ def select_elite_sequences(
         "elite_size": len(elites),
         "elite_fraction": elite_fraction,
         "thresholds": {
-            "max_broad_log10_mic_score": config.max_broad_log10_mic_score,
-            "min_hc50_um": config.min_hc50_um,
+            "max_robust_broad_log10_mic": config.max_robust_broad_log10_mic,
+            "max_broad_log10_mic_uncertainty": (
+                config.max_broad_log10_mic_uncertainty
+            ),
+            "min_robust_hc50_um": config.min_robust_hc50_um,
+            "max_mic_ood_penalty": config.max_mic_ood_penalty,
+            "max_hc50_ood_penalty": config.max_hc50_ood_penalty,
         },
+        "mic_uncertainty_qualified_count": int(
+            np.count_nonzero(uncertainty_mask)
+        ),
+        "support_region_qualified_count": int(np.count_nonzero(ood_mask)),
         "near_threshold_margins": {
-            "broad_log10_mic_score": config.near_log10_mic_margin,
-            "log10_hc50": config.near_log10_hc50_margin,
+            "robust_broad_log10_mic": config.near_log10_mic_margin,
+            "robust_log10_hc50": config.near_log10_hc50_margin,
         },
         **diversity,
         "low_complexity_fraction": low_complexity_fraction,
@@ -698,7 +841,7 @@ def update_vae(
         "source_decoder": str(decoder_path.resolve()),
         "loss": (
             "reconstruction + beta * KL + property_loss_weight * "
-            "smooth_Tchebycheff(BroadLog10MIC, HC50)"
+            "smooth_Tchebycheff(robust_saturated_MIC, robust_saturated_HC50)"
         ),
         "property_loss_scope": "Pareto elite examples only",
         "uniref_replay_scope": "reconstruction and KL only",
@@ -729,7 +872,10 @@ __all__ = [
     "EliteSelectionDecision",
     "VAEUpdateConfig",
     "VAEUpdateResult",
+    "elite_candidate_mask",
     "elite_quality_mask",
+    "mic_uncertainty_quality_mask",
+    "ood_quality_mask",
     "sample_uniref_replay",
     "select_elite_sequences",
     "sequence_set_metrics",
