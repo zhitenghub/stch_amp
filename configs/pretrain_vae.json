@@ -1,7 +1,7 @@
 {
   "project_root": "..",
   "data": {
-    "pretrain_csv": "data/uniref-cropped.csv",
+    "pretrain_csv": "data/pretraining/short_peptides.csv",
     "sequence_column": "sequence",
     "strict_standard_amino_acids": true,
     "max_sequences": null

@@ -1,5 +1,19 @@
 # Third-party notices
 
+## AMPSphere peptide sequences
+
+The data-preparation command downloads the pinned AMPSphere v.2021-03 peptide
+FASTA and retains only canonical 11–19 aa sequences. The downloaded archive and
+derived large CSV files are excluded from Git.
+
+- Dataset: <https://doi.org/10.5281/zenodo.4606582>
+- File: `AMPSphere_v.2021-03.faa.gz`
+- MD5: `bbb91749c8e176b4cb36ccec50c1b791`
+- License: Creative Commons Attribution 4.0
+- Citation: Santos-Júnior et al., *Discovery of antimicrobial peptides in the
+  global microbiome with machine learning*, Cell 187, 3761–3778 (2024),
+  <https://doi.org/10.1016/j.cell.2024.05.013>.
+
 ## HemoPI2 HC50 data
 
 This project uses the continuous HC50 data distributed with HemoPI2 to train

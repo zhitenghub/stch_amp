@@ -15,14 +15,14 @@ from amp_iterative_gen.gen_iter import (
     generate_fixed_vae_samples,
     generate_vae_population,
 )
-from amp_iterative_gen.nsga2.candidate_evaluator import EvaluationBatch
+from amp_iterative_gen.generation.candidate_evaluator import EvaluationBatch
+from amp_iterative_gen.generation.candidate_quality import CandidateQualityConfig
 from amp_iterative_gen.predictors.property_model import RobustObjectiveConfig
 from amp_iterative_gen.vae.tchebycheff import (
     LatentGuidanceResult,
     TchebycheffConfig,
     TchebycheffStep,
 )
-from amp_iterative_gen.vae.vae_update import EliteSelectionConfig
 
 
 def _save_toy_decoder(path, *, latent_dim: int = 4, max_length: int = 10) -> None:
@@ -42,6 +42,7 @@ def test_population_result_requires_aligned_finite_latents():
             latent_history=(),
             sampled_latents=np.zeros((2, 4), dtype=np.float32),
             latent_origin_ids=("z:0",),
+            preference_indices=np.asarray([0], dtype=np.int32),
         )
 
 
@@ -230,7 +231,7 @@ def test_scored_batch_writes_two_objectives_and_quality_flags(tmp_path):
     metrics = _write_scored_batch(
         path,
         batch,
-        EliteSelectionConfig(
+        CandidateQualityConfig(
             max_robust_broad_log10_mic=0.0,
             max_broad_log10_mic_uncertainty=0.35,
         ),
@@ -249,6 +250,43 @@ def test_scored_batch_writes_two_objectives_and_quality_flags(tmp_path):
     assert rows[2]["target_property_rule_met"] == "True"
     assert rows[2]["mic_uncertainty_rule_met"] == "False"
     assert rows[2]["target_quality_candidate"] == "False"
+
+
+def test_scored_batch_marks_infeasible_unpredicted_sequence_as_low_quality(
+    tmp_path,
+):
+    batch = EvaluationBatch(
+        sequences=("AAAA",),
+        objectives=np.asarray([[1000.5, 1000.5]], dtype=np.float64),
+        constraint_violation=np.asarray([0.5], dtype=np.float64),
+        feasible=np.asarray([False]),
+        records=(
+            {
+                "sequence": "AAAA",
+                "basic_feasible": False,
+                "filter_reasons": ["net_charge_below_minimum"],
+                "constraint_violation": 0.5,
+                "F1": 1000.5,
+                "F2": 1000.5,
+            },
+        ),
+    )
+    path = tmp_path / "infeasible.csv"
+
+    metrics = _write_scored_batch(
+        path,
+        batch,
+        CandidateQualityConfig(),
+    )
+
+    with path.open(newline="", encoding="utf-8") as handle:
+        row = next(csv.DictReader(handle))
+    assert metrics["feasible_count"] == 0
+    assert metrics["target_quality_count"] == 0
+    assert row["target_property_rule_met"] == "False"
+    assert row["mic_uncertainty_rule_met"] == "False"
+    assert row["support_region_rule_met"] == "False"
+    assert row["target_quality_candidate"] == "False"
 
 
 def test_independent_audit_records_disagreement_without_changing_objectives(
@@ -278,7 +316,7 @@ def test_independent_audit_records_disagreement_without_changing_objectives(
             "robust_log10_hc50": 2.1,
         },
     )
-    path = tmp_path / "pareto_audit.csv"
+    path = tmp_path / "candidate_audit.csv"
 
     summary = _write_independent_audit(
         path,

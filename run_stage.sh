@@ -6,8 +6,16 @@ PROJECT_DIR="${SCRIPT_DIR}"
 REPOSITORY_DIR="$(cd -- "${PROJECT_DIR}/.." && pwd)"
 
 usage() {
-  printf 'Usage: %s {vae|properties|generate} experiment_NN\n' "$0"
+  printf '%s\n' \
+    "Usage: $0 {data|vae|property-pretrain|properties|generate} experiment_NN" \
+    "" \
+    "Run one stage after activating the iter environment."
 }
+
+if (($# == 1)) && [[ "$1" == "-h" || "$1" == "--help" ]]; then
+  usage
+  exit 0
+fi
 
 if (($# != 2)); then
   usage >&2
@@ -24,19 +32,40 @@ OUTPUT_ROOT="${PROJECT_DIR}/outputs/${EXPERIMENT_NAME}"
 export AMP_OUTPUT_ROOT="${OUTPUT_ROOT}"
 
 case "$1" in
+  data)
+    MODULE_NAME="amp_iterative_gen.prepare_data"
+    MODULE_ARGS=(
+      build
+      --uniref "${PROJECT_DIR}/data/uniref-cropped.csv"
+      --ampsphere "${PROJECT_DIR}/data/raw/AMPSphere_v.2021-03.faa.gz"
+      --output-dir "${PROJECT_DIR}/data/pretraining"
+      --min-length 11
+      --max-length 19
+    )
+    STAGE_OUTPUT=""
+    ;;
   vae)
     MODULE_NAME="amp_iterative_gen.train"
-    CONFIG_PATH="${PROJECT_DIR}/configs/pretrain_uniref.json"
+    CONFIG_PATH="${PROJECT_DIR}/configs/pretrain_vae.json"
+    MODULE_ARGS=(--config "${CONFIG_PATH}")
     STAGE_OUTPUT="${OUTPUT_ROOT}/training/vae"
+    ;;
+  property-pretrain)
+    MODULE_NAME="amp_iterative_gen.predictors.pretrain_encoder"
+    CONFIG_PATH="${PROJECT_DIR}/configs/pretrain_properties.json"
+    MODULE_ARGS=(--config "${CONFIG_PATH}")
+    STAGE_OUTPUT="${OUTPUT_ROOT}/training/property_pretraining"
     ;;
   properties)
     MODULE_NAME="amp_iterative_gen.train_properties"
     CONFIG_PATH="${PROJECT_DIR}/configs/property_model.json"
+    MODULE_ARGS=(--config "${CONFIG_PATH}")
     STAGE_OUTPUT="${OUTPUT_ROOT}/training/properties"
     ;;
   generate)
     MODULE_NAME="amp_iterative_gen.gen_iter"
-    CONFIG_PATH="${PROJECT_DIR}/configs/iterative_nsga2.json"
+    CONFIG_PATH="${PROJECT_DIR}/configs/iterative_generation.json"
+    MODULE_ARGS=(--config "${CONFIG_PATH}")
     STAGE_OUTPUT="${OUTPUT_ROOT}/generation"
     ;;
   *)
@@ -62,12 +91,40 @@ if ! command -v python >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ ! -f "${CONFIG_PATH}" ]]; then
+if [[ -n "${CONFIG_PATH:-}" ]] && [[ ! -f "${CONFIG_PATH}" ]]; then
   printf 'Required config is missing: %s\n' "${CONFIG_PATH}" >&2
   exit 1
 fi
 
-if [[ -d "${STAGE_OUTPUT}" ]] && \
+if [[ "$1" == "data" ]]; then
+  prepared_count=0
+  for path in \
+    "${PROJECT_DIR}/data/pretraining/ampsphere_short.csv" \
+    "${PROJECT_DIR}/data/pretraining/short_peptides.csv" \
+    "${PROJECT_DIR}/data/pretraining/short_peptides.json"; do
+    if [[ -f "${path}" ]]; then
+      prepared_count=$((prepared_count + 1))
+    fi
+  done
+  if ((prepared_count == 3)); then
+    printf 'Prepared short-peptide data already exists: %s\n' \
+      "${PROJECT_DIR}/data/pretraining"
+    exit 0
+  fi
+  if ((prepared_count != 0)); then
+    printf '%s\n' \
+      'Short-peptide preparation is incomplete; do not overwrite partial data.' >&2
+    exit 1
+  fi
+  for source in \
+    "${PROJECT_DIR}/data/uniref-cropped.csv" \
+    "${PROJECT_DIR}/data/raw/AMPSphere_v.2021-03.faa.gz"; do
+    if [[ ! -f "${source}" ]]; then
+      printf 'Required data-preparation input is missing: %s\n' "${source}" >&2
+      exit 1
+    fi
+  done
+elif [[ -d "${STAGE_OUTPUT}" ]] && \
    [[ -n "$(find "${STAGE_OUTPUT}" -mindepth 1 -print -quit)" ]]; then
   printf 'Stage output is already non-empty: %s\n' "${STAGE_OUTPUT}" >&2
   exit 1
@@ -76,5 +133,4 @@ fi
 printf 'Experiment output: %s\n' "${OUTPUT_ROOT}"
 
 cd "${REPOSITORY_DIR}"
-exec python -m "${MODULE_NAME}" \
-  --config "${CONFIG_PATH}"
+exec python -m "${MODULE_NAME}" "${MODULE_ARGS[@]}"

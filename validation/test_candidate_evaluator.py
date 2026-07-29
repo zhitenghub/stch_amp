@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from amp_iterative_gen.nsga2.candidate_evaluator import CandidateEvaluator
+from amp_iterative_gen.generation.candidate_evaluator import CandidateEvaluator
 
 
 @dataclass(frozen=True)

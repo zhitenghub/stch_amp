@@ -1,125 +1,119 @@
-# 可迭代抗菌肽生成
+# 可迭代短抗菌肽生成
 
-本项目用 Transformer-VAE 生成短肽，以多菌种 MIC 和连续 HC50 为两个目标，通过
-Tchebycheff 引导、离散序列 NSGA-II 和周期性 VAE 更新进行迭代优化。
+本项目生成 11–19 aa、推荐长度约 15 aa 的短抗菌肽，以多菌种 MIC 和连续 HC50
+为两个优化目标。Transformer-VAE、可微分性质预测器和平滑 Tchebycheff 引导构成
+一个周期性更新流程。
 
-所有输出均为计算候选，最终必须进行 MIC 和溶血实验验证。
+所有输出都是计算候选，必须通过 MIC 和溶血实验确认。
 
-## 流程
+## 方法
 
 ```text
-UniRef ──无监督预训练──> Transformer-VAE
+11–19 aa UniRef ─┐
+                 ├─去除完全重复序列─> short_peptides.csv ─> 预训练 Transformer-VAE
+11–19 aa AMPSphere┘
 
-六菌种 MIC ──相似簇Bootstrap──> MIC模型组合 ─┐
-连续 HC50 ──相似簇Bootstrap──> HC50模型组合 ─┴─> 稳健可微分性质评分
+11–19 aa AMPSphere ─> 掩码氨基酸预训练 ─> 性质 Transformer Encoder
+                                             ├─六菌种 MIC 标签 ─> MIC 模型组合
+                                             └─连续 HC50 标签 ─> HC50 模型组合
 
 每个外周期：
-采样潜变量 z
+VAE 采样 z
   ↓
-用两个性质的平滑 Tchebycheff 损失调整 z
+5 个偏好方向的平滑 Tchebycheff 梯度调整 z
   ↓
-Decoder 生成离散序列
+Decoder 生成序列，MIC/HC50 模型评分
   ↓
-预测 MIC、HC50、不确定性和数据支持距离，运行 10 代 NSGA-II
+筛选满足性质、可靠性和多样性要求的候选
   ↓
-选择合格且多样的 Pareto 精英
-  ↓
-精英 + UniRef 回放数据小步更新 VAE
+40% 候选 + 60% short_peptides.csv 回放，小步更新 VAE
   ↓
 进入下一外周期
 ```
 
-每代 NSGA-II 都会生成并评分子代，再通过非支配排序和拥挤距离，从父代与子代中
-保留下一代种群。
+性质 Encoder 的无监督预训练只使用 AMPSphere 短肽。MIC 和 HC50 模型分别加载同一
+份预训练权重，再用各自标签独立训练；两类模型都训练 3 个不同随机种子的成员。
+它们接收 Decoder 的氨基酸概率矩阵，因此梯度可以传回潜变量和 VAE。
 
-## 两个性质预测器
-
-性质预测器中的 Transformer 与 Transformer-VAE 是不同模型：
-
-- MIC：3 个菌种条件 Transformer。每个模型使用不同初始化和按序列相似簇
-  Bootstrap得到的训练样本；
-- HC50：3 个独立 Transformer，训练方式同样采用相似簇Bootstrap，并加入可微分
-  的组成、疏水性、净电荷、疏水矩和长度等特征；
-- 独立检查：另训练一组小型 CNN，只检查每周期 Pareto 候选和最终候选，不参与
-  Tchebycheff、NSGA-II或VAE更新。
-
-两类模型都接收氨基酸概率矩阵，因此性质梯度可以传到潜变量和 VAE Decoder。
-
-### MIC 标签
-
-六个源文件中的标签满足：
+MIC 使用菌种条件回归，标签满足：
 
 ```text
 log10(MIC/μM) = -Activity
 ```
 
-程序先还原 `log10(MIC/μM)` 和 `MIC/μM`，再使用各菌种训练集自己的均值和标准差。
-多菌种预测仍按平均菌种表现和最弱菌种表现聚合。
+HC50 使用 HemoPI2 的连续标签。优化时采用保守的模型组合预测，并让 MIC 和 HC50
+达到目标后收益逐渐饱和，减少对极端预测值的追逐。当前性质目标为
+`MIC ≤ 16 μM`、`HC50 ≥ 100 μM`；结果同时记录模型分歧和训练数据支持距离。
 
-### 稳健目标
+## Tchebycheff 引导
 
-优化不再无限降低预测 MIC 或无限提高预测 HC50。当前目标为
-`MIC≤16 μM`、`HC50≥100 μM`，达到目标后收益逐渐饱和。
+两个目标统一为越小越好，并使用 5 个偏好方向：
 
 ```text
-悲观MIC   = 集成均值 + 1.0 × 模型间标准差
-悲观HC50  = 集成均值 - 1.0 × 模型间标准差
-
-F1 = 饱和MIC损失  + 0.25 × MIC分布外软惩罚
-F2 = 饱和HC50损失 + 0.25 × HC50分布外软惩罚
+(MIC, HC50) = (0.20, 0.80), (0.35, 0.65), (0.50, 0.50),
+              (0.65, 0.35), (0.80, 0.20)
 ```
 
-两项均最小化。模型组合分歧越大，候选按更差情况计算；候选达到性质目标后，继续
-追求极端预测值的收益迅速减小。
+不同方向覆盖“更重视低 MIC”到“更重视高 HC50”的折中。每次只调整 `z`，Decoder
+和性质模型权重保持不变；得到候选后再进行正式评分和筛选。
 
-MIC和HC50各自使用有标签训练序列的模型Embedding建立支持区域。候选到5个最近
-训练参考序列的平均距离超过验证数据95%分位数后，才增加软惩罚。参考序列最多
-1024条；这项判断使用完整序列表示，不是单独限制长度或净电荷。
+每个外周期按以下规则生成：
 
-两类回归模型均采用简单的 `Huber + 小权重排序损失`。原始预测、模型间标准差、
-悲观预测、目标损失、支持距离和软惩罚均写入候选结果。
+- 每批提出 2,048 条序列；
+- 目标保留 1,000 条合格、唯一且多样的候选；
+- 最多提出 20,000 条；不足 1,000 条时保留实际合格数量，不降低标准、不复制补数。
 
-### 数据划分
+## VAE 更新与停止
 
-- MIC：按序列相似组划分训练集、验证集和测试集；
-- HC50：HemoPI2 `cross_val_dataset.csv` 按相似组划分训练集和验证集；
-- HemoPI2 `independent_dataset.csv` 不参与训练，只作最终独立测试。
-
-MAE、RMSE、Pearson 和 Spearman 写入各模型元数据。MIC 测试集和 HC50 独立测试集
-还会按序列长度及估算净电荷分组报告误差，用于识别模型的外推薄弱区域。
-
-独立CNN检查模型使用相同的有标签来源，但架构不同且不向优化器提供分数，因此它
-只能发现主模型与另一种模型判断不一致，不能代替真实MIC和溶血实验。
-
-## VAE 损失
-
-UniRef 预训练：
+VAE 预训练损失：
 
 ```text
 L_pretrain = L_reconstruction + beta × L_KL
 ```
 
-外周期更新：
+外周期更新损失：
 
 ```text
 L_update = L_reconstruction + beta × L_KL
            + lambda × L_smooth_Tchebycheff
 ```
 
-Tchebycheff 损失使用上面的两个稳健目标：生成前调整 `z`；更新 VAE 时，通过精英
-序列的软解码结果更新Encoder和Decoder。UniRef回放样本只计算重构与KL，用于
-减轻遗忘和塌缩。
+更新数据约 40% 来自本周期候选，60% 来自 `short_peptides.csv` 回放。回放样本只计算
+重构与 KL，用于保持短肽分布和序列多样性。
 
-## 外周期与停止
+流程至少运行 3 个、最多运行 15 个外周期。固定潜变量样本的目标达标率和
+Tchebycheff 分数连续 3 个周期没有达到最小改善量时提前停止。
 
-- 每个外周期运行 10 代 NSGA-II；
-- 最少 3 个、最多 15 个外周期；
-- 生成序列限制为 19–35 aa，估算净电荷限制为 -2 至 +8；
-- 固定样本合格率和跨周期 Pareto 超体积连续 3 个周期没有达到最小改善量时提前停止；
-- Pareto 精英的性质、模型不确定性、数据支持距离、数量和多样性满足配置后才更新
-  VAE。
+## 准备数据
+
+下载固定版本的 AMPSphere，并构建短肽数据：
+
+```bash
+conda activate iter
+python prepare_data.py download-ampsphere
+python prepare_data.py build
+```
+
+生成：
+
+```text
+data/pretraining/
+├── ampsphere_short.csv   # 性质 Encoder 无监督预训练
+├── short_peptides.csv    # VAE 预训练与外周期回放
+└── short_peptides.json   # 数据量、长度分布、版本和校验信息
+```
+
+`short_peptides.csv` 是有效 UniRef 和 AMPSphere 短肽的直接合并结果，只删除跨来源的
+完全重复序列，不按来源降采样。
+
+其他标签数据：
+
+- `data/{EC,EF,ES,KP,PA,SA}.csv`：六菌种 MIC；
+- `external/hemopi2/Dataset/`：连续 HC50 训练与独立测试。
 
 ## 运行
+
+安装依赖后执行完整流程：
 
 ```bash
 conda activate iter
@@ -127,7 +121,7 @@ python -m pip install -r requirements-iter.txt
 CUDA_VISIBLE_DEVICES=1 ./run.sh
 ```
 
-脚本自动创建下一个 `outputs/experiment_NN/`。也可指定编号：
+脚本自动创建下一个 `outputs/experiment_NN/`。也可以指定名称：
 
 ```bash
 CUDA_VISIBLE_DEVICES=1 ./run.sh --experiment experiment_05
@@ -136,39 +130,23 @@ CUDA_VISIBLE_DEVICES=1 ./run.sh --experiment experiment_05
 分步运行：
 
 ```bash
+./run_stage.sh data experiment_05
 ./run_stage.sh vae experiment_05
+./run_stage.sh property-pretrain experiment_05
 ./run_stage.sh properties experiment_05
 ./run_stage.sh generate experiment_05
 ```
 
-可选：
+固定随机种子和 TensorFlow 确定性设置由程序与配置统一处理。
 
-```bash
-./run.sh --with-tests
-./run.sh --with-smoke
-./run.sh --with-audit
-./run.sh --dry-run
-```
-
-## 输入与输出
-
-主要输入：
-
-- `data/uniref-cropped.csv`：VAE 预训练与更新回放；
-- `data/{EC,EF,ES,KP,PA,SA}.csv`：六菌种 MIC 标签；
-- `data/mic_expansion_report.json`：EF、ES、PA 的 DBAASP/DRAMP 扩充来源与数量；
-- `external/hemopi2/Dataset/`：连续 HC50 训练与独立测试数据。
+## 输出
 
 ```text
 outputs/experiment_NN/
 ├── training/
 │   ├── vae/
+│   ├── property_pretraining/
 │   └── properties/
-│       ├── mic_model_seed_*.keras / mic_metadata.json
-│       ├── hc50_model_seed_*.keras / hc50_metadata.json
-│       ├── property_support.npz
-│       ├── audit_mic_cnn.keras / audit_hc50_cnn.keras
-│       └── normalized_*.csv / *_split_manifest.csv
 ├── intermediate/
 │   ├── cycles/cycle_NNN/
 │   ├── predictions.sqlite
@@ -180,22 +158,22 @@ outputs/experiment_NN/
     └── run_summary.json
 ```
 
-`final_candidates.fasta` 是跨周期去重后的稳健非支配计算候选；
-`final_candidates_audited.csv` 同时记录主模型和独立CNN的检查结果；
-`run_summary.json` 记录周期数、停止原因和最终采用的VAE。
+- `training/`：VAE、性质 Encoder、MIC 和 HC50 模型及训练指标；
+- `intermediate/`：各周期候选、评分、VAE 更新记录和预测缓存；
+- `generation/`：跨周期去重后的最终计算候选及运行摘要。
 
 ## 代码结构
 
 ```text
 ./
-├── run.sh / run_stage.sh
+├── prepare_data.py          # 构建 11–19 aa 预训练数据
 ├── train.py                 # Transformer-VAE 预训练
-├── train_properties.py      # MIC 与 HC50 预测器训练
-├── gen_iter.py              # 外周期主流程
-├── predictors/              # 可微分序列性质预测
-├── vae/                     # VAE、Tchebycheff 引导和 VAE 更新
-├── nsga2/                   # 候选评分与离散 NSGA-II
-├── sequence/                # 序列编解码、约束与相似性分组
+├── train_properties.py      # MIC 与 HC50 模型训练
+├── gen_iter.py              # 外周期生成与 VAE 更新
+├── generation/              # 候选评分、筛选、缓存和停止判断
+├── predictors/              # 性质 Encoder 与可微分性质模型
+├── vae/                     # Transformer-VAE 和 Tchebycheff 引导
+├── sequence/                # 序列编解码、约束和相似性处理
 ├── configs/                 # 输入配置
-└── validation/              # 测试、Smoke 与可选数据审查
+└── validation/              # 单元测试与可选验证
 ```

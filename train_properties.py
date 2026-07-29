@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import math
+from hashlib import sha256
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -23,6 +24,7 @@ from .predictors.property_model import (
     build_mic_model,
     load_hc50_rows,
     load_mic_rows,
+    load_pretrained_property_encoder,
     one_hot_inputs,
     per_species_statistics,
     regression_loss,
@@ -35,6 +37,14 @@ from .sequence.sequence_constraints import net_charge
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
+
+
+def _sha256_file(path: Path) -> str:
+    digest = sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def parse_args() -> argparse.Namespace:
@@ -112,8 +122,10 @@ def _evaluate_loss(
     huber_delta: float,
     ranking_weight: float,
     ranking_minimum_difference: float,
-) -> tuple[float, float, float]:
-    totals = np.zeros(3, dtype=np.float64)
+    soft_input_consistency_weight: float,
+    soft_input_consistency_epsilon: float,
+) -> tuple[float, float, float, float]:
+    totals = np.zeros(4, dtype=np.float64)
     count = 0
     for indices in _batched_indices(len(rows), batch_size):
         inputs, targets, ranking_groups, weights = _model_batch(
@@ -122,19 +134,106 @@ def _evaluate_loss(
             max_length=max_length,
             species_to_index=species_to_index,
         )
-        predictions = model(inputs, training=False)
-        losses = regression_loss(
+        losses = _regression_with_consistency(
+            model,
+            inputs,
             targets,
-            predictions,
             huber_delta=huber_delta,
             ranking_weight=ranking_weight,
             ranking_minimum_difference=ranking_minimum_difference,
             ranking_group_ids=ranking_groups,
             sample_weights=weights,
+            consistency_weight=soft_input_consistency_weight,
+            consistency_epsilon=soft_input_consistency_epsilon,
+            training=False,
         )
         totals += np.asarray([float(value.numpy()) for value in losses]) * len(indices)
         count += len(indices)
     return tuple(float(value / max(count, 1)) for value in totals)
+
+
+def _soften_model_inputs(
+    inputs: Sequence[tf.Tensor],
+    *,
+    epsilon: float,
+) -> list[tf.Tensor]:
+    """Slightly smooth valid one-hot residues while keeping padding at zero."""
+
+    if len(inputs) not in (2, 3):
+        raise ValueError("Property model inputs must contain two or three tensors.")
+    if not 0.0 < epsilon < 1.0:
+        raise ValueError("soft_input_consistency_epsilon must be in (0, 1).")
+    probabilities = tf.convert_to_tensor(inputs[0], dtype=tf.float32)
+    lengths = tf.convert_to_tensor(inputs[1], dtype=tf.int32)
+    valid_mask = tf.sequence_mask(
+        lengths,
+        maxlen=tf.shape(probabilities)[1],
+        dtype=probabilities.dtype,
+    )
+    canonical_uniform = tf.concat(
+        [
+            tf.zeros(1, dtype=probabilities.dtype),
+            tf.fill(
+                [probabilities.shape[-1] - 1],
+                tf.cast(
+                    1.0 / float(probabilities.shape[-1] - 1),
+                    probabilities.dtype,
+                ),
+            ),
+        ],
+        axis=0,
+    )
+    softened = (
+        (1.0 - epsilon) * probabilities
+        + epsilon * canonical_uniform[None, None, :]
+    )
+    result = [softened * valid_mask[:, :, None], lengths]
+    result.extend(inputs[2:])
+    return result
+
+
+def _regression_with_consistency(
+    model: keras.Model,
+    inputs: Sequence[tf.Tensor],
+    targets: tf.Tensor,
+    *,
+    huber_delta: float,
+    ranking_weight: float,
+    ranking_minimum_difference: float,
+    ranking_group_ids: tf.Tensor | None,
+    sample_weights: tf.Tensor | None,
+    consistency_weight: float,
+    consistency_epsilon: float,
+    training: bool,
+) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
+    """Return supervised loss plus soft-input prediction consistency."""
+
+    predictions = model(inputs, training=training)
+    total, huber, ranking = regression_loss(
+        targets,
+        predictions,
+        huber_delta=huber_delta,
+        ranking_weight=ranking_weight,
+        ranking_minimum_difference=ranking_minimum_difference,
+        ranking_group_ids=ranking_group_ids,
+        sample_weights=sample_weights,
+    )
+    if consistency_weight > 0.0:
+        softened_inputs = _soften_model_inputs(
+            inputs,
+            epsilon=consistency_epsilon,
+        )
+        softened_predictions = model(softened_inputs, training=training)
+        consistency = tf.reduce_mean(
+            tf.square(
+                tf.reshape(predictions, [-1])
+                - tf.reshape(softened_predictions, [-1])
+            )
+        )
+        total += tf.cast(consistency_weight, total.dtype) * consistency
+    else:
+        consistency = tf.constant(0.0, dtype=total.dtype)
+    return total, huber, ranking, consistency
 
 
 def train_regressor(
@@ -155,9 +254,24 @@ def train_regressor(
     gradient_clip_norm: float,
     seed: int,
     verbose: int,
+    soft_input_consistency_weight: float = 0.05,
+    soft_input_consistency_epsilon: float = 0.05,
 ) -> list[dict[str, float | int]]:
     """Train one scalar regressor with early stopping."""
 
+    if (
+        not math.isfinite(soft_input_consistency_weight)
+        or soft_input_consistency_weight < 0.0
+    ):
+        raise ValueError(
+            "soft_input_consistency_weight must be finite and non-negative."
+        )
+    if soft_input_consistency_weight > 0.0 and not (
+        0.0 < soft_input_consistency_epsilon < 1.0
+    ):
+        raise ValueError(
+            "soft_input_consistency_epsilon must be in (0, 1) when enabled."
+        )
     optimizer = keras.optimizers.Adam(learning_rate)
     rng = np.random.default_rng(seed)
     best_validation = math.inf
@@ -165,7 +279,7 @@ def train_regressor(
     stale_epochs = 0
     history: list[dict[str, float | int]] = []
     for epoch in range(1, epochs + 1):
-        batch_losses: list[tuple[float, float, float]] = []
+        batch_losses: list[tuple[float, float, float, float]] = []
         batches = _batched_indices(len(train_rows), batch_size, rng=rng)
         progress = (
             keras.utils.Progbar(len(batches), stateful_metrics=["loss"])
@@ -180,15 +294,18 @@ def train_regressor(
                 species_to_index=species_to_index,
             )
             with tf.GradientTape() as tape:
-                predictions = model(inputs, training=True)
-                losses = regression_loss(
+                losses = _regression_with_consistency(
+                    model,
+                    inputs,
                     targets,
-                    predictions,
                     huber_delta=huber_delta,
                     ranking_weight=ranking_weight,
                     ranking_minimum_difference=ranking_minimum_difference,
                     ranking_group_ids=ranking_groups,
                     sample_weights=weights,
+                    consistency_weight=soft_input_consistency_weight,
+                    consistency_epsilon=soft_input_consistency_epsilon,
+                    training=True,
                 )
                 loss = losses[0]
             gradients = tape.gradient(loss, model.trainable_weights)
@@ -221,15 +338,19 @@ def train_regressor(
             huber_delta=huber_delta,
             ranking_weight=ranking_weight,
             ranking_minimum_difference=ranking_minimum_difference,
+            soft_input_consistency_weight=soft_input_consistency_weight,
+            soft_input_consistency_epsilon=soft_input_consistency_epsilon,
         )
         record = {
             "epoch": epoch,
             "loss": float(train_losses[0]),
             "huber_loss": float(train_losses[1]),
             "ranking_loss": float(train_losses[2]),
+            "consistency_loss": float(train_losses[3]),
             "val_loss": validation_losses[0],
             "val_huber_loss": validation_losses[1],
             "val_ranking_loss": validation_losses[2],
+            "val_consistency_loss": validation_losses[3],
         }
         history.append(record)
         if verbose:
@@ -525,6 +646,11 @@ def _bootstrap_similarity_groups(
     group_ids = np.asarray(sorted(rows["SimilarityGroup"].unique()))
     if not len(group_ids):
         raise ValueError("At least one similarity group is required.")
+    group_values = rows["SimilarityGroup"].to_numpy()
+    positions_by_group = {
+        group_id: np.flatnonzero(group_values == group_id)
+        for group_id in group_ids
+    }
     required_values = (
         set(rows[required_column].astype(str))
         if required_column is not None
@@ -533,13 +659,11 @@ def _bootstrap_similarity_groups(
     rng = np.random.default_rng(seed)
     for _ in range(128):
         selected = rng.choice(group_ids, size=len(group_ids), replace=True)
-        sampled = pd.concat(
-            [
-                rows.loc[rows["SimilarityGroup"] == group_id]
-                for group_id in selected
-            ],
-            ignore_index=True,
+        sampled_positions = np.concatenate(
+            [positions_by_group[group_id] for group_id in selected]
         )
+        sampled = rows.iloc[sampled_positions].reset_index(drop=True)
+        sampled.attrs.clear()
         if required_column is None or set(
             sampled[required_column].astype(str)
         ) == required_values:
@@ -773,6 +897,12 @@ def _training_arguments(config: Mapping[str, object]) -> dict[str, object]:
         "gradient_clip_norm": float(config["gradient_clip_norm"]),
         "seed": int(config["seed"]),
         "verbose": int(config["verbose"]),
+        "soft_input_consistency_weight": float(
+            config.get("soft_input_consistency_weight", 0.05)
+        ),
+        "soft_input_consistency_epsilon": float(
+            config.get("soft_input_consistency_epsilon", 0.05)
+        ),
     }
 
 
@@ -800,6 +930,44 @@ def main() -> None:
         raise ValueError("Broad-spectrum aggregation weights must sum to one.")
     species = tuple(data_config.get("species", DEFAULT_SPECIES))
     max_length = int(model_config["max_length"])
+    pretrained_encoder_value = model_config.get("pretrained_encoder_path")
+    if not isinstance(pretrained_encoder_value, str) or not (
+        pretrained_encoder_value.strip()
+    ):
+        raise ValueError(
+            "model.pretrained_encoder_path must name the pretrained "
+            "property_encoder.keras artifact."
+        )
+    pretrained_encoder_path = resolve_path(
+        base_dir,
+        pretrained_encoder_value,
+    )
+    if not pretrained_encoder_path.is_file():
+        raise FileNotFoundError(
+            f"Pretrained property encoder was not found: "
+            f"{pretrained_encoder_path}. Run property-encoder pretraining first."
+        )
+    pretrained_encoder_metadata_path = (
+        pretrained_encoder_path.parent / "property_encoder_metadata.json"
+    )
+    pretrained_encoder_record = {
+        "model_file": str(pretrained_encoder_path),
+        "model_sha256": _sha256_file(pretrained_encoder_path),
+        "metadata_file": (
+            str(pretrained_encoder_metadata_path)
+            if pretrained_encoder_metadata_path.is_file()
+            else None
+        ),
+        "metadata_sha256": (
+            _sha256_file(pretrained_encoder_metadata_path)
+            if pretrained_encoder_metadata_path.is_file()
+            else None
+        ),
+        "ensemble_initialization": (
+            "fresh model load for every MIC and HC50 ensemble member"
+        ),
+        "supervised_training": "encoder and property-specific head are fine-tuned",
+    }
     output_dir = resolve_path(base_dir, training_config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -832,9 +1000,14 @@ def main() -> None:
             f"with seed {member_seed}"
         )
         set_global_determinism(member_seed, tf)
+        property_encoder = load_pretrained_property_encoder(
+            pretrained_encoder_path,
+            max_length=max_length,
+        )
         mic_model = build_mic_model(
             max_length=max_length,
             species_count=len(species),
+            pretrained_encoder=property_encoder,
             **model_config["mic"],
         )
         member_train_rows = (
@@ -898,8 +1071,9 @@ def main() -> None:
     )
     mic_metadata = {
         "model_type": (
-            "species_conditioned_differentiable_transformer_ensemble"
+            "pretrained_species_conditioned_differentiable_transformer_ensemble"
         ),
+        "pretrained_encoder": pretrained_encoder_record,
         "target": "log10(MIC_uM)",
         "target_conversion": "log10(MIC_uM) = -source Activity",
         "target_direction": "lower is stronger",
@@ -959,7 +1133,10 @@ def main() -> None:
                     mic_bootstrap,
                 )
             ],
-            "loss": "Huber + same-species pairwise ranking",
+            "loss": (
+                "Huber + same-species pairwise ranking + "
+                "soft-input consistency"
+            ),
             "species_balance": {
                 "method": "inverse training-row count, normalized to mean one",
                 "sample_weight_by_species": {
@@ -967,6 +1144,12 @@ def main() -> None:
                 },
             },
             "ranking_weight": float(training_config["ranking_weight"]),
+            "soft_input_consistency_weight": float(
+                training_config.get("soft_input_consistency_weight", 0.05)
+            ),
+            "soft_input_consistency_epsilon": float(
+                training_config.get("soft_input_consistency_epsilon", 0.05)
+            ),
         },
         "metrics": mic_metrics,
     }
@@ -1010,8 +1193,13 @@ def main() -> None:
             f"with seed {member_seed}"
         )
         set_global_determinism(member_seed, tf)
+        property_encoder = load_pretrained_property_encoder(
+            pretrained_encoder_path,
+            max_length=max_length,
+        )
         hc50_model = build_hc50_model(
             max_length=max_length,
+            pretrained_encoder=property_encoder,
             **model_config["hc50"],
         )
         member_train_rows = (
@@ -1077,8 +1265,9 @@ def main() -> None:
     )
     hc50_metadata = {
         "model_type": (
-            "independent_differentiable_transformer_physicochemical_ensemble"
+            "pretrained_differentiable_transformer_physicochemical_ensemble"
         ),
+        "pretrained_encoder": pretrained_encoder_record,
         "target": "log10(HC50_uM)",
         "target_direction": "higher is safer",
         "max_length": max_length,
@@ -1088,7 +1277,10 @@ def main() -> None:
             "std": float(hc50_scale),
         },
         "features": {
-            "sequence": "learned amino-acid embedding and small Transformer",
+            "sequence": (
+                "AMPSphere-pretrained soft-input Transformer, then "
+                "property-specific supervised fine-tuning"
+            ),
             "differentiable_physicochemical": [
                 "amino-acid composition",
                 "mean hydrophobicity",
@@ -1141,8 +1333,14 @@ def main() -> None:
                     hc50_bootstrap,
                 )
             ],
-            "loss": "Huber + pairwise ranking",
+            "loss": "Huber + pairwise ranking + soft-input consistency",
             "ranking_weight": float(training_config["ranking_weight"]),
+            "soft_input_consistency_weight": float(
+                training_config.get("soft_input_consistency_weight", 0.05)
+            ),
+            "soft_input_consistency_epsilon": float(
+                training_config.get("soft_input_consistency_epsilon", 0.05)
+            ),
         },
         "metrics": hc50_metrics,
     }
@@ -1218,7 +1416,7 @@ def main() -> None:
     audit_metadata = {
         "role": (
             "independent architecture audit only; excluded from Tchebycheff, "
-            "NSGA-II and VAE updates"
+            "latent guidance and VAE updates"
         ),
         "mic": {
             "model_type": "species-conditioned sequence CNN",
@@ -1274,6 +1472,7 @@ def main() -> None:
         "hc50_models": [str(path) for path in hc50_model_paths],
         "hc50_metadata": str(output_dir / "hc50_metadata.json"),
         "support_artifact": str(support_path),
+        "pretrained_property_encoder": pretrained_encoder_record,
         "audit_mic_model": str(audit_mic_path),
         "audit_hc50_model": str(audit_hc50_path),
         "audit_metadata": str(output_dir / "audit_metadata.json"),

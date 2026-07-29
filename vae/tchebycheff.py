@@ -21,7 +21,13 @@ class TchebycheffConfig:
     learning_rate: float = 0.03
     smooth_temperature: float = 0.10
     preference_vectors: tuple[tuple[float, float], ...] = field(
-        default_factory=lambda: ((0.2, 0.8), (0.5, 0.5), (0.8, 0.2))
+        default_factory=lambda: (
+            (0.20, 0.80),
+            (0.35, 0.65),
+            (0.50, 0.50),
+            (0.65, 0.35),
+            (0.80, 0.20),
+        )
     )
     ideal_point: tuple[float, float] = (0.0, 0.0)
     distance_weight: float = 0.10
@@ -46,7 +52,10 @@ class TchebycheffConfig:
                 raise ValueError(f"{name} must be positive and finite.")
         if not math.isfinite(self.distance_weight) or self.distance_weight < 0.0:
             raise ValueError("distance_weight must be finite and non-negative.")
-        preferences = tuple(tuple(float(value) for value in pair) for pair in self.preference_vectors)
+        preferences = tuple(
+            tuple(float(value) for value in pair)
+            for pair in self.preference_vectors
+        )
         if not preferences or any(len(pair) != 2 for pair in preferences):
             raise ValueError("preference_vectors must contain two-element vectors.")
         normalized: list[tuple[float, float]] = []

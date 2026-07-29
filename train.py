@@ -55,10 +55,12 @@ def exact_sequence_group_split(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Pretrain the proposal VAE on UniRef sequences.")
+    parser = argparse.ArgumentParser(
+        description="Pretrain the short-peptide proposal VAE."
+    )
     parser.add_argument(
         "--config",
-        default=str(PROJECT_DIR / "configs" / "pretrain_uniref.json"),
+        default=str(PROJECT_DIR / "configs" / "pretrain_vae.json"),
         help="Path to config JSON.",
     )
     return parser.parse_args()

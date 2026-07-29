@@ -119,31 +119,8 @@ def kmer_jaccard_groups(
     )
 
 
-def merge_group_labels(
-    primary_labels: Sequence[int] | np.ndarray,
-    secondary_ids: Sequence[str | None],
-) -> np.ndarray:
-    """Merge primary groups that share one non-empty secondary identifier."""
-
-    labels = np.asarray(primary_labels, dtype=np.int64)
-    if labels.ndim != 1 or len(labels) != len(secondary_ids):
-        raise ValueError("primary_labels and secondary_ids must align.")
-    parent = list(range(len(labels)))
-    rank = [0] * len(labels)
-    first_by_group: dict[int, int] = {}
-    first_by_secondary: dict[str, int] = {}
-    for index, (label, secondary) in enumerate(zip(labels, secondary_ids)):
-        group_first = first_by_group.setdefault(int(label), index)
-        _union(parent, rank, index, group_first)
-        if secondary:
-            secondary_first = first_by_secondary.setdefault(str(secondary), index)
-            _union(parent, rank, index, secondary_first)
-    return _compact_labels(parent)
-
-
 __all__ = [
     "SimilarityGrouping",
     "kmer_jaccard_groups",
     "kmer_signature",
-    "merge_group_labels",
 ]

@@ -25,6 +25,7 @@
   },
   "model": {
     "max_length": 60,
+    "pretrained_encoder_path": "${AMP_OUTPUT_ROOT}/training/property_pretraining/property_encoder.keras",
     "mic": {
       "model_dim": 64,
       "num_heads": 4,
@@ -74,6 +75,8 @@
     "huber_delta": 1.0,
     "ranking_weight": 0.05,
     "ranking_minimum_difference": 0.1,
+    "soft_input_consistency_weight": 0.05,
+    "soft_input_consistency_epsilon": 0.05,
     "early_stopping_patience": 12,
     "early_stopping_min_delta": 0.0001,
     "gradient_clip_norm": 1.0,
