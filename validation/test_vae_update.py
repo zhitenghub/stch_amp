@@ -6,28 +6,25 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from amp_iterative_gen.generation.candidate_quality import (
+    CandidateQualityConfig,
+    candidate_quality_mask,
+    mic_uncertainty_quality_mask,
+    ood_quality_mask,
+    property_quality_mask,
+    summarize_proposal_quality,
+)
 from amp_iterative_gen.vae.seq_vae import build_sequence_vae
 from amp_iterative_gen.vae.tchebycheff import TchebycheffConfig
 from amp_iterative_gen.vae.vae_update import (
-    EliteSelectionConfig,
     VAEUpdateConfig,
-    elite_candidate_mask,
-    elite_quality_mask,
-    mic_uncertainty_quality_mask,
-    ood_quality_mask,
-    sample_uniref_replay,
-    select_elite_sequences,
+    sample_replay_sequences,
     sequence_set_metrics,
-    summarize_proposal_quality,
     update_vae,
 )
 
 
-def test_elite_selection_default_fraction_is_thirty_percent():
-    assert EliteSelectionConfig().min_elite_fraction == pytest.approx(0.30)
-
-
-def test_broad_elite_rule_accepts_one_strict_and_both_near():
+def test_broad_candidate_rule_accepts_one_strict_and_both_near():
     objectives = np.asarray(
         [
             [0.0, -2.0],
@@ -38,8 +35,8 @@ def test_broad_elite_rule_accepts_one_strict_and_both_near():
         dtype=float,
     )
 
-    config = EliteSelectionConfig(max_robust_broad_log10_mic=0.0)
-    assert elite_quality_mask(objectives, config).tolist() == [
+    config = CandidateQualityConfig(max_robust_broad_log10_mic=0.0)
+    assert property_quality_mask(objectives, config).tolist() == [
         True,
         True,
         False,
@@ -47,8 +44,8 @@ def test_broad_elite_rule_accepts_one_strict_and_both_near():
     ]
 
 
-def test_mic_uncertainty_filters_elites_without_becoming_an_objective():
-    config = EliteSelectionConfig(max_broad_log10_mic_uncertainty=0.35)
+def test_mic_uncertainty_filters_candidates_without_becoming_an_objective():
+    config = CandidateQualityConfig(max_broad_log10_mic_uncertainty=0.35)
     objectives = np.asarray(
         [[0.0, -2.0], [0.0, -2.0], [0.0, -2.0]],
         dtype=float,
@@ -81,15 +78,15 @@ def test_mic_uncertainty_filters_elites_without_becoming_an_objective():
         False,
         False,
     ]
-    assert elite_candidate_mask(objectives, records, config).tolist() == [
+    assert candidate_quality_mask(objectives, records, config).tolist() == [
         True,
         False,
         False,
     ]
 
 
-def test_ood_penalty_filters_extreme_predictions_from_elites():
-    config = EliteSelectionConfig(
+def test_ood_penalty_filters_extreme_candidate_predictions():
+    config = CandidateQualityConfig(
         max_mic_ood_penalty=0.25,
         max_hc50_ood_penalty=0.25,
     )
@@ -112,7 +109,7 @@ def test_ood_penalty_filters_extreme_predictions_from_elites():
     objectives = np.asarray([[0.2, 0.1], [100.0, 100.0]], dtype=float)
 
     assert ood_quality_mask(records, config).tolist() == [True, False]
-    assert elite_candidate_mask(objectives, records, config).tolist() == [
+    assert candidate_quality_mask(objectives, records, config).tolist() == [
         True,
         False,
     ]
@@ -121,7 +118,7 @@ def test_ood_penalty_filters_extreme_predictions_from_elites():
 @pytest.mark.parametrize("value", [-0.1, float("inf")])
 def test_invalid_mic_uncertainty_threshold_is_rejected(value):
     with pytest.raises(ValueError, match="uncertainty"):
-        EliteSelectionConfig(max_broad_log10_mic_uncertainty=value)
+        CandidateQualityConfig(max_broad_log10_mic_uncertainty=value)
 
 
 def test_proposal_summary_applies_feasibility_and_two_property_rule():
@@ -129,7 +126,7 @@ def test_proposal_summary_applies_feasibility_and_two_property_rule():
     summary = summarize_proposal_quality(
         objectives,
         [True, False, True],
-        EliteSelectionConfig(max_robust_broad_log10_mic=0.0),
+        CandidateQualityConfig(max_robust_broad_log10_mic=0.0),
     )
 
     assert summary == {
@@ -140,53 +137,31 @@ def test_proposal_summary_applies_feasibility_and_two_property_rule():
     }
 
 
-def test_select_elites_returns_indices_and_quality_metrics():
-    sequences = ("ACDEFG", "HIKLMN", "PQRSTV")
-    decision = select_elite_sequences(
-        np.asarray([[1.0, 1.0], [0.8, 1.2]]),
-        np.asarray([[0.0, -2.0], [0.1, -2.1], [0.3, -2.1]]),
-        sequences,
-        pareto_records=(
-            {
-                "broad_log10_mic_uncertainty": 0.1,
-                "robust_broad_log10_mic": 0.0,
-                "robust_log10_hc50": 2.0,
-                "mic_ood_penalty": 0.0,
-                "hc50_ood_penalty": 0.0,
-            },
-            {
-                "broad_log10_mic_uncertainty": 0.2,
-                "robust_broad_log10_mic": 0.1,
-                "robust_log10_hc50": 2.1,
-                "mic_ood_penalty": 0.0,
-                "hc50_ood_penalty": 0.0,
-            },
-            {
-                "broad_log10_mic_uncertainty": 0.4,
-                "robust_broad_log10_mic": 0.3,
-                "robust_log10_hc50": 2.1,
-                "mic_ood_penalty": 0.0,
-                "hc50_ood_penalty": 0.0,
-            },
-        ),
-        config=EliteSelectionConfig(
-            min_pareto_size=3,
-            min_elite_size=2,
-            min_elite_fraction=0.5,
-            min_unique_fraction=0.0,
-            min_median_edit_distance=0.0,
-            min_cluster_fraction=0.0,
-            min_hypervolume_improvement=-1.0,
-            max_low_complexity_fraction=1.0,
-            max_robust_broad_log10_mic=0.0,
-            max_broad_log10_mic_uncertainty=0.35,
-        ),
+def test_proposal_summary_skips_infeasible_records_without_predictions():
+    objectives = np.asarray([[0.0, -2.0], [1000.5, 1000.5]])
+    records = (
+        {
+            "broad_log10_mic_uncertainty": 0.1,
+            "robust_broad_log10_mic": 0.0,
+            "robust_log10_hc50": 2.0,
+            "mic_ood_penalty": 0.0,
+            "hc50_ood_penalty": 0.0,
+        },
+        {
+            "basic_feasible": False,
+            "constraint_violation": 0.5,
+        },
     )
 
-    assert decision.accepted
-    assert decision.elite_indices == (0, 1)
-    assert decision.metrics["elite_size"] == 2
-    assert decision.metrics["mic_uncertainty_qualified_count"] == 2
+    summary = summarize_proposal_quality(
+        objectives,
+        [True, False],
+        CandidateQualityConfig(),
+        records=records,
+    )
+
+    assert summary["feasible_count"] == 1
+    assert summary["target_quality_count"] == 1
 
 
 def test_sequence_set_metrics_report_diversity_and_novelty():
@@ -198,19 +173,19 @@ def test_sequence_set_metrics_report_diversity_and_novelty():
     assert metrics["sequence_count"] == 3
     assert metrics["unique_count"] == 2
     assert metrics["unique_fraction"] == pytest.approx(2 / 3)
-    assert 0.0 <= metrics["median_novelty_from_elites"] <= 1.0
+    assert 0.0 <= metrics["median_novelty_from_reference"] <= 1.0
 
 
-def test_uniref_replay_sampling_is_repeatable(tmp_path):
-    path = tmp_path / "uniref.csv"
+def test_replay_sampling_is_repeatable(tmp_path):
+    path = tmp_path / "short_peptides.csv"
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=["sequence"])
         writer.writeheader()
         for sequence in ("ACDEFG", "HIKLMN", "PQRSTV", "WYACDE"):
             writer.writerow({"sequence": sequence})
 
-    first = sample_uniref_replay(path, 3, max_length=8, seed=7)
-    repeated = sample_uniref_replay(path, 3, max_length=8, seed=7)
+    first = sample_replay_sequences(path, 3, max_length=8, seed=7)
+    repeated = sample_replay_sequences(path, 3, max_length=8, seed=7)
 
     assert first == repeated
     assert len(first) == 3
@@ -263,7 +238,7 @@ def test_vae_update_uses_property_loss_and_saves_candidate(tmp_path):
             max_length=8,
             epochs=1,
             batch_size=4,
-            elite_fraction=0.4,
+            generated_fraction=0.4,
             min_training_size=8,
             validation_fraction=0.25,
             diagnostic_samples=4,

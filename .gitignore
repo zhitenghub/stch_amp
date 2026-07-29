@@ -48,8 +48,11 @@ wandb/
 *.joblib
 *.sav
 
-# Large UniRef pretraining data
+# Large downloaded and derived pretraining data
 data/uniref-cropped.csv
+data/raw/
+data/pretraining/ampsphere_short.csv
+data/pretraining/short_peptides.csv
 
 # Large external predictor assets; retain the small HC50 source data and license
 external/hemopi2/*

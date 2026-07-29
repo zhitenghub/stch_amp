@@ -277,7 +277,19 @@ def _sequence_representation(
     feed_forward_dim: int,
     transformer_blocks: int,
     dropout: float,
+    pretrained_encoder: keras.Model | None = None,
 ) -> keras.KerasTensor:
+    if pretrained_encoder is not None:
+        outputs = pretrained_encoder([probabilities, lengths])
+        if not isinstance(outputs, Mapping) or "pooled" not in outputs:
+            raise ValueError(
+                "The pretrained property encoder must return a 'pooled' output."
+            )
+        return layers.LayerNormalization(
+            epsilon=1e-6,
+            name=f"{prefix}_output_norm",
+        )(outputs["pooled"])
+
     mask = LengthMask(max_length, name=f"{prefix}_length_mask")(lengths)
     states = ExpectedTokenEmbedding(
         max_length,
@@ -300,6 +312,55 @@ def _sequence_representation(
     )(pooled)
 
 
+def load_pretrained_property_encoder(
+    path: str | Path,
+    *,
+    max_length: int,
+) -> keras.Model:
+    """Load one fresh, trainable soft-input property encoder.
+
+    A new model object is returned on every call so ensemble members start from
+    identical pretrained weights without sharing mutable model state.
+    """
+
+    source = Path(path).expanduser().resolve()
+    if not source.is_file():
+        raise FileNotFoundError(
+            f"Pretrained property encoder was not found: {source}. "
+            "Run property-encoder pretraining before MIC/HC50 training."
+        )
+    encoder = keras.models.load_model(source, compile=False)
+    if len(encoder.inputs) != 2:
+        raise ValueError(
+            "The pretrained property encoder must have probability and length inputs."
+        )
+    probability_shape = tuple(encoder.inputs[0].shape)
+    length_shape = tuple(encoder.inputs[1].shape)
+    expected_probability_shape = (None, max_length, VOCAB_SIZE)
+    if probability_shape != expected_probability_shape or length_shape != (None,):
+        raise ValueError(
+            "The pretrained property encoder input shapes do not match the "
+            f"property models: expected {expected_probability_shape} and "
+            f"(None,), received {probability_shape} and {length_shape}."
+        )
+    outputs = encoder.output
+    if not isinstance(outputs, Mapping) or "pooled" not in outputs:
+        raise ValueError(
+            "The pretrained property encoder must expose a 'pooled' output."
+        )
+    pooled_shape = tuple(outputs["pooled"].shape)
+    if (
+        len(pooled_shape) != 2
+        or pooled_shape[0] is not None
+        or pooled_shape[1] is None
+    ):
+        raise ValueError(
+            "The pretrained property encoder 'pooled' output must be rank two."
+        )
+    encoder.trainable = True
+    return encoder
+
+
 def build_mic_model(
     *,
     max_length: int,
@@ -311,6 +372,7 @@ def build_mic_model(
     species_embedding_dim: int = 16,
     dense_units: int = 128,
     dropout: float = 0.10,
+    pretrained_encoder: keras.Model | None = None,
 ) -> keras.Model:
     """Build a species-conditioned soft-sequence MIC regressor."""
 
@@ -333,6 +395,7 @@ def build_mic_model(
         feed_forward_dim=feed_forward_dim,
         transformer_blocks=transformer_blocks,
         dropout=dropout,
+        pretrained_encoder=pretrained_encoder,
     )
     species_features = layers.Embedding(
         species_count,
@@ -365,6 +428,7 @@ def build_hc50_model(
     transformer_blocks: int = 2,
     dense_units: int = 128,
     dropout: float = 0.10,
+    pretrained_encoder: keras.Model | None = None,
 ) -> keras.Model:
     """Build an independent soft-sequence HC50 regressor."""
 
@@ -386,6 +450,7 @@ def build_hc50_model(
         feed_forward_dim=feed_forward_dim,
         transformer_blocks=transformer_blocks,
         dropout=dropout,
+        pretrained_encoder=pretrained_encoder,
     )
     physicochemical = SoftPhysicochemicalFeatures(
         max_length,
@@ -1526,6 +1591,7 @@ __all__ = [
     "build_mic_model",
     "load_hc50_rows",
     "load_mic_rows",
+    "load_pretrained_property_encoder",
     "one_hot_inputs",
     "pairwise_ranking_loss",
     "per_species_statistics",

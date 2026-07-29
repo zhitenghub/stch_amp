@@ -14,12 +14,15 @@ from amp_iterative_gen.predictors.property_model import (
     build_mic_audit_model,
     build_mic_model,
     load_mic_rows,
+    load_pretrained_property_encoder,
     pairwise_ranking_loss,
     regression_metrics,
 )
+from amp_iterative_gen.predictors.pretrain_encoder import build_property_encoder
 from amp_iterative_gen.train_properties import (
     _bootstrap_similarity_groups,
     _build_support_artifact,
+    _soften_model_inputs,
     _stratified_regression_metrics,
     train_regressor,
 )
@@ -145,6 +148,101 @@ def test_both_soft_input_models_pass_gradient_and_reload(tmp_path):
     assert result.log10_hc50_uncertainty.shape == (1,)
 
 
+def test_pretrained_encoder_is_freshly_loaded_for_each_property_model(tmp_path):
+    tf = pytest.importorskip("tensorflow")
+    encoder = build_property_encoder(
+        max_length=6,
+        model_dim=8,
+        num_heads=2,
+        feed_forward_dim=12,
+        transformer_blocks=1,
+        dropout=0.0,
+    )
+    encoder_path = tmp_path / "property_encoder.keras"
+    encoder.save(encoder_path)
+
+    mic_encoder = load_pretrained_property_encoder(
+        encoder_path,
+        max_length=6,
+    )
+    hc50_encoder = load_pretrained_property_encoder(
+        encoder_path,
+        max_length=6,
+    )
+    mic = build_mic_model(
+        max_length=6,
+        species_count=2,
+        species_embedding_dim=4,
+        pretrained_encoder=mic_encoder,
+        **_model_parameters(),
+    )
+    hc50 = build_hc50_model(
+        max_length=6,
+        pretrained_encoder=hc50_encoder,
+        **_model_parameters(),
+    )
+
+    assert mic_encoder is not hc50_encoder
+    for mic_weight, hc50_weight in zip(
+        mic_encoder.get_weights(),
+        hc50_encoder.get_weights(),
+    ):
+        np.testing.assert_allclose(mic_weight, hc50_weight)
+
+    logits = tf.Variable(tf.zeros((1, 6, 21), dtype=tf.float32))
+    lengths = tf.constant([4], dtype=tf.int32)
+    with tf.GradientTape() as tape:
+        probabilities = tf.nn.softmax(logits)
+        prediction = mic(
+            [probabilities, lengths, tf.constant([0], dtype=tf.int32)]
+        )
+        prediction += hc50([probabilities, lengths])
+        loss = tf.reduce_sum(prediction)
+    gradient = tape.gradient(loss, logits)
+
+    assert gradient is not None
+    assert bool(tf.reduce_all(tf.math.is_finite(gradient)))
+    assert mic.get_layer("pretrained_property_encoder") is mic_encoder
+    assert hc50.get_layer("pretrained_property_encoder") is hc50_encoder
+
+    mic_path = tmp_path / "pretrained_mic.keras"
+    hc50_path = tmp_path / "pretrained_hc50.keras"
+    mic.save(mic_path)
+    hc50.save(hc50_path)
+    reloaded_mic = tf.keras.models.load_model(mic_path, compile=False)
+    reloaded_hc50 = tf.keras.models.load_model(hc50_path, compile=False)
+    assert reloaded_mic(
+        [
+            probabilities,
+            lengths,
+            tf.constant([0], dtype=tf.int32),
+        ]
+    ).shape == (1, 1)
+    assert reloaded_hc50([probabilities, lengths]).shape == (1, 1)
+
+
+def test_soft_input_consistency_perturbation_preserves_valid_distributions():
+    tf = pytest.importorskip("tensorflow")
+    probabilities = tf.one_hot(
+        tf.constant([[1, 2, 3, 0, 0]], dtype=tf.int32),
+        21,
+    )
+    lengths = tf.constant([3], dtype=tf.int32)
+
+    softened, softened_lengths = _soften_model_inputs(
+        [probabilities, lengths],
+        epsilon=0.10,
+    )
+
+    np.testing.assert_allclose(
+        tf.reduce_sum(softened[:, :3], axis=-1).numpy(),
+        np.ones((1, 3)),
+    )
+    np.testing.assert_allclose(softened[:, 3:].numpy(), 0.0)
+    assert float(softened[0, 0, 1]) == pytest.approx(0.905)
+    np.testing.assert_array_equal(softened_lengths.numpy(), lengths.numpy())
+
+
 def test_audit_cnns_use_a_different_soft_input_architecture():
     tf = pytest.importorskip("tensorflow")
     mic = build_mic_audit_model(
@@ -177,7 +275,7 @@ def test_audit_cnns_use_a_different_soft_input_architecture():
     assert not any("transformer" in layer.name for layer in mic.layers)
 
 
-def test_similarity_group_bootstrap_is_repeatable_and_keeps_species():
+def test_similarity_group_bootstrap_handles_array_attrs_and_is_repeatable():
     rows = pd.DataFrame(
         {
             "Sequence": ["AAAA", "CCCC", "DDDD", "EEEE", "FFFF", "GGGG"],
@@ -185,6 +283,10 @@ def test_similarity_group_bootstrap_is_repeatable_and_keeps_species():
             "SimilarityGroup": [0, 0, 1, 1, 2, 2],
             "StandardizedTarget": np.arange(6, dtype=float),
         }
+    )
+    rows.attrs["normalization"] = (
+        np.asarray([0.0, 1.0]),
+        np.asarray([1.0, 2.0]),
     )
 
     first = _bootstrap_similarity_groups(
@@ -200,7 +302,9 @@ def test_similarity_group_bootstrap_is_repeatable_and_keeps_species():
 
     assert first["Sequence"].tolist() == repeated["Sequence"].tolist()
     assert set(first["Species"]) == {"EC", "PA"}
+    assert set(first.attrs) == {"bootstrap"}
     assert first.attrs["bootstrap"]["sampled_group_draws"] == 3
+    assert "normalization" in rows.attrs
 
 
 def test_support_artifact_uses_labeled_training_embeddings(tmp_path):
@@ -427,3 +531,5 @@ def test_scalar_regressor_training_runs():
 
     assert len(history) == 2
     assert all(np.isfinite(row["val_loss"]) for row in history)
+    assert all(np.isfinite(row["consistency_loss"]) for row in history)
+    assert all(np.isfinite(row["val_consistency_loss"]) for row in history)

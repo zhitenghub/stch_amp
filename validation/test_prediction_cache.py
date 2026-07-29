@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from amp_iterative_gen.nsga2.prediction_cache import PredictionCache
+from amp_iterative_gen.generation.prediction_cache import PredictionCache
 
 
 def test_prediction_cache_is_versioned_and_persistent(tmp_path):

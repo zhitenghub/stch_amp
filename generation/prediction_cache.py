@@ -9,9 +9,9 @@ from typing import Iterable, Mapping
 class PredictionCache:
     """Small persistent cache keyed by evaluator version and peptide sequence.
 
-    External predictors are substantially slower than sequence mutation.  A
-    SQLite cache prevents unchanged parents and archived Pareto candidates from
-    being evaluated again in later generations or outer cycles.
+    Property prediction is substantially slower than sequence bookkeeping. A
+    SQLite cache prevents repeated candidates from being evaluated again in
+    later batches or outer cycles.
     """
 
     def __init__(self, path: str | Path | None) -> None:

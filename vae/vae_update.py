@@ -1,4 +1,4 @@
-"""Select Pareto elites and apply a small property-aware VAE update."""
+"""Apply a small property-aware VAE update with short-peptide replay."""
 
 from __future__ import annotations
 
@@ -27,71 +27,6 @@ from .tchebycheff import (
 
 
 @dataclass(frozen=True)
-class EliteSelectionConfig:
-    """Define one broad, diverse MIC/HC50 Pareto elite set."""
-
-    min_pareto_size: int = 12
-    min_elite_size: int = 12
-    min_elite_fraction: float = 0.30
-    max_robust_broad_log10_mic: float = math.log10(16.0)
-    max_broad_log10_mic_uncertainty: float | None = None
-    min_robust_hc50_um: float = 100.0
-    max_mic_ood_penalty: float | None = 0.25
-    max_hc50_ood_penalty: float | None = 0.25
-    near_log10_mic_margin: float = 0.25
-    near_log10_hc50_margin: float = 0.30
-    min_unique_fraction: float = 0.80
-    min_median_edit_distance: float = 0.20
-    min_cluster_fraction: float = 0.25
-    cluster_identity_threshold: float = 0.80
-    min_hypervolume_improvement: float = 0.0
-    max_low_complexity_fraction: float = 0.10
-
-    def __post_init__(self) -> None:
-        if self.min_pareto_size < 1 or self.min_elite_size < 1:
-            raise ValueError("Pareto and elite set sizes must be positive.")
-        for name in (
-            "min_elite_fraction",
-            "min_unique_fraction",
-            "min_median_edit_distance",
-            "min_cluster_fraction",
-            "cluster_identity_threshold",
-            "max_low_complexity_fraction",
-        ):
-            value = float(getattr(self, name))
-            if not 0.0 <= value <= 1.0:
-                raise ValueError(f"{name} must be in [0, 1].")
-        for name in ("near_log10_mic_margin", "near_log10_hc50_margin"):
-            value = float(getattr(self, name))
-            if not math.isfinite(value) or value < 0.0:
-                raise ValueError(f"{name} must be finite and non-negative.")
-        if not math.isfinite(self.min_hypervolume_improvement):
-            raise ValueError("min_hypervolume_improvement must be finite.")
-        if not math.isfinite(self.max_robust_broad_log10_mic):
-            raise ValueError("max_robust_broad_log10_mic must be finite.")
-        if self.max_broad_log10_mic_uncertainty is not None and (
-            not math.isfinite(self.max_broad_log10_mic_uncertainty)
-            or self.max_broad_log10_mic_uncertainty < 0.0
-        ):
-            raise ValueError(
-                "max_broad_log10_mic_uncertainty must be finite and non-negative."
-            )
-        for name in ("max_mic_ood_penalty", "max_hc50_ood_penalty"):
-            value = getattr(self, name)
-            if value is not None and (
-                not math.isfinite(value) or value < 0.0
-            ):
-                raise ValueError(
-                    f"{name} must be finite and non-negative when set."
-                )
-        if (
-            not math.isfinite(self.min_robust_hc50_um)
-            or self.min_robust_hc50_um <= 0.0
-        ):
-            raise ValueError("min_robust_hc50_um must be positive and finite.")
-
-
-@dataclass(frozen=True)
 class VAEUpdateConfig:
     """Small update using reconstruction, KL and Tchebycheff property loss."""
 
@@ -101,7 +36,7 @@ class VAEUpdateConfig:
     learning_rate: float = 3e-5
     epochs: int = 3
     batch_size: int = 128
-    elite_fraction: float = 0.40
+    generated_fraction: float = 0.40
     min_training_size: int = 1024
     validation_fraction: float = 0.10
     seed: int = 23
@@ -125,20 +60,14 @@ class VAEUpdateConfig:
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be positive and finite.")
-        if not 0.0 < self.elite_fraction < 1.0:
-            raise ValueError("elite_fraction must be strictly between zero and one.")
+        if not 0.0 < self.generated_fraction < 1.0:
+            raise ValueError(
+                "generated_fraction must be strictly between zero and one."
+            )
         if not 0.0 < self.validation_fraction < 1.0:
             raise ValueError("validation_fraction must be strictly between zero and one.")
         if isinstance(self.seed, bool) or not isinstance(self.seed, int) or self.seed < 0:
             raise ValueError("seed must be a non-negative integer.")
-
-
-@dataclass(frozen=True)
-class EliteSelectionDecision:
-    accepted: bool
-    reasons: tuple[str, ...]
-    metrics: dict[str, object]
-    elite_indices: tuple[int, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -149,159 +78,6 @@ class VAEUpdateResult:
     output_dir: str
     metrics: dict[str, object]
     reasons: tuple[str, ...] = field(default_factory=tuple)
-
-
-def _validated_objectives(values: np.ndarray, name: str) -> np.ndarray:
-    array = np.asarray(values, dtype=np.float64)
-    if array.ndim != 2 or array.shape[1] != 2:
-        raise ValueError(f"{name} must have shape [N, 2].")
-    if not np.all(np.isfinite(array)):
-        raise ValueError(f"{name} contains a non-finite value.")
-    return array
-
-
-def elite_quality_mask(
-    objectives: np.ndarray,
-    config: EliteSelectionConfig | None = None,
-    *,
-    records: Sequence[Mapping[str, object]] | None = None,
-) -> np.ndarray:
-    """Select candidates using pessimistic physical predictions when available."""
-
-    config = config or EliteSelectionConfig()
-    values = _validated_objectives(objectives, "objectives")
-    if records is not None:
-        if len(records) != len(values):
-            raise ValueError("records must have one entry per objective row.")
-        robust_values: list[tuple[float, float]] = []
-        for record in records:
-            try:
-                mic = float(record["robust_broad_log10_mic"])
-                negative_hc50 = -float(record["robust_log10_hc50"])
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(
-                    "Elite records require robust MIC and HC50 predictions."
-                ) from exc
-            robust_values.append((mic, negative_hc50))
-        values = _validated_objectives(
-            np.asarray(robust_values, dtype=np.float64),
-            "robust_record_values",
-        )
-    thresholds = np.asarray(
-        [
-            config.max_robust_broad_log10_mic,
-            -math.log10(config.min_robust_hc50_um),
-        ],
-        dtype=np.float64,
-    )
-    margins = np.asarray(
-        [config.near_log10_mic_margin, config.near_log10_hc50_margin],
-        dtype=np.float64,
-    )
-    passed = values <= thresholds
-    near = values <= (thresholds + margins)
-    return np.all(near, axis=1) & np.any(passed, axis=1)
-
-
-def mic_uncertainty_quality_mask(
-    records: Sequence[Mapping[str, object]],
-    config: EliteSelectionConfig | None = None,
-) -> np.ndarray:
-    """Return whether each candidate has acceptable MIC ensemble uncertainty."""
-
-    config = config or EliteSelectionConfig()
-    threshold = config.max_broad_log10_mic_uncertainty
-    if threshold is None:
-        return np.ones(len(records), dtype=bool)
-    mask = np.zeros(len(records), dtype=bool)
-    for index, record in enumerate(records):
-        value = record.get("broad_log10_mic_uncertainty")
-        try:
-            uncertainty = float(value)
-        except (TypeError, ValueError):
-            continue
-        mask[index] = bool(
-            math.isfinite(uncertainty)
-            and 0.0 <= uncertainty <= threshold
-        )
-    return mask
-
-
-def ood_quality_mask(
-    records: Sequence[Mapping[str, object]],
-    config: EliteSelectionConfig | None = None,
-) -> np.ndarray:
-    """Return whether each candidate remains close enough to labeled data."""
-
-    config = config or EliteSelectionConfig()
-    thresholds = (
-        ("mic_ood_penalty", config.max_mic_ood_penalty),
-        ("hc50_ood_penalty", config.max_hc50_ood_penalty),
-    )
-    mask = np.ones(len(records), dtype=bool)
-    for field_name, threshold in thresholds:
-        if threshold is None:
-            continue
-        property_mask = np.zeros(len(records), dtype=bool)
-        for index, record in enumerate(records):
-            try:
-                penalty = float(record[field_name])
-            except (KeyError, TypeError, ValueError):
-                continue
-            property_mask[index] = bool(
-                math.isfinite(penalty)
-                and 0.0 <= penalty <= threshold
-            )
-        mask &= property_mask
-    return mask
-
-
-def elite_candidate_mask(
-    objectives: np.ndarray,
-    records: Sequence[Mapping[str, object]] | None = None,
-    config: EliteSelectionConfig | None = None,
-) -> np.ndarray:
-    """Combine the two-property elite rule with optional uncertainty filtering."""
-
-    config = config or EliteSelectionConfig()
-    values = _validated_objectives(objectives, "objectives")
-    aligned_records: Sequence[Mapping[str, object]] = (
-        tuple({} for _ in range(len(values))) if records is None else records
-    )
-    if len(aligned_records) != len(values):
-        raise ValueError("records must have one entry per objective row.")
-    quality_mask = elite_quality_mask(
-        values,
-        config,
-        records=aligned_records if records is not None else None,
-    ) & mic_uncertainty_quality_mask(
-        aligned_records, config
-    )
-    if records is not None:
-        quality_mask &= ood_quality_mask(aligned_records, config)
-    return quality_mask
-
-
-def summarize_proposal_quality(
-    objectives: np.ndarray,
-    feasible: Sequence[bool] | np.ndarray,
-    config: EliteSelectionConfig | None = None,
-    *,
-    records: Sequence[Mapping[str, object]] | None = None,
-) -> dict[str, float | int]:
-    values = _validated_objectives(objectives, "objectives")
-    feasible_mask = np.asarray(feasible, dtype=bool)
-    if feasible_mask.shape != (len(values),):
-        raise ValueError("feasible must have one value per objective row.")
-    target = feasible_mask & elite_candidate_mask(values, records, config)
-    return {
-        "proposal_count": len(values),
-        "feasible_count": int(np.count_nonzero(feasible_mask)),
-        "target_quality_count": int(np.count_nonzero(target)),
-        "target_quality_fraction": (
-            float(np.count_nonzero(target) / len(values)) if len(values) else 0.0
-        ),
-    }
 
 
 def _normalized_edit_distance(left: str, right: str) -> float:
@@ -371,142 +147,11 @@ def sequence_set_metrics(
         "median_pairwise_edit_distance": median_distance,
         "cluster_count": cluster_count,
         "cluster_fraction": cluster_count / max(len(unique), 1),
-        "median_novelty_from_elites": novelty,
+        "median_novelty_from_reference": novelty,
     }
 
 
-def _joint_hypervolumes(
-    initial: np.ndarray,
-    final: np.ndarray,
-) -> tuple[float, float]:
-    try:
-        from pymoo.indicators.hv import HV
-    except ModuleNotFoundError as exc:  # pragma: no cover
-        raise ModuleNotFoundError("pymoo is required for Pareto monitoring.") from exc
-    combined = np.concatenate([initial, final], axis=0)
-    lower = combined.min(axis=0)
-    span = np.where(combined.max(axis=0) - lower > 1e-12, combined.max(axis=0) - lower, 1.0)
-    reference = ((combined - lower) / span).max(axis=0) + 0.10
-    indicator = HV(ref_point=reference)
-    return (
-        float(indicator((initial - lower) / span)),
-        float(indicator((final - lower) / span)),
-    )
-
-
-def _relative_hypervolume_improvement(
-    initial_objectives: np.ndarray,
-    final_objectives: np.ndarray,
-) -> tuple[float, float, float]:
-    initial = _validated_objectives(initial_objectives, "initial_objectives")
-    final = _validated_objectives(final_objectives, "final_objectives")
-    if not len(initial) or not len(final):
-        return 0.0, 0.0, -1.0
-    initial_hv, final_hv = _joint_hypervolumes(initial, final)
-    gain = (
-        (final_hv - initial_hv) / initial_hv
-        if initial_hv > 1e-12
-        else (1.0 if final_hv > 1e-12 else 0.0)
-    )
-    return initial_hv, final_hv, float(gain)
-
-
-def select_elite_sequences(
-    initial_objectives: np.ndarray,
-    pareto_objectives: np.ndarray,
-    pareto_sequences: Sequence[str],
-    *,
-    pareto_records: Sequence[Mapping[str, object]] | None = None,
-    config: EliteSelectionConfig | None = None,
-) -> EliteSelectionDecision:
-    """Select broad two-property elites and validate their diversity."""
-
-    config = config or EliteSelectionConfig()
-    normalized = [normalize_sequence(sequence) for sequence in pareto_sequences]
-    values = _validated_objectives(pareto_objectives, "pareto_objectives")
-    if len(values) != len(normalized):
-        raise ValueError("pareto_objectives and pareto_sequences must align.")
-    mask = elite_candidate_mask(values, pareto_records, config)
-    uncertainty_mask = mic_uncertainty_quality_mask(
-        tuple({} for _ in normalized) if pareto_records is None else pareto_records,
-        config,
-    )
-    ood_mask = (
-        np.ones(len(normalized), dtype=bool)
-        if pareto_records is None
-        else ood_quality_mask(pareto_records, config)
-    )
-    elite_indices = tuple(int(index) for index in np.flatnonzero(mask))
-    elites = [normalized[index] for index in elite_indices]
-    diversity = sequence_set_metrics(
-        elites,
-        identity_threshold=config.cluster_identity_threshold,
-    )
-    low_complexity_fraction = (
-        float(np.mean([low_complexity_penalty(sequence) > 0.65 for sequence in elites]))
-        if elites
-        else 1.0
-    )
-    initial_hv, pareto_hv, hv_gain = _relative_hypervolume_improvement(
-        initial_objectives,
-        values,
-    )
-    elite_fraction = len(elites) / max(len(normalized), 1)
-    metrics: dict[str, object] = {
-        "pareto_size": len(normalized),
-        "elite_size": len(elites),
-        "elite_fraction": elite_fraction,
-        "thresholds": {
-            "max_robust_broad_log10_mic": config.max_robust_broad_log10_mic,
-            "max_broad_log10_mic_uncertainty": (
-                config.max_broad_log10_mic_uncertainty
-            ),
-            "min_robust_hc50_um": config.min_robust_hc50_um,
-            "max_mic_ood_penalty": config.max_mic_ood_penalty,
-            "max_hc50_ood_penalty": config.max_hc50_ood_penalty,
-        },
-        "mic_uncertainty_qualified_count": int(
-            np.count_nonzero(uncertainty_mask)
-        ),
-        "support_region_qualified_count": int(np.count_nonzero(ood_mask)),
-        "near_threshold_margins": {
-            "robust_broad_log10_mic": config.near_log10_mic_margin,
-            "robust_log10_hc50": config.near_log10_hc50_margin,
-        },
-        **diversity,
-        "low_complexity_fraction": low_complexity_fraction,
-        "initial_hypervolume": initial_hv,
-        "pareto_hypervolume": pareto_hv,
-        "relative_hypervolume_improvement": hv_gain,
-    }
-    reasons: list[str] = []
-    if len(normalized) < config.min_pareto_size:
-        reasons.append("pareto_set_too_small")
-    if len(elites) < config.min_elite_size:
-        reasons.append("elite_set_too_small")
-    if elite_fraction < config.min_elite_fraction:
-        reasons.append("elite_fraction_below_threshold")
-    if float(diversity["unique_fraction"]) < config.min_unique_fraction:
-        reasons.append("unique_fraction_below_threshold")
-    if float(diversity["median_pairwise_edit_distance"]) < config.min_median_edit_distance:
-        reasons.append("sequence_distance_below_threshold")
-    if float(diversity["cluster_fraction"]) < config.min_cluster_fraction:
-        reasons.append("cluster_fraction_below_threshold")
-    if low_complexity_fraction > config.max_low_complexity_fraction:
-        reasons.append("low_complexity_fraction_above_threshold")
-    if hv_gain < config.min_hypervolume_improvement:
-        reasons.append("hypervolume_improvement_below_threshold")
-    if any(not is_standard_sequence(sequence) for sequence in elites):
-        reasons.append("noncanonical_sequence")
-    return EliteSelectionDecision(
-        accepted=not reasons,
-        reasons=tuple(reasons),
-        metrics=metrics,
-        elite_indices=elite_indices,
-    )
-
-
-def sample_uniref_replay(
+def sample_replay_sequences(
     csv_path: str | Path,
     count: int,
     *,
@@ -514,7 +159,7 @@ def sample_uniref_replay(
     max_length: int = 60,
     seed: int = 23,
 ) -> list[str]:
-    """Reservoir-sample canonical UniRef crops without loading the full CSV."""
+    """Reservoir-sample canonical replay peptides without loading the full CSV."""
 
     if count <= 0:
         return []
@@ -538,7 +183,7 @@ def sample_uniref_replay(
                 reservoir[index] = sequence
     if len(reservoir) < count:
         raise RuntimeError(
-            f"Only {len(reservoir)} eligible UniRef sequences were available; "
+            f"Only {len(reservoir)} eligible replay sequences were available; "
             f"{count} were requested."
         )
     return reservoir
@@ -575,7 +220,7 @@ def _generation_metrics(
     sample_count: int,
     temperature: float,
     seed: int,
-    elites: Sequence[str],
+    reference_sequences: Sequence[str],
 ) -> dict[str, float | int]:
     rng = np.random.default_rng(seed)
     latents = rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
@@ -587,7 +232,10 @@ def _generation_metrics(
         temperature=temperature,
         seed=seed,
     )
-    metrics = sequence_set_metrics(sequences, known_sequences=elites)
+    metrics = sequence_set_metrics(
+        sequences,
+        known_sequences=reference_sequences,
+    )
     metrics.update(
         {
             "low_complexity_fraction": float(
@@ -613,7 +261,7 @@ def _json_safe(value: object) -> object:
     return value
 
 
-def _balanced_elite_sample(
+def _balanced_generated_sample(
     sequences: Sequence[str],
     count: int,
     rng: np.random.Generator,
@@ -627,7 +275,7 @@ def _balanced_elite_sample(
 def update_vae(
     encoder_path: str | Path,
     decoder_path: str | Path,
-    elite_sequences: Sequence[str],
+    generated_sequences: Sequence[str],
     replay_sequences: Sequence[str],
     property_predictor: object,
     output_dir: str | Path,
@@ -647,10 +295,10 @@ def update_vae(
     encoder_path = Path(encoder_path)
     decoder_path = Path(decoder_path)
     output_dir = Path(output_dir)
-    elites = list(
+    generated = list(
         dict.fromkeys(
             normalize_sequence(sequence)
-            for sequence in elite_sequences
+            for sequence in generated_sequences
             if is_standard_sequence(normalize_sequence(sequence))
             and len(normalize_sequence(sequence)) <= config.max_length
         )
@@ -663,17 +311,25 @@ def update_vae(
             and len(normalize_sequence(sequence)) <= config.max_length
         )
     )
-    if not elites:
-        raise ValueError("No valid Pareto elite sequence was supplied for VAE update.")
-    independent_replay = [sequence for sequence in replay if sequence not in set(elites)]
+    if not generated:
+        raise ValueError("No valid generated sequence was supplied for VAE update.")
+    independent_replay = [
+        sequence for sequence in replay if sequence not in set(generated)
+    ]
     if len(independent_replay) < 2:
-        raise ValueError("At least two replay sequences disjoint from elites are required.")
+        raise ValueError(
+            "At least two replay sequences disjoint from generated candidates "
+            "are required."
+        )
 
     rng = np.random.default_rng(config.seed)
-    total = max(config.min_training_size, math.ceil(len(elites) / config.elite_fraction))
+    total = max(
+        config.min_training_size,
+        math.ceil(len(generated) / config.generated_fraction),
+    )
     validation_count = max(1, int(round(total * config.validation_fraction)))
     if len(independent_replay) <= validation_count:
-        raise ValueError("The UniRef replay pool is too small for validation.")
+        raise ValueError("The short-peptide replay pool is too small for validation.")
     order = rng.permutation(len(independent_replay))
     validation_sequences = [
         independent_replay[int(index)] for index in order[:validation_count]
@@ -681,14 +337,17 @@ def update_vae(
     replay_pool = [
         independent_replay[int(index)] for index in order[validation_count:]
     ]
-    elite_count = max(1, min(total - 1, int(round(total * config.elite_fraction))))
-    replay_count = total - elite_count
+    generated_count = max(
+        1,
+        min(total - 1, int(round(total * config.generated_fraction))),
+    )
+    replay_count = total - generated_count
     training_sequences = [
-        *_balanced_elite_sample(elites, elite_count, rng),
+        *_balanced_generated_sample(generated, generated_count, rng),
         *rng.choice(replay_pool, size=replay_count, replace=True).tolist(),
     ]
     property_mask = np.asarray(
-        [True] * elite_count + [False] * replay_count,
+        [True] * generated_count + [False] * replay_count,
         dtype=bool,
     )
     permutation = rng.permutation(total)
@@ -804,7 +463,7 @@ def update_vae(
     elif kl / max(latent_dim, 1) < config.min_kl_per_dimension:
         reasons.append("latent_kl_below_minimum")
     length_pool = np.asarray(
-        [len(sequence) for sequence in [*elites, *replay]],
+        [len(sequence) for sequence in [*generated, *replay]],
         dtype=np.int32,
     )
     generation = _generation_metrics(
@@ -814,7 +473,7 @@ def update_vae(
         sample_count=config.diagnostic_samples,
         temperature=config.temperature,
         seed=config.seed,
-        elites=elites,
+        reference_sequences=generated,
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     output_encoder = output_dir / "encoder.keras"
@@ -825,9 +484,9 @@ def update_vae(
         "accepted": not reasons,
         "training_examples": total,
         "validation_examples": len(validation_sequences),
-        "unique_elites": len(elites),
-        "elite_training_fraction": elite_count / total,
-        "uniref_replay_training_fraction": replay_count / total,
+        "unique_generated_candidates": len(generated),
+        "generated_training_fraction": generated_count / total,
+        "short_peptide_replay_training_fraction": replay_count / total,
         "epochs_completed": len(history),
         "updated_reconstruction_loss": reconstruction,
         "updated_kl_loss": kl,
@@ -843,8 +502,8 @@ def update_vae(
             "reconstruction + beta * KL + property_loss_weight * "
             "smooth_Tchebycheff(robust_saturated_MIC, robust_saturated_HC50)"
         ),
-        "property_loss_scope": "Pareto elite examples only",
-        "uniref_replay_scope": "reconstruction and KL only",
+        "property_loss_scope": "selected generated candidates only",
+        "short_peptide_replay_scope": "reconstruction and KL only",
         "model_adoption": "no old/new performance comparison; numerical and KL checks only",
         "metrics": metrics,
         "reasons": reasons,
@@ -868,17 +527,9 @@ def update_vae(
 
 
 __all__ = [
-    "EliteSelectionConfig",
-    "EliteSelectionDecision",
     "VAEUpdateConfig",
     "VAEUpdateResult",
-    "elite_candidate_mask",
-    "elite_quality_mask",
-    "mic_uncertainty_quality_mask",
-    "ood_quality_mask",
-    "sample_uniref_replay",
-    "select_elite_sequences",
+    "sample_replay_sequences",
     "sequence_set_metrics",
-    "summarize_proposal_quality",
     "update_vae",
 ]

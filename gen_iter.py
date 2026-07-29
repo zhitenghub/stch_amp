@@ -1,4 +1,4 @@
-"""Iterative Transformer-VAE generation with two-objective NSGA-II."""
+"""Iterative short-peptide generation with latent Tchebycheff guidance."""
 
 from __future__ import annotations
 
@@ -6,45 +6,29 @@ import argparse
 import csv
 import json
 import math
-from dataclasses import asdict, dataclass, fields, is_dataclass, replace
+from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from .config_io import load_config, resolve_path
-from .nsga2.candidate_evaluator import CandidateEvaluator, EvaluationBatch
-from .nsga2.iteration_progress import (
-    CandidateArchive,
-    IterationStopConfig,
-    assess_iteration_stop,
-    can_update_vae,
-    empty_candidate_archive,
-    relative_archive_hypervolume_gain,
+from .generation.candidate_evaluator import EvaluationBatch
+from .generation.candidate_quality import (
+    CandidateQualityConfig,
+    mic_uncertainty_quality_mask,
+    ood_quality_mask,
+    property_quality_mask,
+    summarize_proposal_quality,
 )
-from .nsga2.nsga2_search import NSGA2Config, NSGA2Result, run_nsga2
+from .generation.candidate_selection import CandidateArchive
 from .predictors.property_model import (
     DifferentiablePropertyPredictor,
     RobustObjectiveConfig,
 )
-from .reproducibility import set_global_determinism
 from .sequence.fasta_utils import encode_sequences, write_fasta
-from .sequence.similarity_groups import kmer_jaccard_groups
-from .sequence.sequence_constraints import ConstraintConfig
 from .vae.decoder_utils import sample_decoder
 from .vae.tchebycheff import TchebycheffConfig, optimize_latents
-from .vae.vae_update import (
-    EliteSelectionConfig,
-    VAEUpdateConfig,
-    elite_candidate_mask,
-    elite_quality_mask,
-    mic_uncertainty_quality_mask,
-    ood_quality_mask,
-    sample_uniref_replay,
-    select_elite_sequences,
-    summarize_proposal_quality,
-    update_vae,
-)
 
 
 def _known_kwargs(cls: type, values: Mapping[str, Any]) -> dict[str, Any]:
@@ -114,9 +98,6 @@ def _write_candidate_csv(
     objectives: np.ndarray,
     violations: np.ndarray,
     records: Sequence[Mapping[str, Any]],
-    *,
-    ranks: np.ndarray | None = None,
-    crowding: np.ndarray | None = None,
 ) -> None:
     values = np.asarray(objectives, dtype=np.float64)
     if values.shape != (len(sequences), 2):
@@ -133,10 +114,6 @@ def _write_candidate_csv(
                 "feasible": bool(violations[index] <= 1e-12),
             }
         )
-        if ranks is not None:
-            row["pareto_rank"] = int(ranks[index])
-        if crowding is not None:
-            row["crowding_distance"] = float(crowding[index])
         rows.append(row)
     path.parent.mkdir(parents=True, exist_ok=True)
     if not rows:
@@ -159,17 +136,33 @@ def _write_candidate_csv(
 def _write_scored_batch(
     path: Path,
     batch: EvaluationBatch,
-    elite_config: EliteSelectionConfig,
+    quality_config: CandidateQualityConfig,
 ) -> dict[str, object]:
-    property_mask = elite_quality_mask(
-        batch.objectives,
-        elite_config,
-        records=batch.records,
-    )
-    uncertainty_mask = mic_uncertainty_quality_mask(batch.records, elite_config)
-    support_mask = ood_quality_mask(batch.records, elite_config)
-    elite_mask = (
-        np.asarray(batch.feasible, dtype=bool)
+    feasible_mask = np.asarray(batch.feasible, dtype=bool)
+    property_mask = np.zeros(len(batch.sequences), dtype=bool)
+    uncertainty_mask = np.zeros(len(batch.sequences), dtype=bool)
+    support_mask = np.zeros(len(batch.sequences), dtype=bool)
+    if np.any(feasible_mask):
+        feasible_records = tuple(
+            record
+            for index, record in enumerate(batch.records)
+            if feasible_mask[index]
+        )
+        property_mask[feasible_mask] = property_quality_mask(
+            batch.objectives[feasible_mask],
+            quality_config,
+            records=feasible_records,
+        )
+        uncertainty_mask[feasible_mask] = mic_uncertainty_quality_mask(
+            feasible_records,
+            quality_config,
+        )
+        support_mask[feasible_mask] = ood_quality_mask(
+            feasible_records,
+            quality_config,
+        )
+    quality_mask = (
+        feasible_mask
         & property_mask
         & uncertainty_mask
         & support_mask
@@ -180,7 +173,7 @@ def _write_scored_batch(
         annotated["target_property_rule_met"] = bool(property_mask[index])
         annotated["mic_uncertainty_rule_met"] = bool(uncertainty_mask[index])
         annotated["support_region_rule_met"] = bool(support_mask[index])
-        annotated["target_quality_candidate"] = bool(elite_mask[index])
+        annotated["target_quality_candidate"] = bool(quality_mask[index])
         records.append(annotated)
     _write_candidate_csv(
         path,
@@ -193,7 +186,7 @@ def _write_scored_batch(
         summarize_proposal_quality(
             batch.objectives,
             batch.feasible,
-            elite_config,
+            quality_config,
             records=batch.records,
         )
     )
@@ -207,16 +200,16 @@ def _write_scored_batch(
             "unique_fraction": unique_count / max(len(batch.sequences), 1),
             "target_quality_definition": {
                 "max_robust_broad_log10_mic": (
-                    elite_config.max_robust_broad_log10_mic
+                    quality_config.max_robust_broad_log10_mic
                 ),
                 "max_broad_log10_mic_uncertainty": (
-                    elite_config.max_broad_log10_mic_uncertainty
+                    quality_config.max_broad_log10_mic_uncertainty
                 ),
-                "min_robust_hc50_um": elite_config.min_robust_hc50_um,
-                "max_mic_ood_penalty": elite_config.max_mic_ood_penalty,
-                "max_hc50_ood_penalty": elite_config.max_hc50_ood_penalty,
-                "near_log10_mic_margin": elite_config.near_log10_mic_margin,
-                "near_log10_hc50_margin": elite_config.near_log10_hc50_margin,
+                "min_robust_hc50_um": quality_config.min_robust_hc50_um,
+                "max_mic_ood_penalty": quality_config.max_mic_ood_penalty,
+                "max_hc50_ood_penalty": quality_config.max_hc50_ood_penalty,
+                "near_log10_mic_margin": quality_config.near_log10_mic_margin,
+                "near_log10_hc50_margin": quality_config.near_log10_hc50_margin,
             },
             "objective_median": (
                 [float(value) for value in np.median(batch.objectives, axis=0)]
@@ -255,6 +248,7 @@ class VAEPopulationResult:
     latent_history: tuple[dict[str, object], ...]
     sampled_latents: np.ndarray
     latent_origin_ids: tuple[str, ...]
+    preference_indices: np.ndarray
 
     def __post_init__(self) -> None:
         latents = np.asarray(self.sampled_latents, dtype=np.float32).copy()
@@ -262,10 +256,18 @@ class VAEPopulationResult:
             raise ValueError("sampled_latents must align with generated sequences.")
         if len(self.latent_origin_ids) != len(self.sequences):
             raise ValueError("latent_origin_ids must align with generated sequences.")
+        preference_indices = np.asarray(
+            self.preference_indices,
+            dtype=np.int32,
+        ).copy()
+        if preference_indices.shape != (len(self.sequences),):
+            raise ValueError("preference_indices must align with generated sequences.")
         if not np.all(np.isfinite(latents)):
             raise ValueError("sampled_latents contain a non-finite value.")
         latents.setflags(write=False)
+        preference_indices.setflags(write=False)
         object.__setattr__(self, "sampled_latents", latents)
+        object.__setattr__(self, "preference_indices", preference_indices)
 
 
 def _generate_vae_population_result(
@@ -286,26 +288,39 @@ def _generate_vae_population_result(
     local_scale: float = 0.35,
     max_batches: int = 12,
     seed: int = 2025,
+    preference_offset: int = 0,
+    loaded_encoder: object | None = None,
+    loaded_decoder: object | None = None,
 ) -> VAEPopulationResult:
     if not 0.0 <= local_fraction <= 1.0:
         raise ValueError("local_fraction must be in [0, 1].")
     if not np.isfinite(local_scale) or local_scale < 0.0:
         raise ValueError("local_scale must be finite and non-negative.")
-    encoder, decoder = _load_vae_models(
-        encoder_path,
-        decoder_path,
-        latent_dim=latent_dim,
-        max_length=max_length,
-    )
+    if loaded_decoder is None:
+        encoder, decoder = _load_vae_models(
+            encoder_path,
+            decoder_path,
+            latent_dim=latent_dim,
+            max_length=max_length,
+        )
+    else:
+        encoder = loaded_encoder
+        decoder = loaded_decoder
+        if int(decoder.input_shape[-1]) != latent_dim:
+            raise ValueError("VAE Decoder latent width does not match vae.latent_dim.")
+        if int(decoder.output_shape[1]) < max_length:
+            raise ValueError("Requested sequence length exceeds Decoder output length.")
+        if latent_center_sequences and encoder is None:
+            raise ValueError("A loaded Encoder is required for centred sampling.")
     rng = np.random.default_rng(seed)
     target_count = max(population_size, population_size * oversample_factor)
-    unique: dict[str, tuple[np.ndarray, str]] = {}
+    unique: dict[str, tuple[np.ndarray, str, int]] = {}
     center_mean: np.ndarray | None = None
     center_std: np.ndarray | None = None
     center_origins: tuple[str, ...] = ()
     if latent_center_sequences:
         if encoder is None:
-            raise ValueError("encoder_path is required for elite-centred sampling.")
+            raise ValueError("encoder_path is required for candidate-centred sampling.")
         tokens = encode_sequences(
             list(latent_center_sequences),
             max_length=int(encoder.input_shape[1]),
@@ -316,7 +331,7 @@ def _generate_vae_population_result(
         center_origins = (
             tuple(str(value) for value in latent_center_origin_ids)
             if latent_center_origin_ids
-            else tuple(f"elite:{index}" for index in range(len(center_mean)))
+            else tuple(f"candidate:{index}" for index in range(len(center_mean)))
         )
         if len(center_origins) != len(center_mean):
             raise ValueError("latent_center_origin_ids must align with centres.")
@@ -325,6 +340,7 @@ def _generate_vae_population_result(
 
     batch_summaries: list[dict[str, object]] = []
     history: list[dict[str, object]] = []
+    decoded_count = 0
     batch_size = target_count
     for batch_index in range(max_batches):
         local_count = (
@@ -337,7 +353,7 @@ def _generate_vae_population_result(
         origins: list[str] = []
         if local_count:
             if center_std is None:
-                raise RuntimeError("Elite latent centres are incomplete.")
+                raise RuntimeError("Candidate latent centres are incomplete.")
             selected = rng.integers(0, len(center_mean), size=local_count)
             noise = rng.normal(size=(local_count, latent_dim)).astype(np.float32)
             parts.append(
@@ -362,6 +378,12 @@ def _generate_vae_population_result(
             size=len(latents),
             dtype=np.int32,
         )
+        batch_preference_offset = (
+            int(preference_offset) + batch_index * len(latents)
+        )
+        preference_indices = (
+            np.arange(len(latents), dtype=np.int32) + batch_preference_offset
+        ) % len(guidance_config.preference_vectors)
         if guidance_config.enabled:
             if property_predictor is None:
                 raise ValueError("Enabled latent guidance requires a property predictor.")
@@ -371,7 +393,7 @@ def _generate_vae_population_result(
                 latents,
                 lengths,
                 guidance_config,
-                preference_offset=batch_index * len(latents),
+                preference_offset=batch_preference_offset,
             )
             latents = guidance.latents
             batch_summaries.append(
@@ -397,9 +419,17 @@ def _generate_vae_population_result(
         )
         if len(sequences) != len(latents):
             raise RuntimeError("Decoder returned a misaligned sequence batch.")
+        decoded_count += len(sequences)
         for row, sequence in enumerate(sequences):
             if sequence:
-                unique.setdefault(sequence, (latents[row].copy(), origins[row]))
+                unique.setdefault(
+                    sequence,
+                    (
+                        latents[row].copy(),
+                        origins[row],
+                        int(preference_indices[row]),
+                    ),
+                )
         if len(unique) >= target_count:
             break
     if not unique:
@@ -409,6 +439,10 @@ def _generate_vae_population_result(
         [unique[sequence][0] for sequence in selected_sequences]
     )
     selected_origins = tuple(unique[sequence][1] for sequence in selected_sequences)
+    selected_preferences = np.asarray(
+        [unique[sequence][2] for sequence in selected_sequences],
+        dtype=np.int32,
+    )
     applied = sum(bool(item["applied"]) for item in batch_summaries)
     summary: dict[str, object] = {
         "enabled": guidance_config.enabled,
@@ -418,6 +452,8 @@ def _generate_vae_population_result(
         "steps": guidance_config.steps,
         "preference_vectors": guidance_config.preference_vectors,
         "ideal_point": guidance_config.ideal_point,
+        "decoded_count": decoded_count,
+        "unique_decoded_count": len(unique),
         "batches": batch_summaries,
     }
     return VAEPopulationResult(
@@ -426,6 +462,7 @@ def _generate_vae_population_result(
         tuple(history),
         selected_latents,
         selected_origins,
+        selected_preferences,
     )
 
 
@@ -485,6 +522,7 @@ def generate_directional_vae_population(
     local_scale: float = 0.35,
     max_batches: int = 12,
     seed: int = 2025,
+    preference_offset: int = 0,
 ) -> VAEPopulationResult:
     return _generate_vae_population_result(
         decoder_path,
@@ -503,6 +541,7 @@ def generate_directional_vae_population(
         local_scale=local_scale,
         max_batches=max_batches,
         seed=seed,
+        preference_offset=preference_offset,
     )
 
 
@@ -544,82 +583,26 @@ def generate_fixed_vae_samples(
     return sequences
 
 
-def _save_nsga_result(cycle_dir: Path, result: NSGA2Result) -> None:
-    _write_candidate_csv(
-        cycle_dir / "generation_000.csv",
-        result.initial_population,
-        result.initial_objectives,
-        result.initial_constraint_violation,
-        result.initial_records,
-    )
-    _write_candidate_csv(
-        cycle_dir / "final_population.csv",
-        result.population,
-        result.objectives,
-        result.constraint_violation,
-        result.records,
-        ranks=result.ranks,
-        crowding=result.crowding_distance,
-    )
-    _write_candidate_csv(
-        cycle_dir / "pareto_candidates.csv",
-        result.pareto_sequences,
-        result.pareto_objectives,
-        np.zeros(len(result.pareto_sequences), dtype=np.float64),
-        result.pareto_records,
-    )
-    write_fasta(
-        (
-            (f"pareto_{index + 1:04d}", sequence)
-            for index, sequence in enumerate(result.pareto_sequences)
-        ),
-        cycle_dir / "pareto_candidates.fasta",
-    )
-    _write_json(cycle_dir / "generation_history.json", result.history)
-
-
-def _merge_elites(
-    archive: CandidateArchive,
-    result: NSGA2Result,
-    config: EliteSelectionConfig,
-) -> CandidateArchive:
-    mask = elite_candidate_mask(
-        result.pareto_objectives,
-        result.pareto_records,
-        config,
-    )
-    return archive.merge(
-        tuple(
-            sequence
-            for index, sequence in enumerate(result.pareto_sequences)
-            if mask[index]
-        ),
-        result.pareto_objectives[mask],
-        tuple(
-            record
-            for index, record in enumerate(result.pareto_records)
-            if mask[index]
-        ),
-    )
-
-
 def _write_final_candidates(output_dir: Path, archive: CandidateArchive) -> None:
+    sequences, objectives, source_records, preferences, scores = archive.arrays()
     records: list[dict[str, object]] = []
-    for record in archive.records:
+    for index, record in enumerate(source_records):
         annotated = dict(record)
-        annotated["final_pareto_elite"] = True
+        annotated["selected_for_final_archive"] = True
+        annotated["tchebycheff_preference_index"] = int(preferences[index])
+        annotated["tchebycheff_score"] = float(scores[index])
         records.append(annotated)
     _write_candidate_csv(
         output_dir / "final_candidates.csv",
-        archive.sequences,
-        archive.objectives,
-        np.zeros(len(archive.sequences), dtype=np.float64),
+        sequences,
+        objectives,
+        np.zeros(len(sequences), dtype=np.float64),
         records,
     )
     write_fasta(
         (
             (f"final_{index + 1:05d}", sequence)
-            for index, sequence in enumerate(archive.sequences)
+            for index, sequence in enumerate(sequences)
         ),
         output_dir / "final_candidates.fasta",
     )
@@ -740,7 +723,7 @@ def _write_independent_audit(
     summary: dict[str, object] = {
         "candidate_count": len(sequences),
         "role": (
-            "CNN audit only; excluded from latent guidance, NSGA-II and VAE update"
+            "CNN audit only; excluded from latent guidance and VAE update"
         ),
         "target_comparison": (
             "primary pessimistic estimate versus audit point estimate"
@@ -788,508 +771,21 @@ def _write_guidance_history(
 
 
 def run_pipeline(config_path: str | Path) -> dict[str, object]:
-    config, base_dir = load_config(config_path)
-    pipeline_config = config["pipeline"]
-    predictor_config = config["predictor"]
-    robust_objective_config = RobustObjectiveConfig(
-        **_known_kwargs(
-            RobustObjectiveConfig,
-            predictor_config.get("robust_objectives", {}),
-        )
-    )
-    if "outer_cycles" in pipeline_config:
-        raise ValueError(
-            "pipeline.outer_cycles is obsolete; use the top-level stopping section."
-        )
-    vae_config = config["vae"]
-    constraint_config = ConstraintConfig(
-        **_known_kwargs(ConstraintConfig, config.get("constraints", {}))
-    )
-    nsga_values = dict(config["nsga2"])
-    generations = int(nsga_values.get("generations", 10))
-    if generations != 10 and not bool(
-        pipeline_config.get("allow_nonstandard_generations", False)
-    ):
-        raise ValueError("The formal pipeline requires exactly 10 NSGA-II generations.")
-    nsga_values["generations"] = generations
-    nsga_values["constraints"] = constraint_config
-    nsga_config = NSGA2Config(**_known_kwargs(NSGA2Config, nsga_values))
-    stopping_config = IterationStopConfig(
-        **_known_kwargs(IterationStopConfig, config.get("stopping", {}))
-    )
-    elite_values = dict(config.get("elite_selection", {}))
-    elite_values.setdefault(
-        "max_robust_broad_log10_mic",
-        math.log10(robust_objective_config.mic_target_um),
-    )
-    elite_values.setdefault(
-        "min_robust_hc50_um",
-        robust_objective_config.hc50_target_um,
-    )
-    elite_config = EliteSelectionConfig(
-        **_known_kwargs(EliteSelectionConfig, elite_values)
-    )
-    update_config = VAEUpdateConfig(
-        **_known_kwargs(VAEUpdateConfig, config.get("vae_update", {}))
-    )
-    guidance_config = TchebycheffConfig(
-        **_known_kwargs(TchebycheffConfig, config.get("tchebycheff", {}))
-    )
-    try:
-        import tensorflow as tf
-    except ModuleNotFoundError as exc:  # pragma: no cover
-        raise ModuleNotFoundError("TensorFlow is required for generation.") from exc
-    set_global_determinism(nsga_config.seed, tf)
+    """Run the current Tchebycheff-guided short-peptide pipeline."""
 
-    output_dir = resolve_path(base_dir, pipeline_config["output_dir"])
-    intermediate_dir = resolve_path(base_dir, pipeline_config["intermediate_dir"])
-    if output_dir == intermediate_dir:
-        raise ValueError("pipeline output and intermediate directories must differ.")
-    cycles_dir = intermediate_dir / "cycles"
-    if output_dir.exists() and any(output_dir.iterdir()):
-        raise FileExistsError(f"Output directory is not empty: {output_dir}")
-    if cycles_dir.exists() and any(cycles_dir.iterdir()):
-        raise FileExistsError(f"Cycle directory is not empty: {cycles_dir}")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    intermediate_dir.mkdir(parents=True, exist_ok=True)
-    _write_json(intermediate_dir / "resolved_config.json", config)
+    from .generation.pipeline import run_pipeline as run_generation_pipeline
 
-    property_predictor = DifferentiablePropertyPredictor(
-        mic_model_paths=[
-            resolve_path(base_dir, path)
-            for path in predictor_config["mic_model_paths"]
-        ],
-        mic_metadata_path=resolve_path(
-            base_dir,
-            predictor_config["mic_metadata_path"],
-        ),
-        hc50_model_paths=[
-            resolve_path(base_dir, path)
-            for path in predictor_config["hc50_model_paths"]
-        ],
-        hc50_metadata_path=resolve_path(
-            base_dir,
-            predictor_config["hc50_metadata_path"],
-        ),
-        support_path=resolve_path(
-            base_dir,
-            predictor_config["support_path"],
-        ),
-        objective_config=robust_objective_config,
-    )
-    audit_config = predictor_config["audit"]
-    audit_predictor = DifferentiablePropertyPredictor(
-        mic_model_paths=[
-            resolve_path(base_dir, audit_config["mic_model_path"])
-        ],
-        mic_metadata_path=resolve_path(
-            base_dir,
-            predictor_config["mic_metadata_path"],
-        ),
-        hc50_model_paths=[
-            resolve_path(base_dir, audit_config["hc50_model_path"])
-        ],
-        hc50_metadata_path=resolve_path(
-            base_dir,
-            predictor_config["hc50_metadata_path"],
-        ),
-        objective_config=replace(
-            robust_objective_config,
-            uncertainty_weight=0.0,
-            ood_penalty_weight=0.0,
-        ),
-    )
-    evaluator = CandidateEvaluator(
-        property_predictor=property_predictor,
-        constraint_config=constraint_config,
-        cache_path=resolve_path(base_dir, pipeline_config["prediction_cache"]),
-        cache_namespace=str(
-            pipeline_config.get("cache_namespace", "two-objective-model-v1")
-        ),
-    )
-    current_encoder = resolve_path(base_dir, vae_config["encoder_path"])
-    current_decoder = resolve_path(base_dir, vae_config["decoder_path"])
-    uniref_path = resolve_path(base_dir, vae_config["uniref_csv"])
-    replay_pool: list[str] | None = None
-    archive = empty_candidate_archive()
-    cycle_summaries: list[dict[str, object]] = []
-    latent_centres: tuple[str, ...] = ()
-    latent_centre_origins: tuple[str, ...] = ()
-    previous_monitor_fraction: float | None = None
-    stagnant_count = 0
-    update_ever_succeeded = False
-    stop_reason: str | None = None
-    try:
-        cycles: Sequence[int] = range(stopping_config.max_cycles)
-        if bool(pipeline_config.get("show_progress", True)):
-            from tqdm.auto import tqdm
-
-            cycles = tqdm(
-                cycles,
-                total=stopping_config.max_cycles,
-                desc="Outer VAE cycles",
-                unit="cycle",
-            )
-        for cycle in cycles:
-            updated_vae_has_been_evaluated = update_ever_succeeded
-            cycle_dir = cycles_dir / f"cycle_{cycle:03d}"
-            cycle_dir.mkdir(parents=True, exist_ok=True)
-            seed = int(nsga_config.seed + cycle * 10_000)
-
-            fixed_sequences = generate_fixed_vae_samples(
-                current_decoder,
-                latent_dim=int(vae_config["latent_dim"]),
-                sample_count=stopping_config.monitor_sample_count,
-                min_length=constraint_config.min_length,
-                max_length=constraint_config.max_length,
-                temperature=float(vae_config.get("temperature", 0.85)),
-                seed=stopping_config.monitor_seed,
-            )
-            write_fasta(
-                (
-                    (f"fixed_{index + 1:05d}", sequence)
-                    for index, sequence in enumerate(fixed_sequences)
-                ),
-                cycle_dir / "vae_fixed_samples.fasta",
-            )
-            fixed_batch = evaluator.evaluate(fixed_sequences)
-            fixed_metrics = _write_scored_batch(
-                cycle_dir / "vae_fixed_scores.csv",
-                fixed_batch,
-                elite_config,
-            )
-            fixed_metrics.update(
-                {
-                    "measurement_scope": "fixed_decoder_samples",
-                    "seed": stopping_config.monitor_seed,
-                }
-            )
-            _write_json(cycle_dir / "vae_fixed_metrics.json", fixed_metrics)
-
-            generation = generate_directional_vae_population(
-                current_decoder,
-                property_predictor=property_predictor,
-                tchebycheff_config=guidance_config,
-                encoder_path=current_encoder,
-                latent_center_sequences=latent_centres,
-                latent_center_origin_ids=latent_centre_origins,
-                latent_dim=int(vae_config["latent_dim"]),
-                population_size=nsga_config.population_size,
-                min_length=constraint_config.min_length,
-                max_length=constraint_config.max_length,
-                temperature=float(vae_config.get("temperature", 0.85)),
-                oversample_factor=int(vae_config.get("oversample_factor", 3)),
-                local_fraction=float(vae_config.get("local_fraction", 0.70)),
-                local_scale=float(vae_config.get("local_scale", 0.35)),
-                seed=seed,
-            )
-            initial = list(generation.sequences)
-            _write_json(cycle_dir / "latent_guidance.json", generation.latent_guidance)
-            _write_guidance_history(
-                cycle_dir / "latent_guidance_history.csv",
-                generation.latent_history,
-            )
-            _write_json(
-                cycle_dir / "latent_sampling.json",
-                {
-                    "mode": (
-                        "elite_centred_plus_global"
-                        if latent_centres
-                        else "global_standard_normal"
-                    ),
-                    "elite_centres": len(latent_centres),
-                    "local_fraction": (
-                        float(vae_config.get("local_fraction", 0.70))
-                        if latent_centres
-                        else 0.0
-                    ),
-                    "local_scale": float(vae_config.get("local_scale", 0.35)),
-                    "tchebycheff_applied": bool(
-                        generation.latent_guidance["applied"]
-                    ),
-                },
-            )
-            write_fasta(
-                (
-                    (f"vae_proposal_{index + 1:05d}", sequence)
-                    for index, sequence in enumerate(initial)
-                ),
-                cycle_dir / "vae_proposals.fasta",
-            )
-            proposal_batch = evaluator.evaluate(initial)
-            proposal_metrics = _write_scored_batch(
-                cycle_dir / "vae_proposals_scored.csv",
-                proposal_batch,
-                elite_config,
-            )
-            proposal_metrics.update(
-                {
-                    "measurement_scope": "unique_vae_proposals_before_nsga2",
-                    "tchebycheff_applied": bool(
-                        generation.latent_guidance["applied"]
-                    ),
-                }
-            )
-            _write_json(cycle_dir / "vae_proposal_metrics.json", proposal_metrics)
-
-            cycle_nsga_config = NSGA2Config(
-                **{
-                    **asdict(nsga_config),
-                    "seed": seed,
-                    "constraints": constraint_config,
-                }
-            )
-            result = run_nsga2(initial, evaluator, cycle_nsga_config)
-            if result.generations_completed != generations:
-                raise RuntimeError("NSGA-II did not complete configured generations.")
-            _save_nsga_result(cycle_dir, result)
-            audit_summary = _write_independent_audit(
-                cycle_dir / "pareto_audit.csv",
-                result.pareto_sequences,
-                result.pareto_objectives,
-                result.pareto_records,
-                audit_predictor,
-                robust_objective_config,
-            )
-
-            previous_archive = archive
-            archive = _merge_elites(previous_archive, result, elite_config)
-            archive_gain = relative_archive_hypervolume_gain(
-                previous_archive,
-                archive,
-            )
-            feasible_initial = (
-                result.initial_constraint_violation <= nsga_config.constraint_tolerance
-            )
-            if not len(result.pareto_sequences) or not np.any(feasible_initial):
-                elite_selection: dict[str, object] = {
-                    "accepted": False,
-                    "reasons": ["empty_pareto_or_no_feasible_initial_population"],
-                    "metrics": {"pareto_size": len(result.pareto_sequences)},
-                    "elite_indices": [],
-                }
-            else:
-                decision = select_elite_sequences(
-                    result.initial_objectives[feasible_initial],
-                    result.pareto_objectives,
-                    result.pareto_sequences,
-                    pareto_records=result.pareto_records,
-                    config=elite_config,
-                )
-                elite_selection = _jsonable(decision)
-            _write_json(cycle_dir / "elite_selection.json", elite_selection)
-            elite_indices = tuple(
-                int(index) for index in elite_selection["elite_indices"]
-            )
-            elites = tuple(result.pareto_sequences[index] for index in elite_indices)
-            write_fasta(
-                (
-                    (f"elite_{index + 1:04d}", sequence)
-                    for index, sequence in enumerate(elites)
-                ),
-                cycle_dir / "vae_update_elites.fasta",
-            )
-
-            completed_cycles = cycle + 1
-            update_allowed = can_update_vae(completed_cycles, stopping_config)
-            stop_before_update = assess_iteration_stop(
-                completed_cycles=completed_cycles,
-                previous_monitor_target_fraction=previous_monitor_fraction,
-                current_monitor_target_fraction=float(
-                    fixed_metrics["target_quality_fraction"]
-                ),
-                archive_hypervolume_gain=archive_gain,
-                final_candidate_count=len(archive.sequences),
-                vae_updated=False,
-                updated_vae_has_been_evaluated=updated_vae_has_been_evaluated,
-                previous_stagnant_count=stagnant_count,
-                config=stopping_config,
-            )
-            base_update_requested = bool(
-                elite_selection["accepted"]
-                and pipeline_config.get("update_vae", True)
-            )
-            update_requested = bool(
-                base_update_requested and not stop_before_update.should_stop
-            )
-            vae_updated = False
-            update_result: dict[str, object] | None = None
-            if update_requested and update_allowed:
-                if replay_pool is None:
-                    replay_pool = sample_uniref_replay(
-                        uniref_path,
-                        int(vae_config.get("replay_pool_size", 4096)),
-                        sequence_column=str(
-                            vae_config.get("sequence_column", "sequence")
-                        ),
-                        max_length=update_config.max_length,
-                        seed=update_config.seed,
-                    )
-                candidate = update_vae(
-                    current_encoder,
-                    current_decoder,
-                    elites,
-                    replay_pool,
-                    property_predictor,
-                    cycle_dir / "vae_candidate",
-                    config=update_config,
-                    guidance_config=guidance_config,
-                )
-                update_result = _jsonable(candidate)
-                update_result["adopted_for_next_cycle"] = bool(candidate.accepted)
-                _write_json(cycle_dir / "vae_update_result.json", update_result)
-                if candidate.accepted:
-                    current_encoder = Path(candidate.encoder_path)
-                    current_decoder = Path(candidate.decoder_path)
-                    latent_centres = elites
-                    groups = kmer_jaccard_groups(
-                        elites,
-                        kmer_size=3,
-                        jaccard_threshold=0.5,
-                    )
-                    latent_centre_origins = tuple(
-                        f"elite_similarity_group:{int(group)}"
-                        for group in groups.labels
-                    )
-                    vae_updated = True
-                    update_ever_succeeded = True
-            elif base_update_requested:
-                reason = (
-                    "iteration_stopping_before_next_cycle"
-                    if stop_before_update.should_stop
-                    else "no_later_cycle_available_to_use_updated_vae"
-                )
-                update_result = {
-                    "accepted": False,
-                    "adopted_for_next_cycle": False,
-                    "skipped": True,
-                    "reasons": [reason],
-                }
-                _write_json(cycle_dir / "vae_update_result.json", update_result)
-
-            stop = assess_iteration_stop(
-                completed_cycles=completed_cycles,
-                previous_monitor_target_fraction=previous_monitor_fraction,
-                current_monitor_target_fraction=float(
-                    fixed_metrics["target_quality_fraction"]
-                ),
-                archive_hypervolume_gain=archive_gain,
-                final_candidate_count=len(archive.sequences),
-                vae_updated=vae_updated,
-                updated_vae_has_been_evaluated=updated_vae_has_been_evaluated,
-                previous_stagnant_count=stagnant_count,
-                config=stopping_config,
-            )
-            stagnant_count = stop.stagnant_count
-            cycle_summary = {
-                "cycle": cycle,
-                "generations_completed": result.generations_completed,
-                "evaluated_unique_sequences": result.evaluation_count,
-                "vae_proposal_count": len(initial),
-                "vae_proposal_metrics": proposal_metrics,
-                "latent_guidance": generation.latent_guidance,
-                "vae_fixed_metrics": fixed_metrics,
-                "pareto_size": len(result.pareto_sequences),
-                "independent_audit": audit_summary,
-                "cross_cycle_final_candidate_count": len(archive.sequences),
-                "cross_cycle_archive_hypervolume_gain": archive_gain,
-                "elite_count": len(elites),
-                "elite_selection_accepted": bool(elite_selection["accepted"]),
-                "vae_update_allowed": update_allowed,
-                "vae_updated": vae_updated,
-                "active_encoder_after_cycle": str(current_encoder),
-                "active_decoder_after_cycle": str(current_decoder),
-                "latent_centres_for_next_cycle": len(latent_centres),
-                "update_result": update_result,
-                "stopping": _jsonable(stop),
-            }
-            cycle_summaries.append(cycle_summary)
-            _write_json(cycle_dir / "summary.json", cycle_summary)
-            previous_monitor_fraction = float(
-                fixed_metrics["target_quality_fraction"]
-            )
-            print(
-                f"cycle={cycle:03d} generations={result.generations_completed} "
-                f"final_candidates={len(archive.sequences)} "
-                f"vae_updated={vae_updated} stagnant={stagnant_count}"
-            )
-            if stop.should_stop:
-                stop_reason = stop.reason
-                break
-    finally:
-        evaluator.close()
-
-    _write_final_candidates(output_dir, archive)
-    final_audit = _write_independent_audit(
-        output_dir / "final_candidates_audited.csv",
-        archive.sequences,
-        archive.objectives,
-        archive.records,
-        audit_predictor,
-        robust_objective_config,
-    )
-    summary = {
-        "config": str(Path(config_path).resolve()),
-        "objective_count": 2,
-        "objectives": [
-            "F1=saturated pessimistic MIC loss + MIC support penalty",
-            "F2=saturated pessimistic HC50 loss + HC50 support penalty",
-        ],
-        "robust_objective_config": asdict(robust_objective_config),
-        "cycles_completed": len(cycle_summaries),
-        "stop_reason": stop_reason,
-        "final_candidate_count": len(archive.sequences),
-        "final_candidates_fasta": str(output_dir / "final_candidates.fasta"),
-        "final_candidates_csv": str(output_dir / "final_candidates.csv"),
-        "final_candidates_audited_csv": str(
-            output_dir / "final_candidates_audited.csv"
-        ),
-        "final_independent_audit": final_audit,
-        "cycles": cycle_summaries,
-        "final_encoder": str(current_encoder),
-        "final_decoder": str(current_decoder),
-        "property_models": {
-            "mic": [
-                str(path) for path in property_predictor.mic_model_paths
-            ],
-            "hc50": [
-                str(path) for path in property_predictor.hc50_model_paths
-            ],
-            "support": str(property_predictor.support_path),
-            "independent_audit_mic": [
-                str(path) for path in audit_predictor.mic_model_paths
-            ],
-            "independent_audit_hc50": [
-                str(path) for path in audit_predictor.hc50_model_paths
-            ],
-        },
-        "vae_model_type": "small_transformer_vae",
-        "latent_guidance": "preference-guided smooth Tchebycheff",
-        "formal_pareto_stage": "10-generation discrete sequence NSGA-II per outer cycle",
-        "predictor_frozen": True,
-        "audit_predictor_used_for_optimization": False,
-        "reproducibility": {
-            "nsga_seed": nsga_config.seed,
-            "vae_update_seed": update_config.seed,
-            "tchebycheff_seed": guidance_config.seed,
-            "fixed_monitor_seed": stopping_config.monitor_seed,
-            "tensorflow_deterministic_ops": True,
-        },
-        "evaluator_cache_key": evaluator.evaluator_key,
-        "evaluator_cache_key_payload": evaluator.cache_key_payload,
-    }
-    _write_json(output_dir / "run_summary.json", summary)
-    return summary
+    return run_generation_pipeline(config_path)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Generate AMP candidates with iterative two-objective NSGA-II."
+        description="Generate short AMP candidates with two-objective latent guidance."
     )
     parser.add_argument(
         "--config",
         default=str(
-            Path(__file__).resolve().parent / "configs" / "iterative_nsga2.json"
+            Path(__file__).resolve().parent / "configs" / "iterative_generation.json"
         ),
     )
     args = parser.parse_args()

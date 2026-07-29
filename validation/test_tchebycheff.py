@@ -25,6 +25,16 @@ def test_preference_vectors_are_normalized_and_repeated():
     assert config.ideal_point == (0.0, 0.0)
 
 
+def test_default_configuration_covers_five_tradeoff_directions():
+    assert TchebycheffConfig().preference_vectors == (
+        (0.20, 0.80),
+        (0.35, 0.65),
+        (0.50, 0.50),
+        (0.65, 0.35),
+        (0.80, 0.20),
+    )
+
+
 def test_smooth_tchebycheff_prefers_smaller_objectives():
     tf = pytest.importorskip("tensorflow")
     preferences = tf.constant([[0.5, 0.5]], dtype=tf.float32)

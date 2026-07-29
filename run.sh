@@ -5,23 +5,27 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${SCRIPT_DIR}"
 REPOSITORY_DIR="$(cd -- "${PROJECT_DIR}/.." && pwd)"
 OUTPUTS_DIR="${PROJECT_DIR}/outputs"
-VAE_CONFIG="${PROJECT_DIR}/configs/pretrain_uniref.json"
+VAE_CONFIG="${PROJECT_DIR}/configs/pretrain_vae.json"
+PROPERTY_PRETRAIN_CONFIG="${PROJECT_DIR}/configs/pretrain_properties.json"
 PROPERTY_CONFIG="${PROJECT_DIR}/configs/property_model.json"
-SMOKE_CONFIG="${PROJECT_DIR}/configs/smoke.json"
-NSGA_CONFIG="${PROJECT_DIR}/configs/iterative_nsga2.json"
+GENERATION_CONFIG="${PROJECT_DIR}/configs/iterative_generation.json"
+RAW_UNIREF="${PROJECT_DIR}/data/uniref-cropped.csv"
+RAW_AMPSPHERE="${PROJECT_DIR}/data/raw/AMPSphere_v.2021-03.faa.gz"
+AMPSPHERE_SHORT="${PROJECT_DIR}/data/pretraining/ampsphere_short.csv"
+SHORT_PEPTIDES="${PROJECT_DIR}/data/pretraining/short_peptides.csv"
+SHORT_PEPTIDES_METADATA="${PROJECT_DIR}/data/pretraining/short_peptides.json"
 
 RUN_TESTS=0
-RUN_SMOKE=0
-RUN_AUDIT=0
 DRY_RUN=0
 EXPERIMENT_NAME=""
 
 usage() {
   printf '%s\n' \
-    "Usage: $0 [--experiment NAME] [--with-tests] [--with-smoke] [--with-audit] [--dry-run]" \
+    "Usage: $0 [--experiment NAME] [--with-tests] [--dry-run]" \
     "" \
-    "Runs Transformer-VAE pretraining, MIC/HC50 predictor training and the formal" \
-    "NSGA-II workflow. Without --experiment, the next experiment_NN is selected."
+    "Prepares local 11-19 aa data, trains the VAE and MIC/HC50 models, then" \
+    "runs iterative Tchebycheff-guided generation. Without --experiment, the" \
+    "next experiment_NN is selected."
 }
 
 next_experiment_name() {
@@ -52,12 +56,6 @@ while (($#)); do
       ;;
     --with-tests)
       RUN_TESTS=1
-      ;;
-    --with-smoke)
-      RUN_SMOKE=1
-      ;;
-    --with-audit)
-      RUN_AUDIT=1
       ;;
     --dry-run)
       DRY_RUN=1
@@ -101,11 +99,61 @@ run_command() {
   fi
 }
 
+prepared_file_count() {
+  local path
+  local count=0
+  for path in \
+    "${AMPSPHERE_SHORT}" \
+    "${SHORT_PEPTIDES}" \
+    "${SHORT_PEPTIDES_METADATA}"; do
+    if [[ -f "${path}" ]]; then
+      count=$((count + 1))
+    fi
+  done
+  printf '%d' "${count}"
+}
+
+prepare_short_data() {
+  local count
+  count="$(prepared_file_count)"
+  if ((count == 3)); then
+    printf 'Prepared short-peptide data: %s\n' "${PROJECT_DIR}/data/pretraining"
+    return
+  fi
+  if ((count != 0)); then
+    printf '%s\n' \
+      'Short-peptide preparation is incomplete. Keep all three derived files' \
+      'or remove each derived file explicitly before rebuilding:' >&2
+    printf '  %s\n' \
+      "${AMPSPHERE_SHORT}" \
+      "${SHORT_PEPTIDES}" \
+      "${SHORT_PEPTIDES_METADATA}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${RAW_UNIREF}" ]]; then
+    printf 'Required UniRef input is missing: %s\n' "${RAW_UNIREF}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${RAW_AMPSPHERE}" ]]; then
+    printf 'Required AMPSphere input is missing: %s\n' "${RAW_AMPSPHERE}" >&2
+    printf '%s\n' \
+      'Download it explicitly with:' \
+      '  python -m amp_iterative_gen.prepare_data download-ampsphere' >&2
+    exit 1
+  fi
+  run_command python -m amp_iterative_gen.prepare_data build \
+    --uniref "${RAW_UNIREF}" \
+    --ampsphere "${RAW_AMPSPHERE}" \
+    --output-dir "${PROJECT_DIR}/data/pretraining" \
+    --min-length 11 \
+    --max-length 19
+}
+
 for required in \
   "${VAE_CONFIG}" \
+  "${PROPERTY_PRETRAIN_CONFIG}" \
   "${PROPERTY_CONFIG}" \
-  "${NSGA_CONFIG}" \
-  "${PROJECT_DIR}/data/uniref-cropped.csv" \
+  "${GENERATION_CONFIG}" \
   "${PROJECT_DIR}/data/EC.csv" \
   "${PROJECT_DIR}/data/EF.csv" \
   "${PROJECT_DIR}/data/ES.csv" \
@@ -119,11 +167,6 @@ for required in \
     exit 1
   fi
 done
-
-if ((RUN_SMOKE == 1)) && [[ ! -f "${SMOKE_CONFIG}" ]]; then
-  printf 'Smoke config is missing: %s\n' "${SMOKE_CONFIG}" >&2
-  exit 1
-fi
 
 if [[ "${CONDA_DEFAULT_ENV:-}" != "iter" ]]; then
   printf 'Activate the iter environment first: conda activate iter\n' >&2
@@ -156,7 +199,13 @@ if ((RUN_TESTS == 1)); then
   run_command "${PROJECT_DIR}/validation/run_tests.sh"
 fi
 
+prepare_short_data
+
 if ((DRY_RUN == 0)); then
+  if [[ "$(prepared_file_count)" != "3" ]]; then
+    printf '%s\n' 'Short-peptide data preparation did not produce all outputs.' >&2
+    exit 1
+  fi
   if [[ -d "${OUTPUT_ROOT}" ]] && [[ -n "$(find "${OUTPUT_ROOT}" -mindepth 1 -print -quit)" ]]; then
     printf 'Output directory changed during validation: %s\n' "${OUTPUT_ROOT}" >&2
     exit 1
@@ -170,48 +219,41 @@ if ((DRY_RUN == 0)); then
   conda list --json > \
     "${OUTPUT_ROOT}/intermediate/reproducibility/conda_packages.json"
   checksum_inputs=(
-    configs/pretrain_uniref.json
+    configs/pretrain_vae.json
+    configs/pretrain_properties.json
     configs/property_model.json
-    configs/iterative_nsga2.json
-    data/uniref-cropped.csv
+    configs/iterative_generation.json
+    data/pretraining/ampsphere_short.csv
+    data/pretraining/short_peptides.csv
+    data/pretraining/short_peptides.json
     data/EC.csv data/EF.csv data/ES.csv data/KP.csv data/PA.csv data/SA.csv
     external/hemopi2/Dataset/cross_val_dataset.csv
     external/hemopi2/Dataset/independent_dataset.csv
   )
-  if ((RUN_SMOKE == 1)); then
-    checksum_inputs+=(configs/smoke.json)
-  fi
   sha256sum "${checksum_inputs[@]}" > \
     "${OUTPUT_ROOT}/intermediate/reproducibility/input_checksums.sha256"
   config_snapshot_dir="${OUTPUT_ROOT}/intermediate/reproducibility/input_configs"
   mkdir -p "${config_snapshot_dir}"
-  cp "${VAE_CONFIG}" "${config_snapshot_dir}/pretrain_uniref.json"
+  cp "${VAE_CONFIG}" "${config_snapshot_dir}/pretrain_vae.json"
+  cp "${PROPERTY_PRETRAIN_CONFIG}" \
+    "${config_snapshot_dir}/pretrain_properties.json"
   cp "${PROPERTY_CONFIG}" "${config_snapshot_dir}/property_model.json"
-  cp "${NSGA_CONFIG}" "${config_snapshot_dir}/iterative_nsga2.json"
-  if ((RUN_SMOKE == 1)); then
-    cp "${SMOKE_CONFIG}" "${config_snapshot_dir}/smoke.json"
-  fi
+  cp "${GENERATION_CONFIG}" \
+    "${config_snapshot_dir}/iterative_generation.json"
   cd "${REPOSITORY_DIR}"
-fi
-
-if ((RUN_AUDIT == 1)); then
-  run_command python -m amp_iterative_gen.validation.audit_uniref \
-    "${PROJECT_DIR}/data/uniref-cropped.csv" \
-    --output "${OUTPUT_ROOT}/intermediate/data_audit/uniref_quality.json"
 fi
 
 run_command python -m amp_iterative_gen.train \
   --config "${VAE_CONFIG}"
 
+run_command python -m amp_iterative_gen.predictors.pretrain_encoder \
+  --config "${PROPERTY_PRETRAIN_CONFIG}"
+
 run_command python -m amp_iterative_gen.train_properties \
   --config "${PROPERTY_CONFIG}"
 
-if ((RUN_SMOKE == 1)); then
-  run_command "${PROJECT_DIR}/validation/run_smoke.sh" "${SMOKE_CONFIG}"
-fi
-
 run_command python -m amp_iterative_gen.gen_iter \
-  --config "${NSGA_CONFIG}"
+  --config "${GENERATION_CONFIG}"
 
 if ((DRY_RUN == 1)); then
   printf 'Dry run completed; no training command was executed.\n'

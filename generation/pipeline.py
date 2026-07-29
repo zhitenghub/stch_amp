@@ -1,0 +1,696 @@
+"""Outer-cycle orchestration for short-peptide generation."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, replace
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from ..config_io import load_config, resolve_path
+from ..gen_iter import (
+    _generate_vae_population_result,
+    _jsonable,
+    _known_kwargs,
+    _load_vae_models,
+    _write_candidate_csv,
+    _write_final_candidates,
+    _write_guidance_history,
+    _write_independent_audit,
+    _write_json,
+    _write_scored_batch,
+    generate_fixed_vae_samples,
+)
+from ..predictors.property_model import (
+    DifferentiablePropertyPredictor,
+    RobustObjectiveConfig,
+)
+from ..reproducibility import set_global_determinism
+from ..sequence.fasta_utils import write_fasta
+from ..sequence.sequence_constraints import ConstraintConfig
+from ..vae.tchebycheff import TchebycheffConfig
+from ..vae.vae_update import (
+    VAEUpdateConfig,
+    sample_replay_sequences,
+    update_vae,
+)
+from .candidate_evaluator import CandidateEvaluator
+from .candidate_quality import CandidateQualityConfig
+from .candidate_selection import (
+    CandidateArchive,
+    CandidateGenerationConfig,
+    CandidatePool,
+    CandidateSelection,
+    select_candidates,
+)
+from .progress import IterationStopConfig, assess_iteration_stop
+
+
+def _next_proposal_batch_size(
+    generated_count: int,
+    config: CandidateGenerationConfig,
+) -> int:
+    """Return the exact next batch size within one cycle's proposal budget."""
+
+    if generated_count < 0 or generated_count > config.max_proposals:
+        raise ValueError("generated_count is outside the proposal budget.")
+    return min(
+        config.proposal_batch_size,
+        config.max_proposals - generated_count,
+    )
+
+
+def _monitor_tchebycheff_score(
+    objectives: np.ndarray,
+    config: TchebycheffConfig,
+) -> float:
+    """Return one reproducible lower-is-better score for fixed VAE samples."""
+
+    values = np.asarray(objectives, dtype=np.float64)
+    if values.ndim != 2 or values.shape[1] != 2 or not len(values):
+        raise ValueError("Monitor objectives must have non-empty shape [N, 2].")
+    if not np.all(np.isfinite(values)):
+        raise ValueError("Monitor objectives contain a non-finite value.")
+    vectors = np.asarray(config.preference_vectors, dtype=np.float64)
+    preferences = vectors[np.arange(len(values)) % len(vectors)]
+    ideal = np.asarray(config.ideal_point, dtype=np.float64)
+    scaled = preferences * (values - ideal)
+    temperature = float(config.smooth_temperature)
+    normalized = scaled / temperature
+    maxima = np.max(normalized, axis=1, keepdims=True)
+    scores = temperature * (
+        maxima[:, 0]
+        + np.log(np.sum(np.exp(normalized - maxima), axis=1))
+    )
+    return float(np.mean(scores))
+
+
+def _annotate_selection(
+    selection: CandidateSelection,
+    *,
+    cycle: int,
+    preferences: Sequence[Sequence[float]],
+) -> CandidateSelection:
+    records: list[dict[str, object]] = []
+    for index, record in enumerate(selection.records):
+        preference = int(selection.preference_indices[index])
+        annotated = dict(record)
+        annotated.update(
+            {
+                "selected_for_vae_update": True,
+                "source_cycle": cycle,
+                "tchebycheff_preference_index": preference,
+                "tchebycheff_preference_weights": list(preferences[preference]),
+                "tchebycheff_score": float(selection.scores[index]),
+            }
+        )
+        records.append(annotated)
+    return CandidateSelection(
+        selection.sequences,
+        selection.objectives,
+        tuple(records),
+        selection.preference_indices,
+        selection.scores,
+        dict(selection.metrics),
+    )
+
+
+def _write_selected_candidates(
+    cycle_dir: Path,
+    selection: CandidateSelection,
+) -> None:
+    violations = np.asarray(
+        [
+            float(record.get("constraint_violation", 0.0))
+            for record in selection.records
+        ],
+        dtype=np.float64,
+    )
+    _write_candidate_csv(
+        cycle_dir / "update_candidates.csv",
+        selection.sequences,
+        selection.objectives,
+        violations,
+        selection.records,
+    )
+    write_fasta(
+        (
+            (f"update_candidate_{index + 1:05d}", sequence)
+            for index, sequence in enumerate(selection.sequences)
+        ),
+        cycle_dir / "update_candidates.fasta",
+    )
+
+
+def _build_property_predictors(
+    base_dir: Path,
+    predictor_config: Mapping[str, Any],
+    objective_config: RobustObjectiveConfig,
+) -> tuple[
+    DifferentiablePropertyPredictor,
+    DifferentiablePropertyPredictor | None,
+]:
+    primary = DifferentiablePropertyPredictor(
+        mic_model_paths=[
+            resolve_path(base_dir, path)
+            for path in predictor_config["mic_model_paths"]
+        ],
+        mic_metadata_path=resolve_path(
+            base_dir,
+            predictor_config["mic_metadata_path"],
+        ),
+        hc50_model_paths=[
+            resolve_path(base_dir, path)
+            for path in predictor_config["hc50_model_paths"]
+        ],
+        hc50_metadata_path=resolve_path(
+            base_dir,
+            predictor_config["hc50_metadata_path"],
+        ),
+        support_path=resolve_path(base_dir, predictor_config["support_path"]),
+        objective_config=objective_config,
+    )
+    audit_values = predictor_config.get("audit")
+    if not isinstance(audit_values, Mapping):
+        return primary, None
+    audit = DifferentiablePropertyPredictor(
+        mic_model_paths=[
+            resolve_path(base_dir, audit_values["mic_model_path"])
+        ],
+        mic_metadata_path=resolve_path(
+            base_dir,
+            predictor_config["mic_metadata_path"],
+        ),
+        hc50_model_paths=[
+            resolve_path(base_dir, audit_values["hc50_model_path"])
+        ],
+        hc50_metadata_path=resolve_path(
+            base_dir,
+            predictor_config["hc50_metadata_path"],
+        ),
+        objective_config=replace(
+            objective_config,
+            uncertainty_weight=0.0,
+            ood_penalty_weight=0.0,
+        ),
+    )
+    return primary, audit
+
+
+def _write_pool(
+    cycle_dir: Path,
+    pool: CandidatePool,
+) -> None:
+    sequences, objectives, records, _, _ = pool.arrays()
+    violations = np.asarray(
+        [
+            float(record.get("constraint_violation", 0.0))
+            for record in records
+        ],
+        dtype=np.float64,
+    )
+    _write_candidate_csv(
+        cycle_dir / "generated_candidates_scored.csv",
+        sequences,
+        objectives,
+        violations,
+        records,
+    )
+
+
+def _choose_latent_centres(
+    selection: CandidateSelection,
+    *,
+    cycle: int,
+    count: int,
+    seed: int,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    selected_count = min(len(selection.sequences), count)
+    if selected_count < 1:
+        return (), ()
+    rng = np.random.default_rng(seed)
+    indices = np.sort(
+        rng.choice(
+            len(selection.sequences),
+            size=selected_count,
+            replace=False,
+        )
+    )
+    sequences = tuple(
+        selection.sequences[int(index)]
+        for index in indices
+    )
+    origins = tuple(
+        f"cycle={cycle}:candidate={int(index)}"
+        for index in indices
+    )
+    return sequences, origins
+
+
+def run_pipeline(config_path: str | Path) -> dict[str, object]:
+    """Run iterative generation and periodic property-aware VAE updates."""
+
+    config, base_dir = load_config(config_path)
+    pipeline_config = config["pipeline"]
+    predictor_config = config["predictor"]
+    vae_config = config["vae"]
+    objective_config = RobustObjectiveConfig(
+        **_known_kwargs(
+            RobustObjectiveConfig,
+            predictor_config.get("robust_objectives", {}),
+        )
+    )
+    constraints = ConstraintConfig(
+        **_known_kwargs(ConstraintConfig, config.get("constraints", {}))
+    )
+    generation_config = CandidateGenerationConfig(
+        **_known_kwargs(
+            CandidateGenerationConfig,
+            config.get("generation", {}),
+        )
+    )
+    stopping_config = IterationStopConfig(
+        **_known_kwargs(IterationStopConfig, config.get("stopping", {}))
+    )
+    quality_values = dict(config.get("candidate_selection", {}))
+    quality_values.setdefault(
+        "max_robust_broad_log10_mic",
+        math.log10(objective_config.mic_target_um),
+    )
+    quality_values.setdefault(
+        "min_robust_hc50_um",
+        objective_config.hc50_target_um,
+    )
+    quality_config = CandidateQualityConfig(
+        **_known_kwargs(CandidateQualityConfig, quality_values)
+    )
+    update_config = VAEUpdateConfig(
+        **_known_kwargs(VAEUpdateConfig, config.get("vae_update", {}))
+    )
+    guidance_config = TchebycheffConfig(
+        **_known_kwargs(TchebycheffConfig, config.get("tchebycheff", {}))
+    )
+    if constraints.max_length > update_config.max_length:
+        raise ValueError("Generation lengths must fit within vae_update.max_length.")
+    try:
+        import tensorflow as tf
+    except ModuleNotFoundError as exc:  # pragma: no cover
+        raise ModuleNotFoundError("TensorFlow is required for generation.") from exc
+    set_global_determinism(generation_config.seed, tf)
+
+    output_dir = resolve_path(base_dir, pipeline_config["output_dir"])
+    intermediate_dir = resolve_path(base_dir, pipeline_config["intermediate_dir"])
+    if output_dir == intermediate_dir:
+        raise ValueError("pipeline output and intermediate directories must differ.")
+    cycles_dir = intermediate_dir / "cycles"
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise FileExistsError(f"Output directory is not empty: {output_dir}")
+    if cycles_dir.exists() and any(cycles_dir.iterdir()):
+        raise FileExistsError(f"Cycle directory is not empty: {cycles_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    intermediate_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(intermediate_dir / "resolved_config.json", config)
+
+    property_predictor, audit_predictor = _build_property_predictors(
+        base_dir,
+        predictor_config,
+        objective_config,
+    )
+    evaluator = CandidateEvaluator(
+        property_predictor=property_predictor,
+        constraint_config=constraints,
+        cache_path=resolve_path(base_dir, pipeline_config["prediction_cache"]),
+        cache_namespace=str(
+            pipeline_config.get("cache_namespace", "short-peptide-two-objective-v1")
+        ),
+    )
+    current_encoder = resolve_path(base_dir, vae_config["encoder_path"])
+    current_decoder = resolve_path(base_dir, vae_config["decoder_path"])
+    replay_path = resolve_path(base_dir, vae_config["replay_csv"])
+    replay_pool: list[str] | None = None
+    archive = CandidateArchive()
+    cycle_summaries: list[dict[str, object]] = []
+    latent_centres: tuple[str, ...] = ()
+    latent_centre_origins: tuple[str, ...] = ()
+    previous_target_fraction: float | None = None
+    previous_tchebycheff_score: float | None = None
+    previous_cycle_updated = False
+    stagnant_count = 0
+    stop_reason: str | None = None
+    try:
+        cycles: Sequence[int] = range(stopping_config.max_cycles)
+        if bool(pipeline_config.get("show_progress", True)):
+            from tqdm.auto import tqdm
+
+            cycles = tqdm(
+                cycles,
+                total=stopping_config.max_cycles,
+                desc="Outer VAE cycles",
+                unit="cycle",
+            )
+        for cycle in cycles:
+            cycle_dir = cycles_dir / f"cycle_{cycle:03d}"
+            cycle_dir.mkdir(parents=True, exist_ok=True)
+            cycle_seed = generation_config.seed + cycle * 10_000
+            loaded_encoder, loaded_decoder = _load_vae_models(
+                current_encoder,
+                current_decoder,
+                latent_dim=int(vae_config["latent_dim"]),
+                max_length=constraints.max_length,
+            )
+
+            fixed_sequences = generate_fixed_vae_samples(
+                current_decoder,
+                latent_dim=int(vae_config["latent_dim"]),
+                sample_count=stopping_config.monitor_sample_count,
+                min_length=constraints.min_length,
+                max_length=constraints.max_length,
+                temperature=float(vae_config.get("temperature", 0.85)),
+                seed=stopping_config.monitor_seed,
+            )
+            write_fasta(
+                (
+                    (f"fixed_{index + 1:05d}", sequence)
+                    for index, sequence in enumerate(fixed_sequences)
+                ),
+                cycle_dir / "vae_fixed_samples.fasta",
+            )
+            fixed_batch = evaluator.evaluate(fixed_sequences)
+            fixed_metrics = _write_scored_batch(
+                cycle_dir / "vae_fixed_scores.csv",
+                fixed_batch,
+                quality_config,
+            )
+            monitor_score = _monitor_tchebycheff_score(
+                fixed_batch.objectives,
+                guidance_config,
+            )
+            fixed_metrics.update(
+                {
+                    "measurement_scope": "fixed_decoder_samples",
+                    "seed": stopping_config.monitor_seed,
+                    "monitor_tchebycheff_score": monitor_score,
+                }
+            )
+            _write_json(cycle_dir / "vae_fixed_metrics.json", fixed_metrics)
+
+            pool = CandidatePool()
+            raw_count = 0
+            batch_index = 0
+            batch_metrics: list[dict[str, object]] = []
+            guidance_summaries: list[dict[str, object]] = []
+            guidance_history: list[dict[str, object]] = []
+            selection = select_candidates(
+                pool,
+                quality_config=quality_config,
+                generation_config=generation_config,
+                preference_count=len(guidance_config.preference_vectors),
+            )
+            while (
+                raw_count < generation_config.max_proposals
+                and len(selection.sequences) < generation_config.target_selected
+            ):
+                batch_size = _next_proposal_batch_size(
+                    raw_count,
+                    generation_config,
+                )
+                generation = _generate_vae_population_result(
+                    current_decoder,
+                    property_predictor=property_predictor,
+                    guidance_config=guidance_config,
+                    encoder_path=current_encoder,
+                    latent_center_sequences=latent_centres,
+                    latent_center_origin_ids=latent_centre_origins,
+                    latent_dim=int(vae_config["latent_dim"]),
+                    population_size=batch_size,
+                    min_length=constraints.min_length,
+                    max_length=constraints.max_length,
+                    temperature=float(vae_config.get("temperature", 0.85)),
+                    oversample_factor=1,
+                    local_fraction=float(vae_config.get("local_fraction", 0.70)),
+                    local_scale=float(vae_config.get("local_scale", 0.35)),
+                    max_batches=1,
+                    seed=cycle_seed + batch_index,
+                    preference_offset=raw_count,
+                    loaded_encoder=loaded_encoder,
+                    loaded_decoder=loaded_decoder,
+                )
+                decoded_count = int(generation.latent_guidance["decoded_count"])
+                if decoded_count != batch_size:
+                    raise RuntimeError(
+                        "Decoder batch size does not match the proposal budget."
+                    )
+                raw_count += decoded_count
+                batch = evaluator.evaluate(generation.sequences)
+                metrics = _write_scored_batch(
+                    cycle_dir
+                    / "proposal_batches"
+                    / f"batch_{batch_index:03d}.csv",
+                    batch,
+                    quality_config,
+                )
+                metrics.update(
+                    {
+                        "batch": batch_index,
+                        "requested_count": batch_size,
+                        "decoded_count": decoded_count,
+                    }
+                )
+                batch_metrics.append(metrics)
+                guidance_summaries.append(
+                    {
+                        "proposal_batch": batch_index,
+                        **generation.latent_guidance,
+                    }
+                )
+                guidance_history.extend(
+                    {**row, "batch": batch_index}
+                    for row in generation.latent_history
+                )
+                pool.add(
+                    batch.sequences,
+                    batch.objectives,
+                    batch.records,
+                    generation.preference_indices,
+                    guidance_config,
+                )
+                selection = select_candidates(
+                    pool,
+                    quality_config=quality_config,
+                    generation_config=generation_config,
+                    preference_count=len(guidance_config.preference_vectors),
+                )
+                batch_index += 1
+
+            selection = _annotate_selection(
+                selection,
+                cycle=cycle,
+                preferences=guidance_config.preference_vectors,
+            )
+            _write_selected_candidates(cycle_dir, selection)
+            _write_pool(cycle_dir, pool)
+            _write_json(cycle_dir / "latent_guidance.json", guidance_summaries)
+            _write_guidance_history(
+                cycle_dir / "latent_guidance_history.csv",
+                guidance_history,
+            )
+            collection_metrics = {
+                **selection.metrics,
+                "raw_decoded_count": raw_count,
+                "evaluated_unique_count": len(pool),
+                "batch_count": batch_index,
+                "proposal_batch_size": generation_config.proposal_batch_size,
+                "maximum_proposals": generation_config.max_proposals,
+                "stopped_after_target_reached": bool(
+                    selection.metrics["target_reached"]
+                ),
+                "standards_relaxed": False,
+                "duplicate_fill_used": False,
+                "batches": batch_metrics,
+            }
+            _write_json(cycle_dir / "candidate_collection.json", collection_metrics)
+            if audit_predictor is None:
+                audit_summary: dict[str, object] | None = None
+            else:
+                audit_summary = _write_independent_audit(
+                    cycle_dir / "update_candidates_audited.csv",
+                    selection.sequences,
+                    selection.objectives,
+                    selection.records,
+                    audit_predictor,
+                    objective_config,
+                )
+            archive.add_selection(selection)
+
+            completed_cycles = cycle + 1
+            stop = assess_iteration_stop(
+                completed_cycles=completed_cycles,
+                previous_target_fraction=previous_target_fraction,
+                current_target_fraction=float(
+                    fixed_metrics["target_quality_fraction"]
+                ),
+                previous_tchebycheff_score=previous_tchebycheff_score,
+                current_tchebycheff_score=monitor_score,
+                final_candidate_count=len(archive),
+                previous_stagnant_count=stagnant_count,
+                updated_vae_has_been_evaluated=previous_cycle_updated,
+                config=stopping_config,
+            )
+            stagnant_count = stop.stagnant_count
+            vae_updated = False
+            update_result: dict[str, object]
+            should_update = bool(
+                pipeline_config.get("update_vae", True)
+                and selection.sequences
+                and not stop.should_stop
+            )
+            if should_update:
+                if replay_pool is None:
+                    replay_pool = sample_replay_sequences(
+                        replay_path,
+                        int(vae_config.get("replay_pool_size", 4096)),
+                        sequence_column=str(
+                            vae_config.get("sequence_column", "sequence")
+                        ),
+                        max_length=update_config.max_length,
+                        seed=update_config.seed,
+                    )
+                candidate = update_vae(
+                    current_encoder,
+                    current_decoder,
+                    selection.sequences,
+                    replay_pool,
+                    property_predictor,
+                    cycle_dir / "vae_update",
+                    config=replace(
+                        update_config,
+                        seed=update_config.seed + cycle,
+                    ),
+                    guidance_config=guidance_config,
+                )
+                update_result = _jsonable(candidate)
+                update_result["adopted_for_next_cycle"] = bool(candidate.accepted)
+                if candidate.accepted:
+                    current_encoder = Path(candidate.encoder_path)
+                    current_decoder = Path(candidate.decoder_path)
+                    latent_centres, latent_centre_origins = _choose_latent_centres(
+                        selection,
+                        cycle=cycle,
+                        count=int(vae_config.get("latent_center_count", 256)),
+                        seed=cycle_seed,
+                    )
+                    vae_updated = True
+            elif selection.sequences:
+                update_result = {
+                    "accepted": False,
+                    "adopted_for_next_cycle": False,
+                    "skipped": True,
+                    "reasons": [
+                        "iteration_stopped_before_a_model_for_an_unused_cycle"
+                    ],
+                }
+            else:
+                update_result = {
+                    "accepted": False,
+                    "adopted_for_next_cycle": False,
+                    "skipped": True,
+                    "reasons": ["no_qualified_generated_candidates"],
+                }
+            _write_json(cycle_dir / "vae_update_result.json", update_result)
+
+            cycle_summary = {
+                "cycle": cycle,
+                "fixed_sample_metrics": fixed_metrics,
+                "candidate_collection": collection_metrics,
+                "selected_candidate_count": len(selection.sequences),
+                "independent_audit": audit_summary,
+                "cross_cycle_candidate_count": len(archive),
+                "vae_updated": vae_updated,
+                "active_encoder_after_cycle": str(current_encoder),
+                "active_decoder_after_cycle": str(current_decoder),
+                "latent_centres_for_next_cycle": len(latent_centres),
+                "vae_update_result": update_result,
+                "stopping": _jsonable(stop),
+            }
+            cycle_summaries.append(cycle_summary)
+            _write_json(cycle_dir / "summary.json", cycle_summary)
+            previous_target_fraction = float(
+                fixed_metrics["target_quality_fraction"]
+            )
+            previous_tchebycheff_score = monitor_score
+            previous_cycle_updated = vae_updated
+            print(
+                f"cycle={cycle:03d} decoded={raw_count} "
+                f"selected={len(selection.sequences)} "
+                f"vae_updated={vae_updated} stagnant={stagnant_count}"
+            )
+            if stop.should_stop:
+                stop_reason = stop.reason
+                break
+    finally:
+        evaluator.close()
+
+    _write_final_candidates(output_dir, archive)
+    sequences, objectives, records, _, _ = archive.arrays()
+    if audit_predictor is None:
+        final_audit = None
+        final_audit_path = None
+    else:
+        final_audit_path = output_dir / "final_candidates_audited.csv"
+        final_audit = _write_independent_audit(
+            final_audit_path,
+            sequences,
+            objectives,
+            records,
+            audit_predictor,
+            objective_config,
+        )
+    summary = {
+        "config": str(Path(config_path).resolve()),
+        "objective_count": 2,
+        "objectives": [
+            "F1=pessimistic MIC target loss with support penalty",
+            "F2=pessimistic HC50 target loss with support penalty",
+        ],
+        "robust_objective_config": asdict(objective_config),
+        "cycles_completed": len(cycle_summaries),
+        "stop_reason": stop_reason,
+        "final_candidate_count": len(archive),
+        "final_candidates_fasta": str(output_dir / "final_candidates.fasta"),
+        "final_candidates_csv": str(output_dir / "final_candidates.csv"),
+        "final_candidates_audited_csv": (
+            None if final_audit_path is None else str(final_audit_path)
+        ),
+        "final_independent_audit": final_audit,
+        "cycles": cycle_summaries,
+        "final_encoder": str(current_encoder),
+        "final_decoder": str(current_decoder),
+        "property_models": {
+            "mic": [
+                str(path) for path in property_predictor.mic_model_paths
+            ],
+            "hc50": [
+                str(path) for path in property_predictor.hc50_model_paths
+            ],
+            "support": str(property_predictor.support_path),
+        },
+        "vae_model_type": "small_transformer_vae",
+        "latent_guidance": "five-preference smooth Tchebycheff",
+        "predictors_frozen_during_generation": True,
+        "reproducibility": {
+            "generation_seed": generation_config.seed,
+            "vae_update_seed": update_config.seed,
+            "tchebycheff_seed": guidance_config.seed,
+            "fixed_monitor_seed": stopping_config.monitor_seed,
+            "tensorflow_deterministic_ops": True,
+        },
+        "evaluator_cache_key": evaluator.evaluator_key,
+        "evaluator_cache_key_payload": evaluator.cache_key_payload,
+    }
+    _write_json(output_dir / "run_summary.json", summary)
+    return summary
+
+
+__all__ = ["run_pipeline"]

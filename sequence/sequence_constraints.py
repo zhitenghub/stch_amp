@@ -132,9 +132,8 @@ def evaluate_sequence(
 ) -> SequenceConstraintEvaluation:
     """Evaluate canonicality, length, complexity, repeats, and broad chemistry.
 
-    ``violation`` is a non-negative normalized sum.  It is zero exactly when
-    all configured constraints pass and can therefore be added to an external
-    evaluator's constraint violation for Deb-style constrained NSGA-II.
+    ``violation`` is a non-negative normalized sum. It is zero exactly when
+    all configured constraints pass.
     """
 
     config = config or ConstraintConfig()
@@ -271,9 +270,8 @@ def repair_sequence(
     """Repair syntax, length, repeats, complexity, and extreme chemistry.
 
     Repair is stochastic but deterministic for a supplied NumPy generator.  A
-    caller must still inspect :func:`evaluate_sequence`; if an unusual input
-    cannot be conservatively repaired, NSGA-II replaces it with a fresh valid
-    sample rather than silently accepting it.
+    caller must still inspect :func:`evaluate_sequence`; an unusual input may
+    remain infeasible when conservative repair cannot satisfy every rule.
     """
 
     config = config or ConstraintConfig()
