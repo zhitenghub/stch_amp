@@ -46,6 +46,7 @@ def _quality_record(sequence: str) -> dict[str, object]:
     "overrides",
     [
         {"proposal_batch_size": 0},
+        {"guidance_batch_size": 0},
         {"target_selected": 0},
         {"max_proposals": 9, "target_selected": 10},
         {"diversity_identity_threshold": -0.1},

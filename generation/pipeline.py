@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -27,7 +28,7 @@ from ..predictors.property_model import (
     DifferentiablePropertyPredictor,
     RobustObjectiveConfig,
 )
-from ..reproducibility import set_global_determinism
+from ..reproducibility import configure_visible_gpus, set_global_determinism
 from ..sequence.fasta_utils import write_fasta
 from ..sequence.sequence_constraints import ConstraintConfig
 from ..vae.tchebycheff import TchebycheffConfig
@@ -45,6 +46,7 @@ from .candidate_selection import (
     CandidateSelection,
     select_candidates,
 )
+from .parallel_guidance import GuidanceWorker
 from .progress import IterationStopConfig, assess_iteration_stop
 
 
@@ -148,6 +150,9 @@ def _build_property_predictors(
     base_dir: Path,
     predictor_config: Mapping[str, Any],
     objective_config: RobustObjectiveConfig,
+    *,
+    include_audit: bool = True,
+    audit_device: str | None = None,
 ) -> tuple[
     DifferentiablePropertyPredictor,
     DifferentiablePropertyPredictor | None,
@@ -172,30 +177,39 @@ def _build_property_predictors(
         support_path=resolve_path(base_dir, predictor_config["support_path"]),
         objective_config=objective_config,
     )
-    audit_values = predictor_config.get("audit")
+    audit_values = predictor_config.get("audit") if include_audit else None
     if not isinstance(audit_values, Mapping):
         return primary, None
-    audit = DifferentiablePropertyPredictor(
-        mic_model_paths=[
-            resolve_path(base_dir, audit_values["mic_model_path"])
-        ],
-        mic_metadata_path=resolve_path(
-            base_dir,
-            predictor_config["mic_metadata_path"],
-        ),
-        hc50_model_paths=[
-            resolve_path(base_dir, audit_values["hc50_model_path"])
-        ],
-        hc50_metadata_path=resolve_path(
-            base_dir,
-            predictor_config["hc50_metadata_path"],
-        ),
-        objective_config=replace(
-            objective_config,
-            uncertainty_weight=0.0,
-            ood_penalty_weight=0.0,
-        ),
-    )
+    def build_audit() -> DifferentiablePropertyPredictor:
+        return DifferentiablePropertyPredictor(
+            mic_model_paths=[
+                resolve_path(base_dir, audit_values["mic_model_path"])
+            ],
+            mic_metadata_path=resolve_path(
+                base_dir,
+                predictor_config["mic_metadata_path"],
+            ),
+            hc50_model_paths=[
+                resolve_path(base_dir, audit_values["hc50_model_path"])
+            ],
+            hc50_metadata_path=resolve_path(
+                base_dir,
+                predictor_config["hc50_metadata_path"],
+            ),
+            objective_config=replace(
+                objective_config,
+                uncertainty_weight=0.0,
+                ood_penalty_weight=0.0,
+            ),
+        )
+
+    if audit_device is None:
+        audit = build_audit()
+    else:
+        import tensorflow as tf
+
+        with tf.device(audit_device):
+            audit = build_audit()
     return primary, audit
 
 
@@ -298,7 +312,14 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         import tensorflow as tf
     except ModuleNotFoundError as exc:  # pragma: no cover
         raise ModuleNotFoundError("TensorFlow is required for generation.") from exc
+    logical_gpus = configure_visible_gpus(tf)
+    guidance_devices = logical_gpus or ("/CPU:0",)
     set_global_determinism(generation_config.seed, tf)
+    print(
+        "Latent-guidance devices: "
+        + ", ".join(guidance_devices)
+        + f" (fixed shard size {generation_config.guidance_batch_size})"
+    )
 
     output_dir = resolve_path(base_dir, pipeline_config["output_dir"])
     intermediate_dir = resolve_path(base_dir, pipeline_config["intermediate_dir"])
@@ -313,11 +334,23 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     intermediate_dir.mkdir(parents=True, exist_ok=True)
     _write_json(intermediate_dir / "resolved_config.json", config)
 
-    property_predictor, audit_predictor = _build_property_predictors(
-        base_dir,
-        predictor_config,
-        objective_config,
-    )
+    with tf.device(guidance_devices[0]):
+        property_predictor, audit_predictor = _build_property_predictors(
+            base_dir,
+            predictor_config,
+            objective_config,
+            audit_device="/CPU:0",
+        )
+    guidance_predictors = [property_predictor]
+    for device in guidance_devices[1:]:
+        with tf.device(device):
+            replica, _ = _build_property_predictors(
+                base_dir,
+                predictor_config,
+                objective_config,
+                include_audit=False,
+            )
+        guidance_predictors.append(replica)
     evaluator = CandidateEvaluator(
         property_predictor=property_predictor,
         constraint_config=constraints,
@@ -339,6 +372,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     previous_cycle_updated = False
     stagnant_count = 0
     stop_reason: str | None = None
+    secondary_decoders: list[object] = []
     try:
         cycles: Sequence[int] = range(stopping_config.max_cycles)
         if bool(pipeline_config.get("show_progress", True)):
@@ -354,12 +388,47 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             cycle_dir = cycles_dir / f"cycle_{cycle:03d}"
             cycle_dir.mkdir(parents=True, exist_ok=True)
             cycle_seed = generation_config.seed + cycle * 10_000
-            loaded_encoder, loaded_decoder = _load_vae_models(
-                current_encoder,
-                current_decoder,
-                latent_dim=int(vae_config["latent_dim"]),
-                max_length=constraints.max_length,
+            with tf.device(guidance_devices[0]):
+                loaded_encoder, loaded_decoder = _load_vae_models(
+                    current_encoder,
+                    current_decoder,
+                    latent_dim=int(vae_config["latent_dim"]),
+                    max_length=constraints.max_length,
+                )
+            if guidance_devices[1:] and not secondary_decoders:
+                for device in guidance_devices[1:]:
+                    with tf.device(device):
+                        _, replica_decoder = _load_vae_models(
+                            None,
+                            current_decoder,
+                            latent_dim=int(vae_config["latent_dim"]),
+                            max_length=constraints.max_length,
+                        )
+                    secondary_decoders.append(replica_decoder)
+            elif secondary_decoders:
+                decoder_weights = loaded_decoder.get_weights()
+                for device, replica_decoder in zip(
+                    guidance_devices[1:],
+                    secondary_decoders,
+                ):
+                    with tf.device(device):
+                        replica_decoder.set_weights(decoder_weights)
+            guidance_workers = tuple(
+                GuidanceWorker(
+                    device=device,
+                    decoder=decoder,
+                    predictor=predictor,
+                )
+                for device, decoder, predictor in zip(
+                    guidance_devices,
+                    (loaded_decoder, *secondary_decoders),
+                    guidance_predictors,
+                )
             )
+            if len(guidance_workers) != len(guidance_devices):
+                raise RuntimeError(
+                    "A Decoder and property predictor are required per device."
+                )
 
             fixed_sequences = generate_fixed_vae_samples(
                 current_decoder,
@@ -369,6 +438,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 max_length=constraints.max_length,
                 temperature=float(vae_config.get("temperature", 0.85)),
                 seed=stopping_config.monitor_seed,
+                loaded_decoder=loaded_decoder,
             )
             write_fasta(
                 (
@@ -436,6 +506,8 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     preference_offset=raw_count,
                     loaded_encoder=loaded_encoder,
                     loaded_decoder=loaded_decoder,
+                    guidance_workers=guidance_workers,
+                    guidance_batch_size=generation_config.guidance_batch_size,
                 )
                 decoded_count = int(generation.latent_guidance["decoded_count"])
                 if decoded_count != batch_size:
@@ -502,6 +574,8 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 "evaluated_unique_count": len(pool),
                 "batch_count": batch_index,
                 "proposal_batch_size": generation_config.proposal_batch_size,
+                "guidance_batch_size": generation_config.guidance_batch_size,
+                "guidance_devices": guidance_devices,
                 "maximum_proposals": generation_config.max_proposals,
                 "stopped_after_target_reached": bool(
                     selection.metrics["target_reached"]
@@ -514,14 +588,15 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             if audit_predictor is None:
                 audit_summary: dict[str, object] | None = None
             else:
-                audit_summary = _write_independent_audit(
-                    cycle_dir / "update_candidates_audited.csv",
-                    selection.sequences,
-                    selection.objectives,
-                    selection.records,
-                    audit_predictor,
-                    objective_config,
-                )
+                with tf.device("/CPU:0"):
+                    audit_summary = _write_independent_audit(
+                        cycle_dir / "update_candidates_audited.csv",
+                        selection.sequences,
+                        selection.objectives,
+                        selection.records,
+                        audit_predictor,
+                        objective_config,
+                    )
             archive.add_selection(selection)
 
             completed_cycles = cycle + 1
@@ -639,14 +714,15 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         final_audit_path = None
     else:
         final_audit_path = output_dir / "final_candidates_audited.csv"
-        final_audit = _write_independent_audit(
-            final_audit_path,
-            sequences,
-            objectives,
-            records,
-            audit_predictor,
-            objective_config,
-        )
+        with tf.device("/CPU:0"):
+            final_audit = _write_independent_audit(
+                final_audit_path,
+                sequences,
+                objectives,
+                records,
+                audit_predictor,
+                objective_config,
+            )
     summary = {
         "config": str(Path(config_path).resolve()),
         "objective_count": 2,
@@ -678,6 +754,16 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         },
         "vae_model_type": "small_transformer_vae",
         "latent_guidance": "five-preference smooth Tchebycheff",
+        "parallel_latent_guidance": {
+            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+            "devices": guidance_devices,
+            "device_count": len(guidance_devices),
+            "guidance_batch_size": generation_config.guidance_batch_size,
+            "fixed_shards_independent_of_device_count": True,
+        },
+        "independent_audit_device": (
+            None if audit_predictor is None else "/CPU:0"
+        ),
         "predictors_frozen_during_generation": True,
         "reproducibility": {
             "generation_seed": generation_config.seed,

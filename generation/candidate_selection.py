@@ -25,6 +25,7 @@ class CandidateGenerationConfig:
     """Batch and selection limits for one outer VAE cycle."""
 
     proposal_batch_size: int = 2048
+    guidance_batch_size: int = 128
     target_selected: int = 1000
     max_proposals: int = 20_000
     diversity_identity_threshold: float = 0.80
@@ -33,6 +34,7 @@ class CandidateGenerationConfig:
     def __post_init__(self) -> None:
         for name in (
             "proposal_batch_size",
+            "guidance_batch_size",
             "target_selected",
             "max_proposals",
         ):

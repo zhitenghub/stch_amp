@@ -131,6 +131,7 @@ elif [[ -d "${STAGE_OUTPUT}" ]] && \
 fi
 
 printf 'Experiment output: %s\n' "${OUTPUT_ROOT}"
+printf 'CUDA visible devices: %s\n' "${CUDA_VISIBLE_DEVICES}"
 
 cd "${REPOSITORY_DIR}"
 exec python -m "${MODULE_NAME}" "${MODULE_ARGS[@]}"

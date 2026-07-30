@@ -193,9 +193,13 @@ def optimize_latents(
     config: TchebycheffConfig,
     *,
     preference_offset: int = 0,
+    gradient_scale: float = 1.0,
 ) -> LatentGuidanceResult:
     """Optimize only latent coordinates; Decoder and predictor stay frozen."""
 
+    gradient_scale = float(gradient_scale)
+    if not math.isfinite(gradient_scale) or gradient_scale <= 0.0:
+        raise ValueError("gradient_scale must be positive and finite.")
     values = np.asarray(latents, dtype=np.float32)
     sequence_lengths = np.asarray(lengths, dtype=np.int32)
     if values.ndim != 2 or not len(values):
@@ -266,7 +270,8 @@ def optimize_latents(
             )
             distance_loss = tf.reduce_mean(tf.square(variable - initial))
             loss = property_loss + config.distance_weight * distance_loss
-        gradient = tape.gradient(loss, variable)
+            gradient_loss = loss * tf.cast(gradient_scale, loss.dtype)
+        gradient = tape.gradient(gradient_loss, variable)
         if gradient is None or not bool(tf.reduce_all(tf.math.is_finite(gradient))):
             return LatentGuidanceResult(
                 values.copy(),

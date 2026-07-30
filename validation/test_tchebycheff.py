@@ -118,3 +118,15 @@ def test_latent_guidance_updates_z_with_bounded_displacement():
     assert result.latents.shape == (3, 2)
     assert result.max_rms_displacement <= 0.2 + 1e-6
     assert len(result.history) == 3
+
+
+def test_latent_guidance_rejects_invalid_gradient_scale():
+    with pytest.raises(ValueError, match="gradient_scale"):
+        optimize_latents(
+            object(),
+            object(),
+            np.zeros((1, 2), dtype=np.float32),
+            np.asarray([4], dtype=np.int32),
+            TchebycheffConfig(show_progress=False),
+            gradient_scale=0.0,
+        )
