@@ -184,6 +184,7 @@ if ! command -v conda >/dev/null 2>&1; then
 fi
 
 printf 'Experiment output: %s\n' "${OUTPUT_ROOT}"
+printf 'CUDA visible devices: %s\n' "${CUDA_VISIBLE_DEVICES}"
 
 if ((DRY_RUN == 0)); then
   if [[ -d "${OUTPUT_ROOT}" ]] && [[ -n "$(find "${OUTPUT_ROOT}" -mindepth 1 -print -quit)" ]]; then
@@ -215,6 +216,8 @@ if ((DRY_RUN == 0)); then
     "${OUTPUT_ROOT}/intermediate/reproducibility/experiment_name.txt"
   printf '%s\n' "${OUTPUT_ROOT}" > \
     "${OUTPUT_ROOT}/intermediate/reproducibility/output_root.txt"
+  printf '%s\n' "${CUDA_VISIBLE_DEVICES}" > \
+    "${OUTPUT_ROOT}/intermediate/reproducibility/cuda_visible_devices.txt"
   cd "${PROJECT_DIR}"
   conda list --json > \
     "${OUTPUT_ROOT}/intermediate/reproducibility/conda_packages.json"

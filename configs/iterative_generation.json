@@ -73,6 +73,7 @@
   },
   "generation": {
     "proposal_batch_size": 2048,
+    "guidance_batch_size": 128,
     "target_selected": 1000,
     "max_proposals": 20000,
     "diversity_identity_threshold": 0.8,

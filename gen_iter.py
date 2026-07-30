@@ -22,6 +22,10 @@ from .generation.candidate_quality import (
     summarize_proposal_quality,
 )
 from .generation.candidate_selection import CandidateArchive
+from .generation.parallel_guidance import (
+    GuidanceWorker,
+    optimize_latents_sharded,
+)
 from .predictors.property_model import (
     DifferentiablePropertyPredictor,
     RobustObjectiveConfig,
@@ -291,6 +295,8 @@ def _generate_vae_population_result(
     preference_offset: int = 0,
     loaded_encoder: object | None = None,
     loaded_decoder: object | None = None,
+    guidance_workers: Sequence[GuidanceWorker] = (),
+    guidance_batch_size: int | None = None,
 ) -> VAEPopulationResult:
     if not 0.0 <= local_fraction <= 1.0:
         raise ValueError("local_fraction must be in [0, 1].")
@@ -387,14 +393,43 @@ def _generate_vae_population_result(
         if guidance_config.enabled:
             if property_predictor is None:
                 raise ValueError("Enabled latent guidance requires a property predictor.")
-            guidance = optimize_latents(
-                decoder,
-                property_predictor,
-                latents,
-                lengths,
-                guidance_config,
-                preference_offset=batch_preference_offset,
-            )
+            shard_summaries: list[dict[str, object]] = []
+            guidance_devices: tuple[str, ...] = ()
+            if guidance_workers:
+                if guidance_batch_size is None:
+                    raise ValueError(
+                        "guidance_batch_size is required with guidance_workers."
+                    )
+                sharded = optimize_latents_sharded(
+                    guidance_workers,
+                    latents,
+                    lengths,
+                    guidance_config,
+                    guidance_batch_size=guidance_batch_size,
+                    preference_offset=batch_preference_offset,
+                )
+                guidance = sharded.guidance
+                shard_summaries = [
+                    asdict(summary) for summary in sharded.shards
+                ]
+                guidance_devices = sharded.devices
+                history.extend(
+                    {"batch": batch_index, **row}
+                    for row in sharded.history
+                )
+            else:
+                guidance = optimize_latents(
+                    decoder,
+                    property_predictor,
+                    latents,
+                    lengths,
+                    guidance_config,
+                    preference_offset=batch_preference_offset,
+                )
+                history.extend(
+                    {"batch": batch_index, **asdict(step)}
+                    for step in guidance.history
+                )
             latents = guidance.latents
             batch_summaries.append(
                 {
@@ -405,10 +440,12 @@ def _generate_vae_population_result(
                     "final_mean_objectives": guidance.final_mean_objectives,
                     "mean_rms_displacement": guidance.mean_rms_displacement,
                     "max_rms_displacement": guidance.max_rms_displacement,
+                    "devices": guidance_devices,
+                    "device_count": len(guidance_devices),
+                    "guidance_batch_size": guidance_batch_size,
+                    "shard_count": len(shard_summaries),
+                    "shards": shard_summaries,
                 }
-            )
-            history.extend(
-                {"batch": batch_index, **asdict(step)} for step in guidance.history
             )
         sequences = sample_decoder(
             decoder,
@@ -554,15 +591,27 @@ def generate_fixed_vae_samples(
     max_length: int,
     temperature: float,
     seed: int,
+    loaded_decoder: object | None = None,
 ) -> list[str]:
     if sample_count < 1:
         raise ValueError("sample_count must be positive.")
-    _, decoder = _load_vae_models(
-        None,
-        decoder_path,
-        latent_dim=latent_dim,
-        max_length=max_length,
-    )
+    if loaded_decoder is None:
+        _, decoder = _load_vae_models(
+            None,
+            decoder_path,
+            latent_dim=latent_dim,
+            max_length=max_length,
+        )
+    else:
+        decoder = loaded_decoder
+        if int(decoder.input_shape[-1]) != latent_dim:
+            raise ValueError(
+                "VAE Decoder latent width does not match vae.latent_dim."
+            )
+        if int(decoder.output_shape[1]) < max_length:
+            raise ValueError(
+                "Requested sequence length exceeds Decoder output length."
+            )
     rng = np.random.default_rng(seed)
     latents = rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
     lengths = rng.integers(
@@ -754,6 +803,10 @@ def _write_guidance_history(
 ) -> None:
     fieldnames = [
         "batch",
+        "shard",
+        "device",
+        "start",
+        "stop",
         "step",
         "loss",
         "property_loss",

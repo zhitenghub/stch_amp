@@ -60,6 +60,7 @@ HC50 使用 HemoPI2 的连续标签。优化时采用保守的模型组合预测
 每个外周期按以下规则生成：
 
 - 每批提出 2,048 条序列；
+- 潜空间引导固定按 128 条分片，并分配到全部可见 GPU；
 - 目标保留 1,000 条合格、唯一且多样的候选；
 - 最多提出 20,000 条；不足 1,000 条时保留实际合格数量，不降低标准、不复制补数。
 
@@ -120,6 +121,19 @@ conda activate iter
 python -m pip install -r requirements-iter.txt
 CUDA_VISIBLE_DEVICES=1 ./run.sh
 ```
+
+需要多卡时直接列出任意数量的 GPU，例如：
+
+```bash
+CUDA_VISIBLE_DEVICES=1,3 ./run.sh
+CUDA_VISIBLE_DEVICES=0,1,2,3 ./run.sh
+```
+
+生成阶段会自动使用可见 GPU，实际并行数是“可见 GPU 数”和“当前批次分片数”的
+较小值。当前配置的 128 条引导分片不会随 GPU 数改变：一张卡顺序处理，多张卡
+并行处理，因此无需在配置中填写 GPU 编号。VAE 和性质模型训练仍使用 TensorFlow
+的主逻辑 GPU；多卡加速主要作用于计算量最大的潜空间引导。
+若单卡显存仍不足，只需降低 `generation.guidance_batch_size`，无需改变每批候选总数。
 
 脚本自动创建下一个 `outputs/experiment_NN/`。也可以指定名称：
 
