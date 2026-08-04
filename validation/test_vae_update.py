@@ -18,6 +18,9 @@ from amp_iterative_gen.vae.seq_vae import build_sequence_vae
 from amp_iterative_gen.vae.tchebycheff import TchebycheffConfig
 from amp_iterative_gen.vae.vae_update import (
     VAEUpdateConfig,
+    _prepare_candidate_pool,
+    _sample_candidate_pool,
+    _training_source_counts,
     sample_replay_sequences,
     sequence_set_metrics,
     update_vae,
@@ -191,7 +194,137 @@ def test_replay_sampling_is_repeatable(tmp_path):
     assert len(first) == 3
 
 
-def test_vae_update_uses_property_loss_and_saves_candidate(tmp_path):
+def test_training_source_counts_use_history_and_replay():
+    config = VAEUpdateConfig(min_training_size=10)
+
+    with_history = _training_source_counts(2, 10, config)
+    without_history = _training_source_counts(2, 0, config)
+
+    assert (with_history.current, with_history.historical, with_history.replay) == (
+        5,
+        2,
+        3,
+    )
+    assert with_history.history_fallback_applied is False
+    assert (
+        without_history.current,
+        without_history.historical,
+        without_history.replay,
+    ) == (6, 0, 4)
+    assert without_history.history_fallback_applied is True
+
+
+def test_source_counts_keep_at_least_one_history_example():
+    config = VAEUpdateConfig(min_training_size=1)
+
+    counts = _training_source_counts(1, 1, config)
+
+    assert counts.historical >= 1
+    assert counts.replay >= 1
+    assert counts.history_fallback_applied is False
+
+
+def test_history_shortfall_is_reassigned_to_current_candidates():
+    counts = _training_source_counts(
+        2,
+        1,
+        VAEUpdateConfig(min_training_size=10),
+    )
+
+    assert (
+        counts.current,
+        counts.historical_target,
+        counts.historical,
+        counts.replay,
+    ) == (6, 2, 1, 3)
+
+
+@pytest.mark.parametrize(
+    ("minimum_size", "expected"),
+    [
+        (7, (3, 1, 3)),
+        (11, (5, 2, 4)),
+        (1024, (512, 204, 308)),
+    ],
+)
+def test_source_count_rounding_preserves_total(minimum_size, expected):
+    counts = _training_source_counts(
+        1,
+        10_000,
+        VAEUpdateConfig(min_training_size=minimum_size),
+    )
+
+    assert (counts.current, counts.historical, counts.replay) == expected
+    assert sum(expected) == counts.total
+
+
+def test_candidate_preferences_are_required_and_checked_before_int32_cast():
+    with pytest.raises(ValueError, match="required"):
+        _prepare_candidate_pool(
+            ["ACDEFG"],
+            None,
+            max_length=8,
+            preference_count=5,
+            source_name="Current candidate",
+        )
+    with pytest.raises(ValueError, match="outside"):
+        _prepare_candidate_pool(
+            ["ACDEFG"],
+            np.asarray([2**32], dtype=np.int64),
+            max_length=8,
+            preference_count=5,
+            source_name="Current candidate",
+        )
+
+
+def test_current_sampling_keeps_every_unique_candidate():
+    sequences = [f"sequence_{index}" for index in range(100)]
+    preferences = np.asarray([0] * 99 + [1], dtype=np.int32)
+
+    sampled, sampled_preferences = _sample_candidate_pool(
+        sequences,
+        preferences,
+        100,
+        np.random.default_rng(7),
+        include_all=True,
+    )
+
+    assert len(set(sampled)) == 100
+    assert np.bincount(sampled_preferences, minlength=2).tolist() == [99, 1]
+
+
+def test_historical_sampling_does_not_repeat_candidates():
+    sequences = [f"sequence_{index}" for index in range(100)]
+    preferences = np.asarray([0] * 99 + [1], dtype=np.int32)
+
+    sampled, _ = _sample_candidate_pool(
+        sequences,
+        preferences,
+        50,
+        np.random.default_rng(7),
+    )
+
+    assert len(sampled) == len(set(sampled)) == 50
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"current_candidate_fraction": 0.0},
+        {"historical_candidate_fraction": -0.1},
+        {
+            "current_candidate_fraction": 0.8,
+            "historical_candidate_fraction": 0.2,
+        },
+        {"no_history_current_candidate_fraction": 1.0},
+    ],
+)
+def test_vae_update_config_rejects_invalid_source_fractions(overrides):
+    with pytest.raises(ValueError):
+        VAEUpdateConfig(**overrides)
+
+
+def test_vae_update_uses_current_history_and_replay(tmp_path):
     tf = pytest.importorskip("tensorflow")
 
     class FakePredictor:
@@ -234,13 +367,15 @@ def test_vae_update_uses_property_loss_and_saves_candidate(tmp_path):
         replay,
         FakePredictor(),
         output_dir,
+        current_preference_indices=np.asarray([0, 4]),
+        historical_sequences=["ILKAFR", "WRLKKI"],
+        historical_preference_indices=np.asarray([1, 3]),
         config=VAEUpdateConfig(
             max_length=8,
             epochs=1,
             batch_size=4,
-            generated_fraction=0.4,
-            min_training_size=8,
-            validation_fraction=0.25,
+            min_training_size=10,
+            validation_fraction=0.20,
             diagnostic_samples=4,
             min_kl_per_dimension=0.0,
             show_progress=False,
@@ -256,3 +391,34 @@ def test_vae_update_uses_property_loss_and_saves_candidate(tmp_path):
     assert Path(result.decoder_path).is_file()
     assert result.metrics["epochs_completed"] == 1
     assert result.metrics["training_history"][0]["property"] > 0.0
+    assert result.metrics["current_candidate_training_examples"] == 5
+    assert result.metrics["historical_candidate_training_examples"] == 2
+    assert result.metrics["historical_candidate_target_examples"] == 2
+    assert (
+        result.metrics[
+            "historical_candidate_shortfall_reassigned_to_current"
+        ]
+        == 0
+    )
+    assert result.metrics["short_peptide_replay_training_examples"] == 3
+    assert result.metrics["unique_current_candidates_used"] == 2
+    assert result.metrics["unique_historical_candidates_used"] == 2
+    assert result.metrics["current_candidate_training_fraction"] == pytest.approx(0.5)
+    assert result.metrics["historical_candidate_training_fraction"] == pytest.approx(
+        0.2
+    )
+    assert result.metrics["short_peptide_replay_training_fraction"] == pytest.approx(
+        0.3
+    )
+    assert result.metrics["guided_training_fraction"] == pytest.approx(0.7)
+    current_by_preference = result.metrics[
+        "current_candidate_training_examples_by_preference"
+    ]
+    historical_by_preference = result.metrics[
+        "historical_candidate_training_examples_by_preference"
+    ]
+    assert sum(current_by_preference) == 5
+    assert current_by_preference[1:4] == [0, 0, 0]
+    assert abs(current_by_preference[0] - current_by_preference[4]) == 1
+    assert historical_by_preference == [0, 1, 0, 1, 0]
+    assert result.metrics["history_fallback_applied"] is False

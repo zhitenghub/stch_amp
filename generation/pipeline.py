@@ -145,6 +145,21 @@ def _write_selected_candidates(
     cycle_dir: Path,
     selection: CandidateSelection,
 ) -> None:
+    _write_candidate_selection(
+        cycle_dir,
+        selection,
+        stem="update_candidates",
+        fasta_prefix="update_candidate",
+    )
+
+
+def _write_candidate_selection(
+    cycle_dir: Path,
+    selection: CandidateSelection,
+    *,
+    stem: str,
+    fasta_prefix: str,
+) -> None:
     violations = np.asarray(
         [
             float(record.get("constraint_violation", 0.0))
@@ -153,7 +168,7 @@ def _write_selected_candidates(
         dtype=np.float64,
     )
     _write_candidate_csv(
-        cycle_dir / "update_candidates.csv",
+        cycle_dir / f"{stem}.csv",
         selection.sequences,
         selection.objectives,
         violations,
@@ -161,10 +176,10 @@ def _write_selected_candidates(
     )
     write_fasta(
         (
-            (f"update_candidate_{index + 1:05d}", sequence)
+            (f"{fasta_prefix}_{index + 1:05d}", sequence)
             for index, sequence in enumerate(selection.sequences)
         ),
-        cycle_dir / "update_candidates.fasta",
+        cycle_dir / f"{stem}.fasta",
     )
 
 
@@ -582,7 +597,33 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 cycle=cycle,
                 preferences=guidance_config.preference_vectors,
             )
+            historical_selection = select_candidates(
+                archive,
+                quality_config=quality_config,
+                generation_config=generation_config,
+                preference_count=len(guidance_config.preference_vectors),
+                diversity_reference_sequences=selection.sequences,
+            )
+            historical_source_cycles = sorted(
+                {
+                    int(record["source_cycle"])
+                    for record in historical_selection.records
+                }
+            )
+            if any(
+                source_cycle >= cycle
+                for source_cycle in historical_source_cycles
+            ):
+                raise RuntimeError(
+                    "Historical VAE candidates must come from earlier cycles."
+                )
             _write_selected_candidates(cycle_dir, selection)
+            _write_candidate_selection(
+                cycle_dir,
+                historical_selection,
+                stem="historical_update_candidates",
+                fasta_prefix="historical_update_candidate",
+            )
             _write_pool(cycle_dir, pool)
             _write_json(cycle_dir / "latent_guidance.json", guidance_summaries)
             _write_guidance_history(
@@ -603,6 +644,8 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 ),
                 "standards_relaxed": False,
                 "duplicate_fill_used": False,
+                "historical_update_candidates": historical_selection.metrics,
+                "historical_source_cycles": historical_source_cycles,
                 "batches": batch_metrics,
             }
             _write_json(cycle_dir / "candidate_collection.json", collection_metrics)
@@ -658,6 +701,11 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     replay_pool,
                     property_predictor,
                     cycle_dir / "vae_update",
+                    current_preference_indices=selection.preference_indices,
+                    historical_sequences=historical_selection.sequences,
+                    historical_preference_indices=(
+                        historical_selection.preference_indices
+                    ),
                     config=replace(
                         update_config,
                         seed=update_config.seed + cycle,
