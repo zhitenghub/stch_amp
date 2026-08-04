@@ -1,4 +1,4 @@
-"""Apply a small property-aware VAE update with short-peptide replay."""
+"""Update the VAE with current, historical and replay short peptides."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from ..sequence.peptide_features import low_complexity_penalty
 from .decoder_utils import sample_decoder
 from .tchebycheff import (
     TchebycheffConfig,
-    preference_tensor,
     property_loss_from_logits,
 )
 
@@ -36,7 +35,9 @@ class VAEUpdateConfig:
     learning_rate: float = 3e-5
     epochs: int = 3
     batch_size: int = 128
-    generated_fraction: float = 0.40
+    current_candidate_fraction: float = 0.50
+    historical_candidate_fraction: float = 0.20
+    no_history_current_candidate_fraction: float = 0.60
     min_training_size: int = 1024
     validation_fraction: float = 0.10
     seed: int = 23
@@ -60,9 +61,34 @@ class VAEUpdateConfig:
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be positive and finite.")
-        if not 0.0 < self.generated_fraction < 1.0:
+        current_fraction = float(self.current_candidate_fraction)
+        historical_fraction = float(self.historical_candidate_fraction)
+        no_history_fraction = float(
+            self.no_history_current_candidate_fraction
+        )
+        if (
+            not math.isfinite(current_fraction)
+            or not 0.0 < current_fraction < 1.0
+        ):
             raise ValueError(
-                "generated_fraction must be strictly between zero and one."
+                "current_candidate_fraction must be finite and in (0, 1)."
+            )
+        if not math.isfinite(historical_fraction) or historical_fraction < 0.0:
+            raise ValueError(
+                "historical_candidate_fraction must be finite and non-negative."
+            )
+        if current_fraction + historical_fraction >= 1.0:
+            raise ValueError(
+                "Current and historical candidate fractions must leave room "
+                "for short-peptide replay."
+            )
+        if (
+            not math.isfinite(no_history_fraction)
+            or not 0.0 < no_history_fraction < 1.0
+        ):
+            raise ValueError(
+                "no_history_current_candidate_fraction must be finite and in "
+                "(0, 1)."
             )
         if not 0.0 < self.validation_fraction < 1.0:
             raise ValueError("validation_fraction must be strictly between zero and one.")
@@ -261,29 +287,192 @@ def _json_safe(value: object) -> object:
     return value
 
 
-def _balanced_generated_sample(
+@dataclass(frozen=True)
+class _TrainingSourceCounts:
+    total: int
+    current: int
+    historical_target: int
+    historical: int
+    replay: int
+    history_fallback_applied: bool
+
+
+def _prepare_candidate_pool(
     sequences: Sequence[str],
+    preference_indices: Sequence[int] | np.ndarray | None,
+    *,
+    max_length: int,
+    preference_count: int,
+    source_name: str,
+) -> tuple[list[str], np.ndarray]:
+    if preference_indices is None:
+        if sequences:
+            raise ValueError(
+                f"{source_name} preference indices are required."
+            )
+        preferences = np.empty(0, dtype=np.int32)
+    else:
+        raw_preferences = np.asarray(preference_indices)
+        if raw_preferences.shape != (len(sequences),):
+            raise ValueError(
+                f"{source_name} preference indices must align with sequences."
+            )
+        if not np.issubdtype(raw_preferences.dtype, np.integer):
+            raise TypeError(
+                f"{source_name} preference indices must be integers."
+            )
+        if np.any(raw_preferences < 0) or np.any(
+            raw_preferences >= preference_count
+        ):
+            raise ValueError(
+                f"{source_name} preference index is outside configured vectors."
+            )
+        preferences = raw_preferences.astype(np.int32, copy=False)
+
+    unique: dict[str, int] = {}
+    for sequence, preference in zip(sequences, preferences):
+        normalized = normalize_sequence(sequence)
+        if not is_standard_sequence(normalized) or len(normalized) > max_length:
+            continue
+        unique.setdefault(normalized, int(preference))
+    return list(unique), np.asarray(list(unique.values()), dtype=np.int32)
+
+
+def _sample_candidate_pool(
+    sequences: Sequence[str],
+    preference_indices: np.ndarray,
     count: int,
     rng: np.random.Generator,
-) -> list[str]:
-    values = list(dict.fromkeys(sequences))
-    if not values:
-        return []
-    return rng.choice(values, size=count, replace=count > len(values)).tolist()
+    *,
+    include_all: bool = False,
+) -> tuple[list[str], np.ndarray]:
+    if count == 0:
+        return [], np.empty(0, dtype=np.int32)
+    if not sequences:
+        raise ValueError("A non-empty candidate pool is required for sampling.")
+    active_preferences = np.unique(preference_indices)
+    if not include_all and count <= len(sequences):
+        indices = rng.choice(
+            len(sequences),
+            size=count,
+            replace=False,
+        ).astype(np.int32, copy=False)
+        indices = indices[rng.permutation(len(indices))]
+        sampled_sequences = [sequences[int(index)] for index in indices]
+        return sampled_sequences, preference_indices[indices]
+
+    initial_indices = (
+        np.arange(len(sequences), dtype=np.int32)
+        if include_all
+        else np.empty(0, dtype=np.int32)
+    )
+    remaining_count = count - len(initial_indices)
+    if remaining_count < 0:
+        raise ValueError("count cannot omit candidates when include_all is true.")
+    per_preference, remainder = divmod(
+        remaining_count,
+        len(active_preferences),
+    )
+    extra_preferences = set(
+        int(value)
+        for value in rng.choice(
+            active_preferences,
+            size=remainder,
+            replace=False,
+        )
+    )
+    sampled_indices = initial_indices.tolist()
+    for preference in active_preferences:
+        source_indices = np.flatnonzero(preference_indices == preference)
+        preference_count = per_preference + (
+            int(preference) in extra_preferences
+        )
+        if preference_count == 0:
+            continue
+        sampled_indices.extend(
+            int(index)
+            for index in rng.choice(
+                source_indices,
+                size=preference_count,
+                replace=preference_count > len(source_indices),
+            )
+        )
+    indices = np.asarray(sampled_indices, dtype=np.int32)
+    indices = indices[rng.permutation(len(indices))]
+    sampled_sequences = [sequences[int(index)] for index in indices]
+    return sampled_sequences, preference_indices[indices]
+
+
+def _training_source_counts(
+    current_unique_count: int,
+    historical_unique_count: int,
+    config: VAEUpdateConfig,
+) -> _TrainingSourceCounts:
+    if current_unique_count < 1:
+        raise ValueError("current_unique_count must be positive.")
+    if historical_unique_count < 0:
+        raise ValueError("historical_unique_count must be non-negative.")
+    use_history = bool(
+        historical_unique_count > 0
+        and config.historical_candidate_fraction > 0.0
+    )
+    current_fraction = (
+        config.current_candidate_fraction
+        if use_history
+        else config.no_history_current_candidate_fraction
+    )
+    historical_fraction = (
+        config.historical_candidate_fraction if use_history else 0.0
+    )
+    replay_fraction = 1.0 - current_fraction - historical_fraction
+    source_minimum = math.ceil(1.0 / replay_fraction)
+    if use_history:
+        source_minimum = max(
+            source_minimum,
+            math.ceil(1.0 / historical_fraction),
+        )
+    total = max(
+        config.min_training_size,
+        source_minimum,
+        math.ceil(current_unique_count / current_fraction),
+    )
+    base_current_count = max(
+        current_unique_count,
+        int(math.floor(total * current_fraction + 1e-12)),
+    )
+    historical_target = int(
+        math.floor(total * historical_fraction + 1e-12)
+    )
+    historical_count = min(historical_target, historical_unique_count)
+    current_count = base_current_count + historical_target - historical_count
+    replay_count = total - current_count - historical_count
+    if replay_count < 1:
+        raise RuntimeError("VAE training fractions left no replay example.")
+    return _TrainingSourceCounts(
+        total=total,
+        current=current_count,
+        historical_target=historical_target,
+        historical=historical_count,
+        replay=replay_count,
+        history_fallback_applied=not use_history,
+    )
 
 
 def update_vae(
     encoder_path: str | Path,
     decoder_path: str | Path,
-    generated_sequences: Sequence[str],
+    current_sequences: Sequence[str],
     replay_sequences: Sequence[str],
     property_predictor: object,
     output_dir: str | Path,
     *,
+    current_preference_indices: Sequence[int] | np.ndarray,
+    historical_sequences: Sequence[str] = (),
+    historical_preference_indices: Sequence[int] | np.ndarray | None = None,
     config: VAEUpdateConfig | None = None,
     guidance_config: TchebycheffConfig | None = None,
 ) -> VAEUpdateResult:
-    """Update the current VAE without comparing it with the previous checkpoint."""
+    """Fine-tune the VAE with current, historical and replay peptides."""
 
     import tensorflow as tf
     from tensorflow import keras
@@ -295,14 +484,32 @@ def update_vae(
     encoder_path = Path(encoder_path)
     decoder_path = Path(decoder_path)
     output_dir = Path(output_dir)
-    generated = list(
-        dict.fromkeys(
-            normalize_sequence(sequence)
-            for sequence in generated_sequences
-            if is_standard_sequence(normalize_sequence(sequence))
-            and len(normalize_sequence(sequence)) <= config.max_length
-        )
+    preference_count = len(guidance.preference_vectors)
+    current, current_preferences = _prepare_candidate_pool(
+        current_sequences,
+        current_preference_indices,
+        max_length=config.max_length,
+        preference_count=preference_count,
+        source_name="Current candidate",
     )
+    historical, historical_preferences = _prepare_candidate_pool(
+        historical_sequences,
+        historical_preference_indices,
+        max_length=config.max_length,
+        preference_count=preference_count,
+        source_name="Historical candidate",
+    )
+    current_set = set(current)
+    historical_keep = np.asarray(
+        [sequence not in current_set for sequence in historical],
+        dtype=bool,
+    )
+    historical = [
+        sequence
+        for sequence, keep in zip(historical, historical_keep)
+        if keep
+    ]
+    historical_preferences = historical_preferences[historical_keep]
     replay = list(
         dict.fromkeys(
             normalize_sequence(sequence)
@@ -311,22 +518,27 @@ def update_vae(
             and len(normalize_sequence(sequence)) <= config.max_length
         )
     )
-    if not generated:
-        raise ValueError("No valid generated sequence was supplied for VAE update.")
+    if not current:
+        raise ValueError(
+            "No valid current-cycle sequence was supplied for VAE update."
+        )
+    candidate_set = current_set | set(historical)
     independent_replay = [
-        sequence for sequence in replay if sequence not in set(generated)
+        sequence for sequence in replay if sequence not in candidate_set
     ]
     if len(independent_replay) < 2:
         raise ValueError(
-            "At least two replay sequences disjoint from generated candidates "
-            "are required."
+            "At least two replay sequences disjoint from current and historical "
+            "candidates are required."
         )
 
     rng = np.random.default_rng(config.seed)
-    total = max(
-        config.min_training_size,
-        math.ceil(len(generated) / config.generated_fraction),
+    source_counts = _training_source_counts(
+        len(current),
+        len(historical),
+        config,
     )
+    total = source_counts.total
     validation_count = max(1, int(round(total * config.validation_fraction)))
     if len(independent_replay) <= validation_count:
         raise ValueError("The short-peptide replay pool is too small for validation.")
@@ -337,22 +549,40 @@ def update_vae(
     replay_pool = [
         independent_replay[int(index)] for index in order[validation_count:]
     ]
-    generated_count = max(
-        1,
-        min(total - 1, int(round(total * config.generated_fraction))),
+    sampled_current, sampled_current_preferences = _sample_candidate_pool(
+        current,
+        current_preferences,
+        source_counts.current,
+        rng,
+        include_all=True,
     )
-    replay_count = total - generated_count
+    sampled_historical, sampled_historical_preferences = _sample_candidate_pool(
+        historical,
+        historical_preferences,
+        source_counts.historical,
+        rng,
+        include_all=source_counts.historical >= len(historical),
+    )
     training_sequences = [
-        *_balanced_generated_sample(generated, generated_count, rng),
-        *rng.choice(replay_pool, size=replay_count, replace=True).tolist(),
+        *sampled_current,
+        *sampled_historical,
+        *rng.choice(
+            replay_pool,
+            size=source_counts.replay,
+            replace=True,
+        ).tolist(),
     ]
-    property_mask = np.asarray(
-        [True] * generated_count + [False] * replay_count,
-        dtype=bool,
+    training_preferences = np.concatenate(
+        [
+            sampled_current_preferences,
+            sampled_historical_preferences,
+            np.full(source_counts.replay, -1, dtype=np.int32),
+        ]
     )
     permutation = rng.permutation(total)
     training_sequences = [training_sequences[int(index)] for index in permutation]
-    property_mask = property_mask[permutation]
+    training_preferences = training_preferences[permutation]
+    property_mask = training_preferences >= 0
     training_tokens = encode_sequences(training_sequences, max_length=config.max_length)
     validation_tokens = encode_sequences(
         validation_sequences,
@@ -368,6 +598,10 @@ def update_vae(
     if int(getattr(property_predictor, "max_length")) != config.max_length:
         raise ValueError("Property predictor and VAE must use the same max_length.")
     optimizer = keras.optimizers.Adam(config.learning_rate)
+    preference_vectors = tf.convert_to_tensor(
+        guidance.preference_vectors,
+        dtype=tf.float32,
+    )
     history: list[dict[str, float | int]] = []
     batches_per_epoch = math.ceil(total / config.batch_size)
     for epoch in range(1, config.epochs + 1):
@@ -386,6 +620,10 @@ def update_vae(
             indices = epoch_order[start : start + config.batch_size]
             tokens = tf.convert_to_tensor(training_tokens[indices], dtype=tf.int32)
             guided = tf.convert_to_tensor(property_mask[indices], dtype=tf.bool)
+            batch_preference_indices = tf.convert_to_tensor(
+                training_preferences[indices],
+                dtype=tf.int32,
+            )
             with tf.GradientTape() as tape:
                 z_mean, z_log_var, z = encoder(tokens, training=True)
                 logits = decoder(z, training=True)
@@ -398,10 +636,9 @@ def update_vae(
                 )
                 guided_count = int(tf.shape(guided_logits)[0].numpy())
                 if guided_count:
-                    preferences = preference_tensor(
-                        guided_count,
-                        guidance,
-                        offset=(epoch - 1) * total + start,
+                    preferences = tf.gather(
+                        preference_vectors,
+                        tf.boolean_mask(batch_preference_indices, guided),
                     )
                     property_loss, _ = property_loss_from_logits(
                         guided_logits,
@@ -463,9 +700,10 @@ def update_vae(
     elif kl / max(latent_dim, 1) < config.min_kl_per_dimension:
         reasons.append("latent_kl_below_minimum")
     length_pool = np.asarray(
-        [len(sequence) for sequence in [*generated, *replay]],
+        [len(sequence) for sequence in training_sequences],
         dtype=np.int32,
     )
+    candidate_references = [*current, *historical]
     generation = _generation_metrics(
         decoder,
         latent_dim=latent_dim,
@@ -473,7 +711,7 @@ def update_vae(
         sample_count=config.diagnostic_samples,
         temperature=config.temperature,
         seed=config.seed,
-        reference_sequences=generated,
+        reference_sequences=candidate_references,
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     output_encoder = output_dir / "encoder.keras"
@@ -484,9 +722,34 @@ def update_vae(
         "accepted": not reasons,
         "training_examples": total,
         "validation_examples": len(validation_sequences),
-        "unique_generated_candidates": len(generated),
-        "generated_training_fraction": generated_count / total,
-        "short_peptide_replay_training_fraction": replay_count / total,
+        "unique_current_candidates_available": len(current),
+        "unique_historical_candidates_available": len(historical),
+        "unique_current_candidates_used": len(set(sampled_current)),
+        "unique_historical_candidates_used": len(set(sampled_historical)),
+        "current_candidate_training_examples": source_counts.current,
+        "historical_candidate_training_examples": source_counts.historical,
+        "historical_candidate_target_examples": (
+            source_counts.historical_target
+        ),
+        "historical_candidate_shortfall_reassigned_to_current": (
+            source_counts.historical_target - source_counts.historical
+        ),
+        "short_peptide_replay_training_examples": source_counts.replay,
+        "current_candidate_training_fraction": source_counts.current / total,
+        "historical_candidate_training_fraction": (
+            source_counts.historical / total
+        ),
+        "short_peptide_replay_training_fraction": source_counts.replay / total,
+        "guided_training_fraction": float(np.mean(property_mask)),
+        "current_candidate_training_examples_by_preference": np.bincount(
+            sampled_current_preferences,
+            minlength=preference_count,
+        ),
+        "historical_candidate_training_examples_by_preference": np.bincount(
+            sampled_historical_preferences,
+            minlength=preference_count,
+        ),
+        "history_fallback_applied": source_counts.history_fallback_applied,
         "epochs_completed": len(history),
         "updated_reconstruction_loss": reconstruction,
         "updated_kl_loss": kl,
@@ -502,8 +765,19 @@ def update_vae(
             "reconstruction + beta * KL + property_loss_weight * "
             "smooth_Tchebycheff(robust_saturated_MIC, robust_saturated_HC50)"
         ),
-        "property_loss_scope": "selected generated candidates only",
+        "property_loss_scope": (
+            "current-cycle and historical candidates; original preference "
+            "labels preserved"
+        ),
+        "historical_candidate_scope": (
+            "qualified, preference-balanced, diverse candidates from earlier "
+            "cycles in the same run"
+        ),
         "short_peptide_replay_scope": "reconstruction and KL only",
+        "validation_scope": (
+            "held out from this update's replay samples; not independent of "
+            "the original VAE pretraining data"
+        ),
         "model_adoption": "no old/new performance comparison; numerical and KL checks only",
         "metrics": metrics,
         "reasons": reasons,

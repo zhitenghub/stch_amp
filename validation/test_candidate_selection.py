@@ -174,6 +174,32 @@ def test_selection_rejects_high_identity_candidates():
     assert selection.sequences == (sequences[0],)
 
 
+def test_selection_excludes_candidates_close_to_current_cycle():
+    sequences = ("ACDEFGHIKLM", "PQRSTVWYACD")
+    pool = CandidatePool()
+    pool.add(
+        sequences,
+        np.asarray([[0.1, 0.1], [0.1, 0.1]]),
+        tuple(_quality_record(sequence) for sequence in sequences),
+        np.asarray([0, 1]),
+        _tchebycheff(),
+    )
+
+    selection = select_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=2,
+            diversity_identity_threshold=0.80,
+        ),
+        preference_count=5,
+        diversity_reference_sequences=("ACDEFGHIKLN",),
+    )
+
+    assert selection.sequences == (sequences[1],)
+    assert selection.metrics["diversity_reference_count"] == 1
+
+
 def test_archive_keeps_each_selected_sequence_once():
     sequence = "ACDEFGHIKLM"
     pool = CandidatePool()

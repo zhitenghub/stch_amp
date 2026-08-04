@@ -291,6 +291,7 @@ def select_candidates(
     quality_config: CandidateQualityConfig,
     generation_config: CandidateGenerationConfig,
     preference_count: int,
+    diversity_reference_sequences: Sequence[str] = (),
 ) -> CandidateSelection:
     """Select quality candidates evenly across configured preference vectors."""
 
@@ -310,6 +311,9 @@ def select_candidates(
                 "target_selected": generation_config.target_selected,
                 "target_reached": False,
                 "selected_by_preference": [0] * preference_count,
+                "diversity_reference_count": len(
+                    tuple(dict.fromkeys(diversity_reference_sequences))
+                ),
             },
         )
     feasible = np.asarray(
@@ -342,6 +346,15 @@ def select_candidates(
     diversity = _DiversityIndex(
         generation_config.diversity_identity_threshold
     )
+    reference_sequences = tuple(
+        dict.fromkeys(
+            str(sequence).strip().upper()
+            for sequence in diversity_reference_sequences
+            if str(sequence).strip()
+        )
+    )
+    for sequence in reference_sequences:
+        diversity.add(sequence)
 
     def try_add(index: int) -> bool:
         if index in selected_set:
@@ -401,6 +414,7 @@ def select_candidates(
         "diversity_identity_threshold": (
             generation_config.diversity_identity_threshold
         ),
+        "diversity_reference_count": len(reference_sequences),
     }
     return CandidateSelection(
         tuple(sequences[index] for index in selected_indices),
