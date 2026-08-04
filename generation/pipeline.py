@@ -64,29 +64,51 @@ def _next_proposal_batch_size(
     )
 
 
-def _monitor_tchebycheff_score(
+def _monitor_tchebycheff_metrics(
     objectives: np.ndarray,
+    feasible: Sequence[bool] | np.ndarray,
     config: TchebycheffConfig,
-) -> float:
-    """Return one reproducible lower-is-better score for fixed VAE samples."""
+) -> dict[str, object]:
+    """Summarize property losses for basic-feasible fixed VAE samples."""
 
     values = np.asarray(objectives, dtype=np.float64)
     if values.ndim != 2 or values.shape[1] != 2 or not len(values):
         raise ValueError("Monitor objectives must have non-empty shape [N, 2].")
     if not np.all(np.isfinite(values)):
         raise ValueError("Monitor objectives contain a non-finite value.")
+    feasible_mask = np.asarray(feasible, dtype=bool)
+    if feasible_mask.shape != (len(values),):
+        raise ValueError("Monitor feasible mask must have shape [N].")
+    property_values = values[feasible_mask]
+    if not len(property_values):
+        raise ValueError(
+            "Monitor has no basic-feasible samples with property predictions."
+        )
+
     vectors = np.asarray(config.preference_vectors, dtype=np.float64)
-    preferences = vectors[np.arange(len(values)) % len(vectors)]
     ideal = np.asarray(config.ideal_point, dtype=np.float64)
-    scaled = preferences * (values - ideal)
+    scaled = vectors[None, :, :] * (
+        property_values[:, None, :] - ideal[None, None, :]
+    )
     temperature = float(config.smooth_temperature)
     normalized = scaled / temperature
-    maxima = np.max(normalized, axis=1, keepdims=True)
+    maxima = np.max(normalized, axis=2, keepdims=True)
     scores = temperature * (
-        maxima[:, 0]
-        + np.log(np.sum(np.exp(normalized - maxima), axis=1))
+        maxima[:, :, 0]
+        + np.log(np.sum(np.exp(normalized - maxima), axis=2))
     )
-    return float(np.mean(scores))
+    losses_by_preference = np.mean(scores, axis=0)
+    mean_objectives = np.mean(property_values, axis=0)
+    return {
+        "monitor_scope": "basic_feasible_fixed_decoder_samples",
+        "monitor_scored_sample_count": int(len(property_values)),
+        "monitor_tchebycheff_loss": float(np.mean(losses_by_preference)),
+        "monitor_tchebycheff_loss_by_preference": [
+            float(value) for value in losses_by_preference
+        ],
+        "monitor_mean_mic_objective": float(mean_objectives[0]),
+        "monitor_mean_hc50_objective": float(mean_objectives[1]),
+    }
 
 
 def _annotate_selection(
@@ -367,9 +389,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     cycle_summaries: list[dict[str, object]] = []
     latent_centres: tuple[str, ...] = ()
     latent_centre_origins: tuple[str, ...] = ()
-    previous_target_fraction: float | None = None
-    previous_tchebycheff_score: float | None = None
-    previous_cycle_updated = False
+    previous_tchebycheff_loss: float | None = None
     stagnant_count = 0
     stop_reason: str | None = None
     secondary_decoders: list[object] = []
@@ -453,15 +473,16 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 fixed_batch,
                 quality_config,
             )
-            monitor_score = _monitor_tchebycheff_score(
+            monitor_metrics = _monitor_tchebycheff_metrics(
                 fixed_batch.objectives,
+                fixed_batch.feasible,
                 guidance_config,
             )
             fixed_metrics.update(
                 {
                     "measurement_scope": "fixed_decoder_samples",
                     "seed": stopping_config.monitor_seed,
-                    "monitor_tchebycheff_score": monitor_score,
+                    **monitor_metrics,
                 }
             )
             _write_json(cycle_dir / "vae_fixed_metrics.json", fixed_metrics)
@@ -600,17 +621,15 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             archive.add_selection(selection)
 
             completed_cycles = cycle + 1
+            monitor_loss = float(
+                monitor_metrics["monitor_tchebycheff_loss"]
+            )
             stop = assess_iteration_stop(
                 completed_cycles=completed_cycles,
-                previous_target_fraction=previous_target_fraction,
-                current_target_fraction=float(
-                    fixed_metrics["target_quality_fraction"]
-                ),
-                previous_tchebycheff_score=previous_tchebycheff_score,
-                current_tchebycheff_score=monitor_score,
+                previous_tchebycheff_loss=previous_tchebycheff_loss,
+                current_tchebycheff_loss=monitor_loss,
                 final_candidate_count=len(archive),
                 previous_stagnant_count=stagnant_count,
-                updated_vae_has_been_evaluated=previous_cycle_updated,
                 config=stopping_config,
             )
             stagnant_count = stop.stagnant_count
@@ -691,11 +710,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             }
             cycle_summaries.append(cycle_summary)
             _write_json(cycle_dir / "summary.json", cycle_summary)
-            previous_target_fraction = float(
-                fixed_metrics["target_quality_fraction"]
-            )
-            previous_tchebycheff_score = monitor_score
-            previous_cycle_updated = vae_updated
+            previous_tchebycheff_loss = monitor_loss
             print(
                 f"cycle={cycle:03d} decoded={raw_count} "
                 f"selected={len(selection.sequences)} "
