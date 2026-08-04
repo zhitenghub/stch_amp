@@ -10,12 +10,11 @@
   },
   "stopping": {
     "min_cycles": 3,
-    "max_cycles": 15,
+    "max_cycles": 20,
     "patience": 3,
-    "monitor_sample_count": 256,
+    "monitor_sample_count": 1024,
     "monitor_seed": 31,
-    "min_target_fraction_gain": 0.01,
-    "min_tchebycheff_score_gain": 0.01,
+    "min_tchebycheff_loss_decrease": 0.002,
     "min_final_candidates": 1
   },
   "vae": {
