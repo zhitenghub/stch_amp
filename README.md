@@ -179,15 +179,20 @@ outputs/experiment_NN/
 │   ├── predictions.sqlite
 │   └── reproducibility/
 └── generation/
+    ├── all_candidates.fasta
+    ├── all_candidates.csv
+    ├── all_candidates_audited.csv
     ├── final_candidates.fasta
     ├── final_candidates.csv
-    ├── final_candidates_audited.csv
     └── run_summary.json
 ```
 
 - `training/`：VAE、性质 Encoder、MIC 和 HC50 模型及训练指标；
 - `intermediate/`：各周期候选、评分、VAE 更新记录和预测缓存；
-- `generation/`：跨周期去重后的最终计算候选及运行摘要。
+- `generation/all_candidates.*`：跨周期去重后的全部候选及独立 CNN 复核；
+- `generation/final_candidates.*`：主模型保守预测与独立 CNN 均满足
+  MIC ≤ 16 μM、HC50 ≥ 100 μM 的最终计算候选；
+- `generation/run_summary.json`：运行摘要。所有预测候选仍需湿实验确认。
 
 ## 代码结构
 

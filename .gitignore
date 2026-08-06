@@ -71,3 +71,6 @@ external/peptide_dashboard/
 *.tar.gz
 *.tgz
 *.rar
+
+# Local reference-paper library
+/apaper/
