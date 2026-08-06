@@ -1,16 +1,25 @@
 {
   "project_root": "..",
   "data": {
-    "mic_data_dir": "data",
-    "species": ["EC", "EF", "ES", "KP", "PA", "SA"],
-    "hc50_train_csv": "external/hemopi2/Dataset/cross_val_dataset.csv",
-    "hc50_test_csv": "external/hemopi2/Dataset/independent_dataset.csv"
+    "mic_csv": "data/processed/properties/mic.csv",
+    "hc50_csv": "data/processed/properties/hc50.csv",
+    "split_manifest": "data/splits/qmap_split_0.csv",
+    "species": [
+      "Acinetobacter baumannii",
+      "Enterococcus faecalis",
+      "Enterococcus faecium",
+      "Enterobacter cloacae",
+      "Escherichia coli",
+      "Klebsiella pneumoniae",
+      "Pseudomonas aeruginosa",
+      "Staphylococcus aureus",
+      "Staphylococcus epidermidis"
+    ]
   },
   "split": {
     "mic": {
-      "train_fraction": 0.8,
+      "train_fraction": 0.9,
       "validation_fraction": 0.1,
-      "test_fraction": 0.1,
       "seed": 29,
       "similarity_kmer_size": 3,
       "similarity_jaccard_threshold": 0.5
@@ -84,6 +93,17 @@
     "output_dir": "${AMP_OUTPUT_ROOT}/training/properties"
   },
   "aggregation": {
+    "objective_species": [
+      "Acinetobacter baumannii",
+      "Enterococcus faecalis",
+      "Enterococcus faecium",
+      "Enterobacter cloacae",
+      "Escherichia coli",
+      "Klebsiella pneumoniae",
+      "Pseudomonas aeruginosa",
+      "Staphylococcus aureus",
+      "Staphylococcus epidermidis"
+    ],
     "mean_weight": 0.7,
     "weakest_weight": 0.3
   }

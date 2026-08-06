@@ -20,7 +20,7 @@
   "vae": {
     "encoder_path": "${AMP_OUTPUT_ROOT}/training/vae/encoder.keras",
     "decoder_path": "${AMP_OUTPUT_ROOT}/training/vae/decoder.keras",
-    "replay_csv": "data/pretraining/short_peptides.csv",
+    "replay_csv": "data/processed/pretraining/short_peptides.csv",
     "sequence_column": "sequence",
     "latent_dim": 64,
     "temperature": 0.85,

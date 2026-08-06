@@ -1,7 +1,7 @@
 {
   "project_root": "..",
   "data": {
-    "pretrain_csv": "data/pretraining/ampsphere_short.csv",
+    "pretrain_csv": "data/processed/pretraining/ampsphere_short.csv",
     "sequence_column": "sequence",
     "minimum_length": 11,
     "maximum_length": 19,

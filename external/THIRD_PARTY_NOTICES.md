@@ -23,8 +23,8 @@ published HemoPI2 prediction model during generation.
 - Upstream: <https://github.com/raghavagps/HemoPI2>
 - Pinned commit: `2b67a5c85422b25ae847100ebaa81ad586950928`
 - License: GNU General Public License v3.0, retained at
-  `external/hemopi2/LICENSE.txt`.
-- Provenance: `external/hemopi2/SOURCE_INFO.json`.
+  `data/raw/properties/hemopi2/LICENSE.txt`.
+- Provenance: `data/raw/properties/hemopi2/SOURCE_INFO.json`.
 - Citation: Rathore et al., *Prediction of hemolytic peptides and their
   hemolytic concentration*, Communications Biology 8, 176 (2025),
   <https://doi.org/10.1038/s42003-025-07615-w>.
@@ -32,6 +32,24 @@ published HemoPI2 prediction model during generation.
 The retained input files are:
 
 ```text
-external/hemopi2/Dataset/cross_val_dataset.csv
-external/hemopi2/Dataset/independent_dataset.csv
+data/raw/properties/hemopi2/cross_val_dataset.csv
+data/raw/properties/hemopi2/independent_dataset.csv
 ```
+
+## QMAP MIC and HC50 benchmark data
+
+The property-data command downloads a fixed QMAP dataset revision and uses
+`qmap-benchmark==0.1.1` to construct homology-aware development and test roles.
+QMAP consensus labels take precedence over exact local overlaps; disagreements
+remain in a separate audit report.
+
+- Dataset: <https://huggingface.co/datasets/anthol42/qmap_benchmark_2025>
+- Pinned revision: `cf5ff24fd963f293ff4bc24e5933b411bec1bf33`
+- File hashes: `configs/property_data.json`
+- Citation: Lavertu et al., *QMAP: a benchmark for standardized evaluation of
+  antimicrobial peptide MIC and hemolytic activity regression*, Scientific
+  Reports (2026), <https://doi.org/10.1038/s41598-026-56004-8>.
+
+The upstream dataset card does not currently state a redistribution license.
+For that reason, raw QMAP files and derived label tables are excluded from Git
+and are downloaded directly from the pinned upstream revision by each user.

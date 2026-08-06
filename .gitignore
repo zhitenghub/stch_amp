@@ -48,20 +48,19 @@ wandb/
 *.joblib
 *.sav
 
-# Large downloaded and derived pretraining data
-data/uniref-cropped.csv
-data/raw/
-data/pretraining/ampsphere_short.csv
-data/pretraining/short_peptides.csv
+# Large downloaded and derived datasets
+data/raw/pretraining/
+data/raw/properties/qmap/
+data/processed/pretraining/ampsphere_short.csv
+data/processed/pretraining/short_peptides.csv
+data/processed/pretraining/short_peptides.json
+data/processed/properties/
+data/splits/
+data/reports/property_data.json
+data/reports/label_conflicts.csv
 
-# Large external predictor assets; retain the small HC50 source data and license
-external/hemopi2/*
-!external/hemopi2/Dataset/
-external/hemopi2/Dataset/*
-!external/hemopi2/Dataset/cross_val_dataset.csv
-!external/hemopi2/Dataset/independent_dataset.csv
-!external/hemopi2/LICENSE.txt
-!external/hemopi2/SOURCE_INFO.json
+# Large external predictor assets
+external/hemopi2/
 external/toxinpred3/
 external/peptide_dashboard/
 

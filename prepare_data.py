@@ -35,9 +35,13 @@ AMPSPHERE_MD5 = "bbb91749c8e176b4cb36ccec50c1b791"
 AMPSPHERE_FILENAME = "AMPSphere_v.2021-03.faa.gz"
 
 PROJECT_DIR = Path(__file__).resolve().parent
-DEFAULT_UNIREF_PATH = PROJECT_DIR / "data" / "uniref-cropped.csv"
-DEFAULT_AMPSPHERE_PATH = PROJECT_DIR / "data" / "raw" / AMPSPHERE_FILENAME
-DEFAULT_OUTPUT_DIR = PROJECT_DIR / "data" / "pretraining"
+DEFAULT_UNIREF_PATH = (
+    PROJECT_DIR / "data" / "raw" / "pretraining" / "uniref-cropped.csv"
+)
+DEFAULT_AMPSPHERE_PATH = (
+    PROJECT_DIR / "data" / "raw" / "pretraining" / AMPSPHERE_FILENAME
+)
+DEFAULT_OUTPUT_DIR = PROJECT_DIR / "data" / "processed" / "pretraining"
 
 
 @dataclass(frozen=True)
