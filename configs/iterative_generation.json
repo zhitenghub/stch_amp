@@ -47,7 +47,6 @@
       "mic_target_um": 16.0,
       "hc50_target_um": 100.0,
       "uncertainty_weight": 1.0,
-      "saturation_temperature": 0.25,
       "ood_penalty_weight": 0.25,
       "support_k": 5
     },
@@ -114,7 +113,7 @@
     "epochs": 3,
     "batch_size": 128,
     "current_candidate_fraction": 0.5,
-    "historical_candidate_fraction": 0.2,
+    "historical_candidate_fraction": 0.3,
     "no_history_current_candidate_fraction": 0.6,
     "min_training_size": 1024,
     "validation_fraction": 0.1,
