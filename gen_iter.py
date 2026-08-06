@@ -35,6 +35,37 @@ from .vae.decoder_utils import sample_decoder
 from .vae.tchebycheff import TchebycheffConfig, optimize_latents
 
 
+ALL_CANDIDATE_COLUMNS = (
+    "sequence",
+    "length",
+    "rule_unique_residues",
+    "rule_hydrophobic_fraction",
+    "rule_net_charge",
+    "broad_mic_um",
+    "robust_broad_mic_um",
+    "broad_log10_mic_uncertainty",
+    "hc50_um",
+    "robust_hc50_um",
+    "log10_hc50_uncertainty",
+    "mic_support_distance",
+    "hc50_support_distance",
+    "F1",
+    "F2",
+    "tchebycheff_preference_weights",
+    "tchebycheff_score",
+    "source_cycle",
+)
+
+FINAL_CANDIDATE_COLUMNS = (
+    *ALL_CANDIDATE_COLUMNS,
+    "audit_broad_mic_um",
+    "audit_hc50_um",
+    "primary_robust_targets_met",
+    "audit_targets_met",
+    "both_models_targets_met",
+)
+
+
 def _known_kwargs(cls: type, values: Mapping[str, Any]) -> dict[str, Any]:
     names = {field.name for field in fields(cls)}
     unknown = sorted(set(values).difference(names))
@@ -102,6 +133,8 @@ def _write_candidate_csv(
     objectives: np.ndarray,
     violations: np.ndarray,
     records: Sequence[Mapping[str, Any]],
+    *,
+    fieldnames: Sequence[str] | None = None,
 ) -> None:
     values = np.asarray(objectives, dtype=np.float64)
     if values.shape != (len(sequences), 2):
@@ -120,19 +153,30 @@ def _write_candidate_csv(
         )
         rows.append(row)
     path.parent.mkdir(parents=True, exist_ok=True)
+    selected_fieldnames = list(fieldnames) if fieldnames is not None else None
     if not rows:
-        path.write_text(
-            "sequence,F1,F2,constraint_violation,feasible\n",
-            encoding="utf-8",
-        )
+        empty_fields = selected_fieldnames or [
+            "sequence",
+            "F1",
+            "F2",
+            "constraint_violation",
+            "feasible",
+        ]
+        with path.open("w", newline="", encoding="utf-8") as handle:
+            csv.DictWriter(handle, fieldnames=empty_fields).writeheader()
         return
-    fieldnames: list[str] = []
-    for row in rows:
-        for key in row:
-            if key not in fieldnames:
-                fieldnames.append(key)
+    if selected_fieldnames is None:
+        selected_fieldnames = []
+        for row in rows:
+            for key in row:
+                if key not in selected_fieldnames:
+                    selected_fieldnames.append(key)
     with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=selected_fieldnames,
+            extrasaction="ignore",
+        )
         writer.writeheader()
         writer.writerows(rows)
 
@@ -632,28 +676,38 @@ def generate_fixed_vae_samples(
     return sequences
 
 
-def _write_final_candidates(output_dir: Path, archive: CandidateArchive) -> None:
+def _write_all_candidates(output_dir: Path, archive: CandidateArchive) -> None:
     sequences, objectives, source_records, preferences, scores = archive.arrays()
     records: list[dict[str, object]] = []
     for index, record in enumerate(source_records):
         annotated = dict(record)
+        annotated["broad_mic_um"] = 10.0 ** float(
+            annotated["broad_log10_mic_score"]
+        )
+        annotated["robust_broad_mic_um"] = 10.0 ** float(
+            annotated["robust_broad_log10_mic"]
+        )
+        annotated["robust_hc50_um"] = 10.0 ** float(
+            annotated["robust_log10_hc50"]
+        )
         annotated["selected_for_final_archive"] = True
         annotated["tchebycheff_preference_index"] = int(preferences[index])
         annotated["tchebycheff_score"] = float(scores[index])
         records.append(annotated)
     _write_candidate_csv(
-        output_dir / "final_candidates.csv",
+        output_dir / "all_candidates.csv",
         sequences,
         objectives,
         np.zeros(len(sequences), dtype=np.float64),
         records,
+        fieldnames=ALL_CANDIDATE_COLUMNS,
     )
     write_fasta(
         (
             (f"final_{index + 1:05d}", sequence)
             for index, sequence in enumerate(sequences)
         ),
-        output_dir / "final_candidates.fasta",
+        output_dir / "all_candidates.fasta",
     )
 
 
@@ -686,6 +740,8 @@ def _write_independent_audit(
     main_records: Sequence[Mapping[str, object]],
     audit_predictor: DifferentiablePropertyPredictor,
     objective_config: RobustObjectiveConfig,
+    *,
+    final_candidates_path: Path | None = None,
 ) -> dict[str, object]:
     """Check candidates with frozen CNNs that never guide optimization."""
 
@@ -698,9 +754,25 @@ def _write_independent_audit(
             np.empty((0, 2), dtype=np.float64),
             np.empty(0, dtype=np.float64),
             (),
+            fieldnames=(
+                FINAL_CANDIDATE_COLUMNS
+                if final_candidates_path is not None
+                else None
+            ),
         )
+        if final_candidates_path is not None:
+            _write_candidate_csv(
+                final_candidates_path,
+                (),
+                np.empty((0, 2), dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+                (),
+                fieldnames=FINAL_CANDIDATE_COLUMNS,
+            )
+            write_fasta((), final_candidates_path.with_suffix(".fasta"))
         return {
             "candidate_count": 0,
+            "both_models_target_pass_count": 0,
             "target_agreement_fraction": None,
             "mic_rank_correlation": None,
             "hc50_rank_correlation": None,
@@ -742,11 +814,20 @@ def _write_independent_audit(
     records: list[dict[str, object]] = []
     for index, main_record in enumerate(main_records):
         record = dict(main_record)
+        record["broad_mic_um"] = 10.0 ** float(primary_raw_mic[index])
+        record["robust_broad_mic_um"] = 10.0 ** float(
+            primary_robust_mic[index]
+        )
+        record["robust_hc50_um"] = 10.0 ** float(
+            primary_robust_hc50[index]
+        )
         record.update(
             {
                 "audit_model_role": "independent_CNN_check_only",
                 "audit_broad_log10_mic": float(audit_mic[index]),
                 "audit_log10_hc50": float(audit_hc50[index]),
+                "audit_broad_mic_um": 10.0 ** float(audit_mic[index]),
+                "audit_hc50_um": 10.0 ** float(audit_hc50[index]),
                 "audit_mic_delta_from_primary_raw": float(
                     audit_mic[index] - primary_raw_mic[index]
                 ),
@@ -755,6 +836,9 @@ def _write_independent_audit(
                 ),
                 "primary_robust_targets_met": bool(main_pass[index]),
                 "audit_targets_met": bool(audit_pass[index]),
+                "both_models_targets_met": bool(
+                    main_pass[index] and audit_pass[index]
+                ),
                 "audit_target_agreement": bool(
                     main_pass[index] == audit_pass[index]
                 ),
@@ -767,7 +851,33 @@ def _write_independent_audit(
         main_objectives,
         np.zeros(len(sequences), dtype=np.float64),
         records,
+        fieldnames=(
+            FINAL_CANDIDATE_COLUMNS
+            if final_candidates_path is not None
+            else None
+        ),
     )
+    both_pass = main_pass & audit_pass
+    if final_candidates_path is not None:
+        passed_indices = np.flatnonzero(both_pass)
+        passed_sequences = tuple(sequences[index] for index in passed_indices)
+        passed_objectives = main_objectives[passed_indices]
+        passed_records = tuple(records[index] for index in passed_indices)
+        _write_candidate_csv(
+            final_candidates_path,
+            passed_sequences,
+            passed_objectives,
+            np.zeros(len(passed_sequences), dtype=np.float64),
+            passed_records,
+            fieldnames=FINAL_CANDIDATE_COLUMNS,
+        )
+        write_fasta(
+            (
+                (f"both_models_passed_{index + 1:05d}", sequence)
+                for index, sequence in enumerate(passed_sequences)
+            ),
+            final_candidates_path.with_suffix(".fasta"),
+        )
     agreement = main_pass == audit_pass
     summary: dict[str, object] = {
         "candidate_count": len(sequences),
@@ -790,6 +900,7 @@ def _write_independent_audit(
         ),
         "primary_target_pass_count": int(np.count_nonzero(main_pass)),
         "audit_target_pass_count": int(np.count_nonzero(audit_pass)),
+        "both_models_target_pass_count": int(np.count_nonzero(both_pass)),
         "target_agreement_fraction": float(np.mean(agreement)),
         "disagreement_count": int(np.count_nonzero(~agreement)),
     }

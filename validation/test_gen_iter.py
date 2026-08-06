@@ -336,3 +336,29 @@ def test_independent_audit_records_disagreement_without_changing_objectives(
     assert summary["disagreement_count"] == 1
     assert rows[0]["F1"] == "0.1"
     assert rows[1]["audit_target_agreement"] == "False"
+
+    compact_path = tmp_path / "all_candidates_audited.csv"
+    passed_path = tmp_path / "final_candidates.csv"
+    compact_summary = _write_independent_audit(
+        compact_path,
+        sequences,
+        objectives,
+        records,
+        FakeAuditPredictor(),
+        RobustObjectiveConfig(
+            mic_target_um=16.0,
+            hc50_target_um=100.0,
+        ),
+        final_candidates_path=passed_path,
+    )
+
+    with compact_path.open(newline="", encoding="utf-8") as handle:
+        compact_rows = list(csv.DictReader(handle))
+    with passed_path.open(newline="", encoding="utf-8") as handle:
+        passed_rows = list(csv.DictReader(handle))
+    assert compact_summary["both_models_target_pass_count"] == 1
+    assert len(compact_rows[0]) == 23
+    assert len(passed_rows) == 1
+    assert passed_rows[0]["sequence"] == sequences[0]
+    assert passed_rows[0]["both_models_targets_met"] == "True"
+    assert passed_path.with_suffix(".fasta").is_file()

@@ -17,7 +17,7 @@ from ..gen_iter import (
     _known_kwargs,
     _load_vae_models,
     _write_candidate_csv,
-    _write_final_candidates,
+    _write_all_candidates,
     _write_guidance_history,
     _write_independent_audit,
     _write_json,
@@ -770,21 +770,24 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     finally:
         evaluator.close()
 
-    _write_final_candidates(output_dir, archive)
+    _write_all_candidates(output_dir, archive)
     sequences, objectives, records, _, _ = archive.arrays()
     if audit_predictor is None:
         final_audit = None
-        final_audit_path = None
+        all_candidates_audited_path = None
+        final_candidates_path = None
     else:
-        final_audit_path = output_dir / "final_candidates_audited.csv"
+        all_candidates_audited_path = output_dir / "all_candidates_audited.csv"
+        final_candidates_path = output_dir / "final_candidates.csv"
         with tf.device("/CPU:0"):
             final_audit = _write_independent_audit(
-                final_audit_path,
+                all_candidates_audited_path,
                 sequences,
                 objectives,
                 records,
                 audit_predictor,
                 objective_config,
+                final_candidates_path=final_candidates_path,
             )
     summary = {
         "config": str(Path(config_path).resolve()),
@@ -796,11 +799,28 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         "robust_objective_config": asdict(objective_config),
         "cycles_completed": len(cycle_summaries),
         "stop_reason": stop_reason,
-        "final_candidate_count": len(archive),
-        "final_candidates_fasta": str(output_dir / "final_candidates.fasta"),
-        "final_candidates_csv": str(output_dir / "final_candidates.csv"),
-        "final_candidates_audited_csv": (
-            None if final_audit_path is None else str(final_audit_path)
+        "all_candidate_count": len(archive),
+        "final_candidate_count": (
+            None
+            if final_audit is None
+            else int(final_audit["both_models_target_pass_count"])
+        ),
+        "all_candidates_fasta": str(output_dir / "all_candidates.fasta"),
+        "all_candidates_csv": str(output_dir / "all_candidates.csv"),
+        "all_candidates_audited_csv": (
+            None
+            if all_candidates_audited_path is None
+            else str(all_candidates_audited_path)
+        ),
+        "final_candidates_csv": (
+            None
+            if final_candidates_path is None
+            else str(final_candidates_path)
+        ),
+        "final_candidates_fasta": (
+            None
+            if final_candidates_path is None
+            else str(final_candidates_path.with_suffix(".fasta"))
         ),
         "final_independent_audit": final_audit,
         "cycles": cycle_summaries,
