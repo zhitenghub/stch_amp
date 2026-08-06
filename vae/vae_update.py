@@ -36,7 +36,7 @@ class VAEUpdateConfig:
     epochs: int = 3
     batch_size: int = 128
     current_candidate_fraction: float = 0.50
-    historical_candidate_fraction: float = 0.20
+    historical_candidate_fraction: float = 0.30
     no_history_current_candidate_fraction: float = 0.60
     min_training_size: int = 1024
     validation_fraction: float = 0.10

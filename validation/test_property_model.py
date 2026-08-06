@@ -429,7 +429,6 @@ def test_robust_objectives_are_pessimistic_saturating_and_differentiable(
             mic_target_um=1.0,
             hc50_target_um=1.0,
             uncertainty_weight=1.0,
-            saturation_temperature=0.25,
             ood_penalty_weight=0.25,
             support_k=2,
         ),
@@ -443,8 +442,8 @@ def test_robust_objectives_are_pessimistic_saturating_and_differentiable(
     )
     assert result.log10_hc50[0] == pytest.approx(2.0, abs=1e-5)
     assert result.robust_log10_hc50[0] == pytest.approx(1.0, abs=1e-5)
-    assert result.mic_target_loss[0] > 0.9
-    assert result.hc50_target_loss[0] < 0.01
+    assert result.mic_target_loss[0] == pytest.approx(1.0, abs=1e-5)
+    assert result.hc50_target_loss[0] == pytest.approx(0.0, abs=1e-7)
     assert result.mic_ood_penalty[0] > 0.0
     assert result.hc50_ood_penalty[0] > 0.0
 

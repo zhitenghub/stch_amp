@@ -38,17 +38,16 @@ DEFAULT_SPECIES = ("EC", "EF", "ES", "KP", "PA", "SA")
 
 @dataclass(frozen=True)
 class RobustObjectiveConfig:
-    """Configuration for bounded, uncertainty-aware property objectives."""
+    """Configuration for thresholded, uncertainty-aware property objectives."""
 
     mic_target_um: float = 16.0
     hc50_target_um: float = 100.0
     uncertainty_weight: float = 1.0
-    saturation_temperature: float = 0.25
     ood_penalty_weight: float = 0.0
     support_k: int = 5
 
     def __post_init__(self) -> None:
-        for name in ("mic_target_um", "hc50_target_um", "saturation_temperature"):
+        for name in ("mic_target_um", "hc50_target_um"):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be positive and finite.")
@@ -1379,10 +1378,6 @@ class DifferentiablePropertyPredictor:
             hc50_log.dtype,
         ) * hc50_log_uncertainty
 
-        temperature = tf.cast(
-            self.objective_config.saturation_temperature,
-            mic_log.dtype,
-        )
         mic_target = tf.cast(
             math.log10(self.objective_config.mic_target_um),
             mic_log.dtype,
@@ -1391,16 +1386,8 @@ class DifferentiablePropertyPredictor:
             math.log10(self.objective_config.hc50_target_um),
             hc50_log.dtype,
         )
-        per_species_mic_loss = temperature * tf.nn.softplus(
-            (robust_mic_log - mic_target) / temperature
-        )
-        mic_target_loss = (
-            self.mean_weight * tf.reduce_mean(per_species_mic_loss, axis=1)
-            + self.weakest_weight * tf.reduce_max(per_species_mic_loss, axis=1)
-        )
-        hc50_target_loss = temperature * tf.nn.softplus(
-            (hc50_target - robust_hc50_log) / temperature
-        )
+        mic_target_loss = tf.nn.relu(robust_broad_mic - mic_target)
+        hc50_target_loss = tf.nn.relu(hc50_target - robust_hc50_log)
 
         mic_support_distance, mic_support_excess = self._support_distance(
             probabilities,
