@@ -33,7 +33,17 @@ from ..sequence.similarity_groups import kmer_jaccard_groups
 from ..vae.seq_vae import MaskedMeanPooling, TransformerBlock
 
 
-DEFAULT_SPECIES = ("EC", "EF", "ES", "KP", "PA", "SA")
+DEFAULT_SPECIES = (
+    "Acinetobacter baumannii",
+    "Enterococcus faecalis",
+    "Enterococcus faecium",
+    "Enterobacter cloacae",
+    "Escherichia coli",
+    "Klebsiella pneumoniae",
+    "Pseudomonas aeruginosa",
+    "Staphylococcus aureus",
+    "Staphylococcus epidermidis",
+)
 
 
 @dataclass(frozen=True)
@@ -613,66 +623,58 @@ def build_hc50_audit_model(
 
 
 def load_mic_rows(
-    data_dir: str | Path,
+    path: str | Path,
     species: Sequence[str] = DEFAULT_SPECIES,
     *,
     max_length: int = 60,
 ) -> pd.DataFrame:
-    """Load Activity=-log10(MIC_uM) tables as explicit MIC records."""
+    """Load one normalized, species-conditioned MIC table."""
 
     if len(species) != len(set(species)):
         raise ValueError("species contains duplicate identifiers.")
-    frames: list[pd.DataFrame] = []
-    for species_name in species:
-        path = Path(data_dir) / f"{species_name}.csv"
-        if not path.is_file():
-            raise FileNotFoundError(f"MIC dataset was not found: {path}")
-        frame = pd.read_csv(path)
-        missing = {"Sequence", "Activity"}.difference(frame.columns)
-        if missing:
-            raise ValueError(f"{path} is missing columns: {sorted(missing)}")
-        selected = frame.loc[:, ["Sequence", "Activity"]].copy()
-        selected["Sequence"] = selected["Sequence"].astype(str).map(
-            normalize_sequence
-        )
-        selected["Activity"] = pd.to_numeric(
-            selected["Activity"],
-            errors="coerce",
-        )
-        selected["Species"] = str(species_name)
-        if "Database_ID" in frame:
-            selected["Database_ID"] = frame["Database_ID"].fillna("").astype(str)
-        else:
-            selected["Database_ID"] = ""
-        frames.append(selected)
-    combined = pd.concat(frames, ignore_index=True)
+    source = Path(path)
+    if not source.is_file():
+        raise FileNotFoundError(f"MIC dataset was not found: {source}")
+    frame = pd.read_csv(source)
+    required = {"Sequence", "Species", "MIC_uM"}
+    missing = required.difference(frame.columns)
+    if missing:
+        raise ValueError(f"{source} is missing columns: {sorted(missing)}")
+    optional = [
+        name
+        for name in ("Source", "Source_IDs", "SourceRows")
+        if name in frame.columns
+    ]
+    combined = frame.loc[:, [*sorted(required), *optional]].copy()
+    combined["Sequence"] = combined["Sequence"].astype(str)
+    combined["Species"] = combined["Species"].astype(str)
+    combined["MIC_uM"] = pd.to_numeric(combined["MIC_uM"], errors="coerce")
+    requested_species = tuple(str(value) for value in species)
+    available_species = set(combined["Species"])
+    absent = set(requested_species).difference(available_species)
+    if absent:
+        raise ValueError(f"MIC data are missing species: {sorted(absent)}")
+    combined = combined.loc[
+        combined["Species"].isin(requested_species)
+    ].reset_index(drop=True)
+    mic_values = combined["MIC_uM"].to_numpy(dtype=np.float64)
     valid = (
         combined["Sequence"].map(is_standard_sequence)
+        & (combined["Sequence"].map(normalize_sequence) == combined["Sequence"])
         & combined["Sequence"].str.len().between(1, max_length)
-        & np.isfinite(combined["Activity"].to_numpy(dtype=np.float64))
+        & np.isfinite(mic_values)
+        & (mic_values > 0.0)
     )
     if not bool(valid.all()):
         raise ValueError(f"MIC data contain {int((~valid).sum())} invalid rows.")
-    combined["Log10MIC_uM"] = -combined["Activity"].to_numpy(dtype=np.float64)
-    combined["MIC_uM"] = np.power(10.0, combined["Log10MIC_uM"])
-    if not np.all(np.isfinite(combined["MIC_uM"])) or bool(
-        (combined["MIC_uM"] <= 0.0).any()
-    ):
-        raise ValueError("MIC conversion produced a non-positive or non-finite value.")
-    grouped = (
-        combined.groupby(["Sequence", "Species"], as_index=False, sort=True)
-        .agg(
-            Log10MIC_uM=("Log10MIC_uM", "median"),
-            SourceRows=("Log10MIC_uM", "size"),
-            Database_IDs=(
-                "Database_ID",
-                lambda values: ";".join(sorted(set(value for value in values if value))),
-            ),
+    duplicate = combined.duplicated(["Sequence", "Species"], keep=False)
+    if bool(duplicate.any()):
+        raise ValueError(
+            "MIC data contain duplicate Sequence+Species keys; resolve them "
+            "during property-data preparation."
         )
-        .reset_index(drop=True)
-    )
-    grouped["MIC_uM"] = np.power(10.0, grouped["Log10MIC_uM"])
-    return grouped
+    combined["Log10MIC_uM"] = np.log10(mic_values)
+    return combined.sort_values(["Species", "Sequence"]).reset_index(drop=True)
 
 
 def load_hc50_rows(
@@ -686,32 +688,34 @@ def load_hc50_rows(
     if not source.is_file():
         raise FileNotFoundError(f"HC50 dataset was not found: {source}")
     frame = pd.read_csv(source)
-    missing = {"SEQUENCE", "μM"}.difference(frame.columns)
+    missing = {"Sequence", "HC50_uM"}.difference(frame.columns)
     if missing:
         raise ValueError(f"{source} is missing columns: {sorted(missing)}")
-    rows = frame.loc[:, ["SEQUENCE", "μM"]].copy()
-    rows["Sequence"] = rows["SEQUENCE"].astype(str).map(normalize_sequence)
-    rows["HC50_uM"] = pd.to_numeric(rows["μM"], errors="coerce")
+    optional = [
+        name
+        for name in ("Source", "Source_IDs", "SourceRows")
+        if name in frame.columns
+    ]
+    rows = frame.loc[:, ["Sequence", "HC50_uM", *optional]].copy()
+    rows["Sequence"] = rows["Sequence"].astype(str)
+    rows["HC50_uM"] = pd.to_numeric(rows["HC50_uM"], errors="coerce")
     hc50 = rows["HC50_uM"].to_numpy(dtype=np.float64)
     valid = (
         rows["Sequence"].map(is_standard_sequence)
+        & (rows["Sequence"].map(normalize_sequence) == rows["Sequence"])
         & rows["Sequence"].str.len().between(1, max_length)
         & np.isfinite(hc50)
         & (hc50 > 0.0)
     )
     if not bool(valid.all()):
         raise ValueError(f"HC50 data contain {int((~valid).sum())} invalid rows.")
-    rows["Log10HC50_uM"] = np.log10(hc50)
-    grouped = (
-        rows.groupby("Sequence", as_index=False, sort=True)
-        .agg(
-            Log10HC50_uM=("Log10HC50_uM", "median"),
-            SourceRows=("Log10HC50_uM", "size"),
+    if bool(rows["Sequence"].duplicated(keep=False).any()):
+        raise ValueError(
+            "HC50 data contain duplicate Sequence keys; resolve them during "
+            "property-data preparation."
         )
-        .reset_index(drop=True)
-    )
-    grouped["HC50_uM"] = np.power(10.0, grouped["Log10HC50_uM"])
-    return grouped
+    rows["Log10HC50_uM"] = np.log10(hc50)
+    return rows.sort_values("Sequence").reset_index(drop=True)
 
 
 def similarity_group_split(
@@ -1068,6 +1072,26 @@ class DifferentiablePropertyPredictor:
             hc50_metadata = json.load(handle)
 
         self.species = tuple(str(value) for value in mic_metadata["species_order"])
+        self.objective_species = tuple(
+            str(value)
+            for value in mic_metadata.get("objective_species", self.species)
+        )
+        if not self.objective_species or len(self.objective_species) != len(
+            set(self.objective_species)
+        ):
+            raise ValueError("MIC objective species must be non-empty and unique.")
+        unknown_objective_species = set(self.objective_species).difference(
+            self.species
+        )
+        if unknown_objective_species:
+            raise ValueError(
+                "MIC objective species are absent from the trained model: "
+                f"{sorted(unknown_objective_species)}"
+            )
+        self._objective_species_indices = np.asarray(
+            [self.species.index(name) for name in self.objective_species],
+            dtype=np.int32,
+        )
         self.max_length = int(mic_metadata["max_length"])
         if int(hc50_metadata["max_length"]) != self.max_length:
             raise ValueError("MIC and HC50 predictors must use the same max_length.")
@@ -1147,6 +1171,7 @@ class DifferentiablePropertyPredictor:
             ),
             "robust_objectives": asdict(self.objective_config),
             "species_order": self.species,
+            "objective_species": self.objective_species,
             "max_length": self.max_length,
             "runtime_versions": {
                 "tensorflow": str(tf.__version__),
@@ -1330,6 +1355,15 @@ class DifferentiablePropertyPredictor:
             mic_member_z * mic_scales[None, None, :]
             + mic_means[None, None, :]
         )
+        objective_indices = tf.convert_to_tensor(
+            self._objective_species_indices,
+            dtype=tf.int32,
+        )
+        objective_member_log = tf.gather(
+            mic_member_log,
+            objective_indices,
+            axis=2,
+        )
         mic_z = tf.reduce_mean(mic_member_z, axis=0)
         mic_z_uncertainty = _stable_standard_deviation(mic_member_z, axis=0)
         mic_log = tf.reduce_mean(mic_member_log, axis=0)
@@ -1342,17 +1376,22 @@ class DifferentiablePropertyPredictor:
             mic_log.dtype,
         ) * mic_log_uncertainty
         member_broad_mic = (
-            self.mean_weight * tf.reduce_mean(mic_member_log, axis=2)
-            + self.weakest_weight * tf.reduce_max(mic_member_log, axis=2)
+            self.mean_weight * tf.reduce_mean(objective_member_log, axis=2)
+            + self.weakest_weight * tf.reduce_max(objective_member_log, axis=2)
         )
         broad_mic = tf.reduce_mean(member_broad_mic, axis=0)
         broad_mic_uncertainty = _stable_standard_deviation(
             member_broad_mic,
             axis=0,
         )
+        objective_robust_mic_log = tf.gather(
+            robust_mic_log,
+            objective_indices,
+            axis=1,
+        )
         robust_broad_mic = (
-            self.mean_weight * tf.reduce_mean(robust_mic_log, axis=1)
-            + self.weakest_weight * tf.reduce_max(robust_mic_log, axis=1)
+            self.mean_weight * tf.reduce_mean(objective_robust_mic_log, axis=1)
+            + self.weakest_weight * tf.reduce_max(objective_robust_mic_log, axis=1)
         )
 
         hc50_member_z = self._member_standardized_hc50(

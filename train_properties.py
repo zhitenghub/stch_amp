@@ -433,7 +433,8 @@ def _stratified_regression_metrics(
         dtype=np.float64,
     )
     length_masks = {
-        "1-19": (lengths >= 1) & (lengths <= 19),
+        "5-10": (lengths >= 5) & (lengths <= 10),
+        "11-19": (lengths >= 11) & (lengths <= 19),
         "20-29": (lengths >= 20) & (lengths <= 29),
         "30-35": (lengths >= 30) & (lengths <= 35),
         "36-40": (lengths >= 36) & (lengths <= 40),
@@ -561,6 +562,17 @@ def _write_json(path: Path, value: object) -> None:
         json.dump(value, handle, indent=2, ensure_ascii=False, allow_nan=False)
 
 
+def _concat_without_attrs(frames: Sequence[pd.DataFrame]) -> pd.DataFrame:
+    """Concatenate frames without comparing NumPy-valued pandas attrs."""
+
+    plain_frames: list[pd.DataFrame] = []
+    for frame in frames:
+        plain = frame.copy()
+        plain.attrs = {}
+        plain_frames.append(plain)
+    return pd.concat(plain_frames, ignore_index=True)
+
+
 def _similarity_config(config: Mapping[str, object]) -> dict[str, float | int]:
     return {
         "seed": int(config["seed"]),
@@ -573,17 +585,14 @@ def _prepare_mic_splits(
     rows: pd.DataFrame,
     *,
     species: Sequence[str],
+    benchmark_manifest: pd.DataFrame,
     split_config: Mapping[str, object],
 ) -> dict[str, pd.DataFrame]:
-    splits = similarity_group_split(
+    splits = _benchmark_aware_splits(
         rows,
-        fractions={
-            "train": float(split_config["train_fraction"]),
-            "validation": float(split_config["validation_fraction"]),
-            "test": float(split_config["test_fraction"]),
-        },
+        benchmark_manifest=benchmark_manifest,
+        split_config=split_config,
         required_column="Species",
-        **_similarity_config(split_config),
     )
     means, scales = per_species_statistics(splits["train"], species)
     species_to_index = {name: index for index, name in enumerate(species)}
@@ -614,15 +623,13 @@ def _prepare_mic_splits(
 def _prepare_hc50_splits(
     rows: pd.DataFrame,
     *,
+    benchmark_manifest: pd.DataFrame,
     split_config: Mapping[str, object],
 ) -> dict[str, pd.DataFrame]:
-    splits = similarity_group_split(
+    splits = _benchmark_aware_splits(
         rows,
-        fractions={
-            "train": float(split_config["train_fraction"]),
-            "validation": float(split_config["validation_fraction"]),
-        },
-        **_similarity_config(split_config),
+        benchmark_manifest=benchmark_manifest,
+        split_config=split_config,
     )
     mean, scale = scalar_statistics(splits["train"]["Log10HC50_uM"])
     for frame in splits.values():
@@ -630,6 +637,79 @@ def _prepare_hc50_splits(
             frame["Log10HC50_uM"].to_numpy(dtype=np.float32) - mean
         ) / scale
     splits["train"].attrs["normalization"] = (mean, scale)
+    return splits
+
+
+def _benchmark_aware_splits(
+    rows: pd.DataFrame,
+    *,
+    benchmark_manifest: pd.DataFrame,
+    split_config: Mapping[str, object],
+    required_column: str | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Use a fixed QMAP test set, then split its allowed development pool."""
+
+    required_manifest_columns = {"Sequence", "Role"}
+    missing = required_manifest_columns.difference(benchmark_manifest.columns)
+    if missing:
+        raise ValueError(
+            f"QMAP split manifest is missing columns: {sorted(missing)}"
+        )
+    if bool(benchmark_manifest["Sequence"].duplicated(keep=False).any()):
+        raise ValueError("QMAP split manifest contains duplicate sequences.")
+    allowed_roles = {"development", "excluded_similar", "test"}
+    observed_roles = set(benchmark_manifest["Role"].astype(str))
+    unknown_roles = observed_roles.difference(allowed_roles)
+    if unknown_roles:
+        raise ValueError(f"QMAP split manifest has invalid roles: {unknown_roles}")
+
+    assigned = rows.merge(
+        benchmark_manifest.loc[:, ["Sequence", "Role"]],
+        on="Sequence",
+        how="left",
+        validate="many_to_one",
+    )
+    if bool(assigned["Role"].isna().any()):
+        missing_count = int(assigned["Role"].isna().sum())
+        raise ValueError(
+            f"QMAP split manifest is missing {missing_count} labeled rows."
+        )
+    development = assigned.loc[assigned["Role"] == "development"].drop(
+        columns="Role"
+    )
+    test = assigned.loc[assigned["Role"] == "test"].drop(columns="Role")
+    if development.empty or test.empty:
+        raise ValueError("QMAP split must provide development and test labels.")
+    splits = similarity_group_split(
+        development,
+        fractions={
+            "train": float(split_config["train_fraction"]),
+            "validation": float(split_config["validation_fraction"]),
+        },
+        required_column=required_column,
+        **_similarity_config(split_config),
+    )
+    if required_column is not None:
+        required_values = set(rows[required_column].astype(str))
+        test_values = set(test[required_column].astype(str))
+        missing_test_values = required_values.difference(test_values)
+        if missing_test_values:
+            raise ValueError(
+                "QMAP test split is missing configured species: "
+                f"{sorted(missing_test_values)}"
+            )
+    test = test.reset_index(drop=True)
+    test["SimilarityGroup"] = -1
+    test["Split"] = "test"
+    split_metadata = {
+        "method": "QMAP fixed test split with >=0.60 identity exclusion",
+        "excluded_similar_rows": int(
+            np.count_nonzero(assigned["Role"] == "excluded_similar")
+        ),
+        "test_rows": int(len(test)),
+    }
+    splits["train"].attrs["benchmark"] = split_metadata
+    splits["test"] = test
     return splits
 
 
@@ -929,6 +1009,19 @@ def main() -> None:
     ):
         raise ValueError("Broad-spectrum aggregation weights must sum to one.")
     species = tuple(data_config.get("species", DEFAULT_SPECIES))
+    objective_species = tuple(
+        str(value) for value in aggregation.get("objective_species", species)
+    )
+    if not objective_species or len(objective_species) != len(
+        set(objective_species)
+    ):
+        raise ValueError("aggregation.objective_species must be non-empty and unique.")
+    unknown_objective_species = set(objective_species).difference(species)
+    if unknown_objective_species:
+        raise ValueError(
+            "aggregation.objective_species must be a subset of data.species: "
+            f"{sorted(unknown_objective_species)}"
+        )
     max_length = int(model_config["max_length"])
     pretrained_encoder_value = model_config.get("pretrained_encoder_path")
     if not isinstance(pretrained_encoder_value, str) or not (
@@ -971,14 +1064,25 @@ def main() -> None:
     output_dir = resolve_path(base_dir, training_config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    benchmark_manifest_path = resolve_path(
+        base_dir,
+        data_config["split_manifest"],
+    )
+    if not benchmark_manifest_path.is_file():
+        raise FileNotFoundError(
+            f"QMAP split manifest was not found: {benchmark_manifest_path}. "
+            "Run property-data preparation first."
+        )
+    benchmark_manifest = pd.read_csv(benchmark_manifest_path)
     mic_rows = load_mic_rows(
-        resolve_path(base_dir, data_config["mic_data_dir"]),
+        resolve_path(base_dir, data_config["mic_csv"]),
         species,
         max_length=max_length,
     )
     mic_splits = _prepare_mic_splits(
         mic_rows,
         species=species,
+        benchmark_manifest=benchmark_manifest,
         split_config=split_config["mic"],
     )
     mic_means, mic_scales = mic_splits["train"].attrs["normalization"]
@@ -1063,21 +1167,23 @@ def main() -> None:
         )
         for name, frame in mic_splits.items()
     }
-    mic_manifest = pd.concat(mic_splits.values(), ignore_index=True)
+    mic_manifest = _concat_without_attrs(tuple(mic_splits.values()))
     mic_manifest.to_csv(output_dir / "mic_split_manifest.csv", index=False)
     mic_rows.to_csv(output_dir / "normalized_mic.csv", index=False)
     mic_grouping = dict(
         mic_splits["train"].attrs.get("similarity_grouping", {})
     )
+    mic_benchmark = dict(mic_splits["train"].attrs.get("benchmark", {}))
     mic_metadata = {
         "model_type": (
             "pretrained_species_conditioned_differentiable_transformer_ensemble"
         ),
         "pretrained_encoder": pretrained_encoder_record,
         "target": "log10(MIC_uM)",
-        "target_conversion": "log10(MIC_uM) = -source Activity",
+        "target_conversion": "log10 of explicit MIC in micromolar",
         "target_direction": "lower is stronger",
         "species_order": list(species),
+        "objective_species": list(objective_species),
         "max_length": max_length,
         "normalization": {
             "fit_split": "train only",
@@ -1093,7 +1199,7 @@ def main() -> None:
             ),
         },
         "data": {
-            "source_dir": str(resolve_path(base_dir, data_config["mic_data_dir"])),
+            "source_csv": str(resolve_path(base_dir, data_config["mic_csv"])),
             "rows": int(len(mic_rows)),
             "rows_by_species": {
                 name: int(np.count_nonzero(mic_rows["Species"] == name))
@@ -1105,9 +1211,14 @@ def main() -> None:
             ],
         },
         "split": {
-            "method": "connected amino-acid k-mer Jaccard similarity groups",
+            "method": (
+                "QMAP fixed test split with >=0.60 global-identity exclusion; "
+                "development train/validation use connected k-mer groups"
+            ),
+            "manifest": str(benchmark_manifest_path),
             **_similarity_config(split_config["mic"]),
             **mic_grouping,
+            **mic_benchmark,
             "rows": {
                 name: int(len(frame)) for name, frame in mic_splits.items()
             },
@@ -1154,29 +1265,16 @@ def main() -> None:
         "metrics": mic_metrics,
     }
 
-    hc50_train_rows = load_hc50_rows(
-        resolve_path(base_dir, data_config["hc50_train_csv"]),
+    hc50_rows = load_hc50_rows(
+        resolve_path(base_dir, data_config["hc50_csv"]),
         max_length=max_length,
     )
-    hc50_test_rows = load_hc50_rows(
-        resolve_path(base_dir, data_config["hc50_test_csv"]),
-        max_length=max_length,
-    )
-    overlap = set(hc50_train_rows["Sequence"]).intersection(
-        hc50_test_rows["Sequence"]
-    )
-    if overlap:
-        raise ValueError(
-            "The official HC50 independent set overlaps the training source."
-        )
     hc50_splits = _prepare_hc50_splits(
-        hc50_train_rows,
+        hc50_rows,
+        benchmark_manifest=benchmark_manifest,
         split_config=split_config["hc50"],
     )
     hc50_mean, hc50_scale = hc50_splits["train"].attrs["normalization"]
-    hc50_test_rows["StandardizedTarget"] = (
-        hc50_test_rows["Log10HC50_uM"].to_numpy(dtype=np.float32) - hc50_mean
-    ) / hc50_scale
     hc50_seeds = tuple(
         int(value)
         for value in training_config.get("hc50_ensemble_seeds", [seed])
@@ -1249,19 +1347,18 @@ def main() -> None:
             scale=hc50_scale,
             max_length=max_length,
             batch_size=int(training_config["batch_size"]),
-            include_stratified=name == "independent_test",
+            include_stratified=name == "test",
         )
-        for name, frame in {
-            **hc50_splits,
-            "independent_test": hc50_test_rows,
-        }.items()
+        for name, frame in hc50_splits.items()
     }
-    hc50_manifest = pd.concat(hc50_splits.values(), ignore_index=True)
+    hc50_manifest = _concat_without_attrs(tuple(hc50_splits.values()))
     hc50_manifest.to_csv(output_dir / "hc50_split_manifest.csv", index=False)
-    hc50_train_rows.to_csv(output_dir / "normalized_hc50_train.csv", index=False)
-    hc50_test_rows.to_csv(output_dir / "normalized_hc50_test.csv", index=False)
+    hc50_rows.to_csv(output_dir / "normalized_hc50.csv", index=False)
     hc50_grouping = dict(
         hc50_splits["train"].attrs.get("similarity_grouping", {})
+    )
+    hc50_benchmark = dict(
+        hc50_splits["train"].attrs.get("benchmark", {})
     )
     hc50_metadata = {
         "model_type": (
@@ -1272,7 +1369,7 @@ def main() -> None:
         "target_direction": "higher is safer",
         "max_length": max_length,
         "normalization": {
-            "fit_split": "training source train split only",
+            "fit_split": "QMAP-compatible training split only",
             "mean": float(hc50_mean),
             "std": float(hc50_scale),
         },
@@ -1293,24 +1390,22 @@ def main() -> None:
             ],
         },
         "data": {
-            "training_source": str(
-                resolve_path(base_dir, data_config["hc50_train_csv"])
-            ),
-            "independent_test_source": str(
-                resolve_path(base_dir, data_config["hc50_test_csv"])
-            ),
-            "training_source_rows": int(len(hc50_train_rows)),
-            "independent_test_rows": int(len(hc50_test_rows)),
-            "exact_sequence_overlap": 0,
+            "source_csv": str(resolve_path(base_dir, data_config["hc50_csv"])),
+            "rows": int(len(hc50_rows)),
         },
         "split": {
-            "method": "connected amino-acid k-mer Jaccard similarity groups",
+            "method": (
+                "QMAP fixed test split with >=0.60 global-identity exclusion; "
+                "development train/validation use connected k-mer groups"
+            ),
+            "manifest": str(benchmark_manifest_path),
             **_similarity_config(split_config["hc50"]),
             **hc50_grouping,
+            **hc50_benchmark,
             "rows": {
                 name: int(len(frame)) for name, frame in hc50_splits.items()
             },
-            "independent_test": "official HemoPI2 independent dataset",
+            "test": "QMAP fixed benchmark split",
         },
         "training": {
             "epochs_requested": int(training_config["epochs"]),
@@ -1450,12 +1545,9 @@ def main() -> None:
                     scale=hc50_scale,
                     max_length=max_length,
                     batch_size=int(training_config["batch_size"]),
-                    include_stratified=name == "independent_test",
+                    include_stratified=name == "test",
                 )
-                for name, frame in {
-                    **hc50_splits,
-                    "independent_test": hc50_test_rows,
-                }.items()
+                for name, frame in hc50_splits.items()
             },
         },
     }

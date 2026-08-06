@@ -7,7 +7,7 @@ REPOSITORY_DIR="$(cd -- "${PROJECT_DIR}/.." && pwd)"
 
 usage() {
   printf '%s\n' \
-    "Usage: $0 {data|vae|property-pretrain|properties|generate} experiment_NN" \
+    "Usage: $0 {data|property-data|vae|property-pretrain|properties|generate} experiment_NN" \
     "" \
     "Run one stage after activating the iter environment."
 }
@@ -36,12 +36,18 @@ case "$1" in
     MODULE_NAME="amp_iterative_gen.prepare_data"
     MODULE_ARGS=(
       build
-      --uniref "${PROJECT_DIR}/data/uniref-cropped.csv"
-      --ampsphere "${PROJECT_DIR}/data/raw/AMPSphere_v.2021-03.faa.gz"
-      --output-dir "${PROJECT_DIR}/data/pretraining"
+      --uniref "${PROJECT_DIR}/data/raw/pretraining/uniref-cropped.csv"
+      --ampsphere "${PROJECT_DIR}/data/raw/pretraining/AMPSphere_v.2021-03.faa.gz"
+      --output-dir "${PROJECT_DIR}/data/processed/pretraining"
       --min-length 11
       --max-length 19
     )
+    STAGE_OUTPUT=""
+    ;;
+  property-data)
+    MODULE_NAME="amp_iterative_gen.prepare_property_data"
+    CONFIG_PATH="${PROJECT_DIR}/configs/property_data.json"
+    MODULE_ARGS=(build --config "${CONFIG_PATH}")
     STAGE_OUTPUT=""
     ;;
   vae)
@@ -99,16 +105,16 @@ fi
 if [[ "$1" == "data" ]]; then
   prepared_count=0
   for path in \
-    "${PROJECT_DIR}/data/pretraining/ampsphere_short.csv" \
-    "${PROJECT_DIR}/data/pretraining/short_peptides.csv" \
-    "${PROJECT_DIR}/data/pretraining/short_peptides.json"; do
+    "${PROJECT_DIR}/data/processed/pretraining/ampsphere_short.csv" \
+    "${PROJECT_DIR}/data/processed/pretraining/short_peptides.csv" \
+    "${PROJECT_DIR}/data/processed/pretraining/short_peptides.json"; do
     if [[ -f "${path}" ]]; then
       prepared_count=$((prepared_count + 1))
     fi
   done
   if ((prepared_count == 3)); then
     printf 'Prepared short-peptide data already exists: %s\n' \
-      "${PROJECT_DIR}/data/pretraining"
+      "${PROJECT_DIR}/data/processed/pretraining"
     exit 0
   fi
   if ((prepared_count != 0)); then
@@ -117,13 +123,37 @@ if [[ "$1" == "data" ]]; then
     exit 1
   fi
   for source in \
-    "${PROJECT_DIR}/data/uniref-cropped.csv" \
-    "${PROJECT_DIR}/data/raw/AMPSphere_v.2021-03.faa.gz"; do
+    "${PROJECT_DIR}/data/raw/pretraining/uniref-cropped.csv" \
+    "${PROJECT_DIR}/data/raw/pretraining/AMPSphere_v.2021-03.faa.gz"; do
     if [[ ! -f "${source}" ]]; then
       printf 'Required data-preparation input is missing: %s\n' "${source}" >&2
       exit 1
     fi
   done
+elif [[ "$1" == "property-data" ]]; then
+  property_count=0
+  for path in \
+    "${PROJECT_DIR}/data/processed/properties/mic.csv" \
+    "${PROJECT_DIR}/data/processed/properties/hc50.csv" \
+    "${PROJECT_DIR}/data/reports/property_data.json" \
+    "${PROJECT_DIR}/data/reports/label_conflicts.csv" \
+    "${PROJECT_DIR}/data/splits/qmap_split_0.csv" \
+    "${PROJECT_DIR}/data/splits/qmap_split_1.csv" \
+    "${PROJECT_DIR}/data/splits/qmap_split_2.csv" \
+    "${PROJECT_DIR}/data/splits/qmap_split_3.csv" \
+    "${PROJECT_DIR}/data/splits/qmap_split_4.csv"; do
+    [[ -f "${path}" ]] && property_count=$((property_count + 1))
+  done
+  if ((property_count == 9)); then
+    printf 'Prepared property data already exists: %s\n' \
+      "${PROJECT_DIR}/data/processed/properties"
+    exit 0
+  fi
+  if ((property_count != 0)); then
+    printf '%s\n' \
+      'Property-data preparation is incomplete; do not overwrite partial data.' >&2
+    exit 1
+  fi
 elif [[ -d "${STAGE_OUTPUT}" ]] && \
    [[ -n "$(find "${STAGE_OUTPUT}" -mindepth 1 -print -quit)" ]]; then
   printf 'Stage output is already non-empty: %s\n' "${STAGE_OUTPUT}" >&2
@@ -134,4 +164,24 @@ printf 'Experiment output: %s\n' "${OUTPUT_ROOT}"
 printf 'CUDA visible devices: %s\n' "${CUDA_VISIBLE_DEVICES}"
 
 cd "${REPOSITORY_DIR}"
+if [[ "$1" == "property-data" ]]; then
+  qmap_count=0
+  for path in \
+    "${PROJECT_DIR}/data/raw/properties/qmap/dbaasp.json" \
+    "${PROJECT_DIR}/data/raw/properties/qmap/benchmark_split_0.json" \
+    "${PROJECT_DIR}/data/raw/properties/qmap/benchmark_split_1.json" \
+    "${PROJECT_DIR}/data/raw/properties/qmap/benchmark_split_2.json" \
+    "${PROJECT_DIR}/data/raw/properties/qmap/benchmark_split_3.json" \
+    "${PROJECT_DIR}/data/raw/properties/qmap/benchmark_split_4.json"; do
+    [[ -f "${path}" ]] && qmap_count=$((qmap_count + 1))
+  done
+  if ((qmap_count == 0)); then
+    python -m amp_iterative_gen.prepare_property_data download \
+      --config "${CONFIG_PATH}"
+  elif ((qmap_count != 6)); then
+    printf '%s\n' \
+      'QMAP download is incomplete; restore all six fixed-revision files.' >&2
+    exit 1
+  fi
+fi
 exec python -m "${MODULE_NAME}" "${MODULE_ARGS[@]}"

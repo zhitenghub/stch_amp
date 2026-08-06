@@ -20,6 +20,7 @@ from amp_iterative_gen.predictors.property_model import (
 )
 from amp_iterative_gen.predictors.pretrain_encoder import build_property_encoder
 from amp_iterative_gen.train_properties import (
+    _benchmark_aware_splits,
     _bootstrap_similarity_groups,
     _build_support_artifact,
     _soften_model_inputs,
@@ -39,20 +40,35 @@ def _model_parameters() -> dict[str, int | float]:
     }
 
 
-def test_mic_loader_converts_activity_to_explicit_mic(tmp_path):
-    for species in ("EC", "PA"):
-        pd.DataFrame(
-            {
-                "Sequence": ["ACDE", "FGHI"],
-                "Activity": [-1.0, -2.0],
-                "Database_ID": ["DBAASP:1", "DBAASP:2"],
-            }
-        ).to_csv(tmp_path / f"{species}.csv", index=False)
+def test_mic_loader_reads_unique_explicit_mic_table(tmp_path):
+    path = tmp_path / "mic.csv"
+    pd.DataFrame(
+        {
+            "Sequence": ["ACDE", "FGHI", "ACDE", "FGHI"],
+            "Species": ["EC", "EC", "PA", "PA"],
+            "MIC_uM": [10.0, 100.0, 10.0, 100.0],
+            "Source": ["QMAP"] * 4,
+        }
+    ).to_csv(path, index=False)
 
-    rows = load_mic_rows(tmp_path, species=("EC", "PA"), max_length=6)
+    rows = load_mic_rows(path, species=("EC", "PA"), max_length=6)
 
-    assert rows["Log10MIC_uM"].tolist() == [1.0, 1.0, 2.0, 2.0]
-    assert rows["MIC_uM"].tolist() == [10.0, 10.0, 100.0, 100.0]
+    assert rows["Log10MIC_uM"].tolist() == [1.0, 2.0, 1.0, 2.0]
+    assert rows["MIC_uM"].tolist() == [10.0, 100.0, 10.0, 100.0]
+
+
+def test_mic_loader_rejects_duplicate_training_keys(tmp_path):
+    path = tmp_path / "mic.csv"
+    pd.DataFrame(
+        {
+            "Sequence": ["ACDE", "ACDE"],
+            "Species": ["EC", "EC"],
+            "MIC_uM": [10.0, 20.0],
+        }
+    ).to_csv(path, index=False)
+
+    with pytest.raises(ValueError, match=r"duplicate Sequence\+Species"):
+        load_mic_rows(path, species=("EC",), max_length=6)
 
 
 def test_ranking_loss_can_compare_only_matching_species():
@@ -110,6 +126,7 @@ def test_both_soft_input_models_pass_gradient_and_reload(tmp_path):
         json.dumps(
             {
                 "species_order": ["EC", "PA"],
+                "objective_species": ["PA"],
                 "max_length": 6,
                 "normalization": {
                     "mean_by_species": [1.0, 1.5],
@@ -141,6 +158,7 @@ def test_both_soft_input_models_pass_gradient_and_reload(tmp_path):
     result = predictor.predict(["ACDE"])
 
     assert result.objectives.shape == (1, 2)
+    assert predictor.objective_species == ("PA",)
     assert result.mic_um_by_species.shape == (1, 2)
     assert result.log10_mic_uncertainty_by_species.shape == (1, 2)
     assert np.isfinite(result.hc50_um[0])
@@ -305,6 +323,47 @@ def test_similarity_group_bootstrap_handles_array_attrs_and_is_repeatable():
     assert set(first.attrs) == {"bootstrap"}
     assert first.attrs["bootstrap"]["sampled_group_draws"] == 3
     assert "normalization" in rows.attrs
+
+
+def test_qmap_manifest_keeps_fixed_test_and_drops_similar_rows():
+    rows = pd.DataFrame(
+        {
+            "Sequence": ["ACDE", "FGHI", "KLMN", "PQRS", "TVWY", "RRKK"],
+            "Log10HC50_uM": np.arange(6, dtype=float),
+        }
+    )
+    manifest = pd.DataFrame(
+        {
+            "Sequence": rows["Sequence"],
+            "Role": [
+                "test",
+                "excluded_similar",
+                "development",
+                "development",
+                "development",
+                "development",
+            ],
+        }
+    )
+
+    splits = _benchmark_aware_splits(
+        rows,
+        benchmark_manifest=manifest,
+        split_config={
+            "train_fraction": 0.5,
+            "validation_fraction": 0.5,
+            "seed": 11,
+            "similarity_kmer_size": 2,
+            "similarity_jaccard_threshold": 1.0,
+        },
+    )
+
+    assert splits["test"]["Sequence"].tolist() == ["ACDE"]
+    used_sequences = set().union(
+        *(set(frame["Sequence"]) for frame in splits.values())
+    )
+    assert "FGHI" not in used_sequences
+    assert splits["train"].attrs["benchmark"]["excluded_similar_rows"] == 1
 
 
 def test_support_artifact_uses_labeled_training_embeddings(tmp_path):
@@ -476,6 +535,7 @@ def test_stratified_metrics_expose_length_and_charge_extrapolation():
         {
             "Sequence": [
                 "ACFGILMNPQ",
+                "ACFGILMNPQRSTVW",
                 "KK" + "A" * 18,
                 "K" * 6 + "A" * 24,
                 "K" * 9 + "A" * 29,
@@ -483,12 +543,13 @@ def test_stratified_metrics_expose_length_and_charge_extrapolation():
             ]
         }
     )
-    observed = np.arange(5, dtype=np.float64)
+    observed = np.arange(6, dtype=np.float64)
     predicted = observed + 1.0
 
     metrics = _stratified_regression_metrics(rows, observed, predicted)
 
-    assert metrics["by_length_aa"]["1-19"]["n"] == 1
+    assert metrics["by_length_aa"]["5-10"]["n"] == 1
+    assert metrics["by_length_aa"]["11-19"]["n"] == 1
     assert metrics["by_length_aa"]["36-40"]["n"] == 1
     assert metrics["by_length_aa"]["41-60"]["mae"] == pytest.approx(1.0)
     assert metrics["by_net_charge"]["(4,8]"]["n"] == 1

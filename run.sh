@@ -7,13 +7,19 @@ REPOSITORY_DIR="$(cd -- "${PROJECT_DIR}/.." && pwd)"
 OUTPUTS_DIR="${PROJECT_DIR}/outputs"
 VAE_CONFIG="${PROJECT_DIR}/configs/pretrain_vae.json"
 PROPERTY_PRETRAIN_CONFIG="${PROJECT_DIR}/configs/pretrain_properties.json"
+PROPERTY_DATA_CONFIG="${PROJECT_DIR}/configs/property_data.json"
 PROPERTY_CONFIG="${PROJECT_DIR}/configs/property_model.json"
 GENERATION_CONFIG="${PROJECT_DIR}/configs/iterative_generation.json"
-RAW_UNIREF="${PROJECT_DIR}/data/uniref-cropped.csv"
-RAW_AMPSPHERE="${PROJECT_DIR}/data/raw/AMPSphere_v.2021-03.faa.gz"
-AMPSPHERE_SHORT="${PROJECT_DIR}/data/pretraining/ampsphere_short.csv"
-SHORT_PEPTIDES="${PROJECT_DIR}/data/pretraining/short_peptides.csv"
-SHORT_PEPTIDES_METADATA="${PROJECT_DIR}/data/pretraining/short_peptides.json"
+RAW_UNIREF="${PROJECT_DIR}/data/raw/pretraining/uniref-cropped.csv"
+RAW_AMPSPHERE="${PROJECT_DIR}/data/raw/pretraining/AMPSphere_v.2021-03.faa.gz"
+AMPSPHERE_SHORT="${PROJECT_DIR}/data/processed/pretraining/ampsphere_short.csv"
+SHORT_PEPTIDES="${PROJECT_DIR}/data/processed/pretraining/short_peptides.csv"
+SHORT_PEPTIDES_METADATA="${PROJECT_DIR}/data/processed/pretraining/short_peptides.json"
+QMAP_DIR="${PROJECT_DIR}/data/raw/properties/qmap"
+PROPERTY_MIC="${PROJECT_DIR}/data/processed/properties/mic.csv"
+PROPERTY_HC50="${PROJECT_DIR}/data/processed/properties/hc50.csv"
+PROPERTY_REPORT="${PROJECT_DIR}/data/reports/property_data.json"
+PROPERTY_CONFLICTS="${PROJECT_DIR}/data/reports/label_conflicts.csv"
 
 RUN_TESTS=0
 DRY_RUN=0
@@ -23,7 +29,8 @@ usage() {
   printf '%s\n' \
     "Usage: $0 [--experiment NAME] [--with-tests] [--dry-run]" \
     "" \
-    "Prepares local 11-19 aa data, trains the VAE and MIC/HC50 models, then" \
+    "Prepares short-peptide and QMAP property data, trains the VAE and" \
+    "MIC/HC50 models, then" \
     "runs iterative Tchebycheff-guided generation. Without --experiment, the" \
     "next experiment_NN is selected."
 }
@@ -117,7 +124,8 @@ prepare_short_data() {
   local count
   count="$(prepared_file_count)"
   if ((count == 3)); then
-    printf 'Prepared short-peptide data: %s\n' "${PROJECT_DIR}/data/pretraining"
+    printf 'Prepared short-peptide data: %s\n' \
+      "${PROJECT_DIR}/data/processed/pretraining"
     return
   fi
   if ((count != 0)); then
@@ -144,24 +152,89 @@ prepare_short_data() {
   run_command python -m amp_iterative_gen.prepare_data build \
     --uniref "${RAW_UNIREF}" \
     --ampsphere "${RAW_AMPSPHERE}" \
-    --output-dir "${PROJECT_DIR}/data/pretraining" \
+    --output-dir "${PROJECT_DIR}/data/processed/pretraining" \
     --min-length 11 \
     --max-length 19
+}
+
+property_file_count() {
+  local path
+  local count=0
+  for path in \
+    "${PROPERTY_MIC}" \
+    "${PROPERTY_HC50}" \
+    "${PROPERTY_REPORT}" \
+    "${PROPERTY_CONFLICTS}" \
+    "${PROJECT_DIR}/data/splits/qmap_split_0.csv" \
+    "${PROJECT_DIR}/data/splits/qmap_split_1.csv" \
+    "${PROJECT_DIR}/data/splits/qmap_split_2.csv" \
+    "${PROJECT_DIR}/data/splits/qmap_split_3.csv" \
+    "${PROJECT_DIR}/data/splits/qmap_split_4.csv"; do
+    if [[ -f "${path}" ]]; then
+      count=$((count + 1))
+    fi
+  done
+  printf '%d' "${count}"
+}
+
+qmap_file_count() {
+  local path
+  local count=0
+  for path in \
+    "${QMAP_DIR}/dbaasp.json" \
+    "${QMAP_DIR}/benchmark_split_0.json" \
+    "${QMAP_DIR}/benchmark_split_1.json" \
+    "${QMAP_DIR}/benchmark_split_2.json" \
+    "${QMAP_DIR}/benchmark_split_3.json" \
+    "${QMAP_DIR}/benchmark_split_4.json"; do
+    if [[ -f "${path}" ]]; then
+      count=$((count + 1))
+    fi
+  done
+  printf '%d' "${count}"
+}
+
+prepare_property_data() {
+  local count qmap_count
+  count="$(property_file_count)"
+  if ((count == 9)); then
+    printf 'Prepared property data: %s\n' \
+      "${PROJECT_DIR}/data/processed/properties"
+    return
+  fi
+  if ((count != 0)); then
+    printf '%s\n' \
+      'Property-data preparation is incomplete. Remove each derived file' \
+      'explicitly before rebuilding, or restore all nine expected files.' >&2
+    exit 1
+  fi
+  qmap_count="$(qmap_file_count)"
+  if ((qmap_count == 0)); then
+    run_command python -m amp_iterative_gen.prepare_property_data download \
+      --config "${PROPERTY_DATA_CONFIG}"
+  elif ((qmap_count != 6)); then
+    printf '%s\n' \
+      'QMAP download is incomplete; restore all six fixed-revision files.' >&2
+    exit 1
+  fi
+  run_command python -m amp_iterative_gen.prepare_property_data build \
+    --config "${PROPERTY_DATA_CONFIG}"
 }
 
 for required in \
   "${VAE_CONFIG}" \
   "${PROPERTY_PRETRAIN_CONFIG}" \
+  "${PROPERTY_DATA_CONFIG}" \
   "${PROPERTY_CONFIG}" \
   "${GENERATION_CONFIG}" \
-  "${PROJECT_DIR}/data/EC.csv" \
-  "${PROJECT_DIR}/data/EF.csv" \
-  "${PROJECT_DIR}/data/ES.csv" \
-  "${PROJECT_DIR}/data/KP.csv" \
-  "${PROJECT_DIR}/data/PA.csv" \
-  "${PROJECT_DIR}/data/SA.csv" \
-  "${PROJECT_DIR}/external/hemopi2/Dataset/cross_val_dataset.csv" \
-  "${PROJECT_DIR}/external/hemopi2/Dataset/independent_dataset.csv"; do
+  "${PROJECT_DIR}/data/raw/properties/current_mic/EC.csv" \
+  "${PROJECT_DIR}/data/raw/properties/current_mic/EF.csv" \
+  "${PROJECT_DIR}/data/raw/properties/current_mic/ES.csv" \
+  "${PROJECT_DIR}/data/raw/properties/current_mic/KP.csv" \
+  "${PROJECT_DIR}/data/raw/properties/current_mic/PA.csv" \
+  "${PROJECT_DIR}/data/raw/properties/current_mic/SA.csv" \
+  "${PROJECT_DIR}/data/raw/properties/hemopi2/cross_val_dataset.csv" \
+  "${PROJECT_DIR}/data/raw/properties/hemopi2/independent_dataset.csv"; do
   if [[ ! -f "${required}" ]]; then
     printf 'Required input is missing: %s\n' "${required}" >&2
     exit 1
@@ -201,10 +274,15 @@ if ((RUN_TESTS == 1)); then
 fi
 
 prepare_short_data
+prepare_property_data
 
 if ((DRY_RUN == 0)); then
   if [[ "$(prepared_file_count)" != "3" ]]; then
     printf '%s\n' 'Short-peptide data preparation did not produce all outputs.' >&2
+    exit 1
+  fi
+  if [[ "$(property_file_count)" != "9" ]]; then
+    printf '%s\n' 'Property-data preparation did not produce all outputs.' >&2
     exit 1
   fi
   if [[ -d "${OUTPUT_ROOT}" ]] && [[ -n "$(find "${OUTPUT_ROOT}" -mindepth 1 -print -quit)" ]]; then
@@ -224,14 +302,16 @@ if ((DRY_RUN == 0)); then
   checksum_inputs=(
     configs/pretrain_vae.json
     configs/pretrain_properties.json
+    configs/property_data.json
     configs/property_model.json
     configs/iterative_generation.json
-    data/pretraining/ampsphere_short.csv
-    data/pretraining/short_peptides.csv
-    data/pretraining/short_peptides.json
-    data/EC.csv data/EF.csv data/ES.csv data/KP.csv data/PA.csv data/SA.csv
-    external/hemopi2/Dataset/cross_val_dataset.csv
-    external/hemopi2/Dataset/independent_dataset.csv
+    data/processed/pretraining/ampsphere_short.csv
+    data/processed/pretraining/short_peptides.csv
+    data/processed/pretraining/short_peptides.json
+    data/processed/properties/mic.csv
+    data/processed/properties/hc50.csv
+    data/splits/qmap_split_0.csv
+    data/reports/property_data.json
   )
   sha256sum "${checksum_inputs[@]}" > \
     "${OUTPUT_ROOT}/intermediate/reproducibility/input_checksums.sha256"
@@ -240,6 +320,7 @@ if ((DRY_RUN == 0)); then
   cp "${VAE_CONFIG}" "${config_snapshot_dir}/pretrain_vae.json"
   cp "${PROPERTY_PRETRAIN_CONFIG}" \
     "${config_snapshot_dir}/pretrain_properties.json"
+  cp "${PROPERTY_DATA_CONFIG}" "${config_snapshot_dir}/property_data.json"
   cp "${PROPERTY_CONFIG}" "${config_snapshot_dir}/property_model.json"
   cp "${GENERATION_CONFIG}" \
     "${config_snapshot_dir}/iterative_generation.json"
