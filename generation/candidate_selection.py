@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral
 from typing import Mapping, Sequence
 
 import numpy as np
 
+from ..sequence.fasta_utils import AMINO_ACIDS
 from ..vae.tchebycheff import TchebycheffConfig
 from .candidate_quality import CandidateQualityConfig, candidate_quality_mask
 
@@ -26,26 +27,47 @@ class CandidateGenerationConfig:
 
     proposal_batch_size: int = 2048
     guidance_batch_size: int = 128
+    min_proposals_before_stop: int = 4096
     target_selected: int = 1000
     max_proposals: int = 20_000
     diversity_identity_threshold: float = 0.80
+    composition_signature_size: int = 2
+    composition_pool_factor: int = 4
     seed: int = 2025
 
     def __post_init__(self) -> None:
         for name in (
             "proposal_batch_size",
             "guidance_batch_size",
+            "min_proposals_before_stop",
             "target_selected",
             "max_proposals",
         ):
             _positive_integer(name, getattr(self, name))
         if self.max_proposals < self.target_selected:
             raise ValueError("max_proposals must be at least target_selected.")
+        if self.min_proposals_before_stop > self.max_proposals:
+            raise ValueError(
+                "min_proposals_before_stop cannot exceed max_proposals."
+            )
         threshold = float(self.diversity_identity_threshold)
         if not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
             raise ValueError(
                 "diversity_identity_threshold must be finite and in [0, 1]."
             )
+        if (
+            isinstance(self.composition_signature_size, bool)
+            or not isinstance(self.composition_signature_size, Integral)
+        ):
+            raise TypeError("composition_signature_size must be an integer.")
+        if not 0 <= self.composition_signature_size <= len(AMINO_ACIDS):
+            raise ValueError(
+                "composition_signature_size must be in [0, 20]."
+            )
+        _positive_integer(
+            "composition_pool_factor",
+            self.composition_pool_factor,
+        )
         if isinstance(self.seed, bool) or not isinstance(self.seed, Integral):
             raise TypeError("seed must be an integer.")
         if int(self.seed) < 0:
@@ -285,6 +307,181 @@ class _DiversityIndex:
         return True
 
 
+def _composition_signature(sequence: str, size: int) -> tuple[str, ...]:
+    """Return the most abundant residue types with deterministic tie-breaking."""
+
+    if size == 0:
+        return ()
+    counts = {residue: sequence.count(residue) for residue in AMINO_ACIDS}
+    ranked = sorted(
+        (residue for residue, count in counts.items() if count > 0),
+        key=lambda residue: (-counts[residue], residue),
+    )
+    return tuple(ranked[:size])
+
+
+def _composition_matrix(sequences: Sequence[str]) -> np.ndarray:
+    """Return per-sequence residue fractions with shape ``[N, 20]``."""
+
+    matrix = np.zeros((len(sequences), len(AMINO_ACIDS)), dtype=np.float64)
+    residue_indices = {
+        residue: index for index, residue in enumerate(AMINO_ACIDS)
+    }
+    for row, sequence in enumerate(sequences):
+        if not sequence:
+            raise ValueError("An empty sequence has no amino-acid composition.")
+        for residue in sequence:
+            try:
+                column = residue_indices[residue]
+            except KeyError as exc:
+                raise ValueError(
+                    f"Sequence contains non-standard residue {residue!r}."
+                ) from exc
+            matrix[row, column] += 1.0
+        matrix[row] /= len(sequence)
+    return matrix
+
+
+def _minimum_composition_distances(
+    candidates: np.ndarray,
+    references: np.ndarray,
+) -> np.ndarray:
+    """Return minimum total-variation distance to reference compositions."""
+
+    if not len(references):
+        return np.full(len(candidates), np.inf, dtype=np.float64)
+    minimum = np.full(len(candidates), np.inf, dtype=np.float64)
+    block_size = 128
+    for start in range(0, len(references), block_size):
+        block = references[start : start + block_size]
+        distances = 0.5 * np.sum(
+            np.abs(candidates[:, None, :] - block[None, :, :]),
+            axis=2,
+        )
+        minimum = np.minimum(minimum, np.min(distances, axis=1))
+    return minimum
+
+
+def _composition_diverse_order(
+    ordered_indices: np.ndarray,
+    sequences: Sequence[str],
+    *,
+    shortlist_size: int,
+    reference_sequences: Sequence[str],
+) -> np.ndarray:
+    """Apply deterministic max-min selection to a high-quality shortlist."""
+
+    ordered = np.asarray(ordered_indices, dtype=np.int32)
+    if len(ordered) < 2:
+        return ordered
+    head_size = min(len(ordered), max(1, int(shortlist_size)))
+    head = ordered[:head_size]
+    tail = ordered[head_size:]
+    head_sequences = [sequences[int(index)] for index in head]
+    compositions = _composition_matrix(head_sequences)
+    references = _composition_matrix(reference_sequences)
+    minimum_distances = _minimum_composition_distances(
+        compositions,
+        references,
+    )
+    available = np.ones(head_size, dtype=bool)
+    diverse_positions: list[int] = []
+    while len(diverse_positions) < head_size:
+        if not diverse_positions and not len(references):
+            position = 0
+        else:
+            ranked_distances = minimum_distances.copy()
+            ranked_distances[~available] = -np.inf
+            position = int(np.argmax(ranked_distances))
+        diverse_positions.append(position)
+        available[position] = False
+        distances = 0.5 * np.sum(
+            np.abs(compositions - compositions[position]),
+            axis=1,
+        )
+        minimum_distances = np.minimum(minimum_distances, distances)
+    diverse_head = head[np.asarray(diverse_positions, dtype=np.int32)]
+    return np.concatenate(
+        [diverse_head, tail]
+    )
+
+
+def _identity_filtered_shortlist(
+    ordered_indices: np.ndarray,
+    sequences: Sequence[str],
+    *,
+    identity_threshold: float,
+    shortlist_size: int,
+    reference_sequences: Sequence[str],
+) -> np.ndarray:
+    """Build a high-quality shortlist without near-duplicate representatives."""
+
+    diversity = _DiversityIndex(identity_threshold)
+    for sequence in reference_sequences:
+        diversity.add(sequence)
+    ordered = np.asarray(ordered_indices, dtype=np.int32)
+    kept: list[int] = []
+    stop = 0
+    for stop, index in enumerate(ordered, start=1):
+        value = int(index)
+        sequence = sequences[value]
+        if not diversity.accepts(sequence):
+            continue
+        kept.append(value)
+        diversity.add(sequence)
+        if len(kept) >= shortlist_size:
+            break
+    return np.concatenate(
+        [
+            np.asarray(kept, dtype=np.int32),
+            ordered[stop:],
+        ]
+    )
+
+
+def sequence_composition_metrics(
+    sequences: Sequence[str],
+) -> dict[str, object]:
+    """Summarize aggregate amino-acid usage for a sequence collection."""
+
+    if not sequences:
+        return {
+            "amino_acid_fractions": {
+                residue: 0.0 for residue in AMINO_ACIDS
+            },
+            "top_six_residues": [],
+            "top_six_residue_fraction": 0.0,
+            "normalized_amino_acid_entropy": 0.0,
+            "effective_amino_acid_count": 0.0,
+        }
+    compositions = _composition_matrix(sequences)
+    lengths = np.asarray([len(sequence) for sequence in sequences])
+    weighted = np.average(compositions, axis=0, weights=lengths)
+    nonzero = weighted[weighted > 0.0]
+    entropy = -float(np.sum(nonzero * np.log(nonzero)))
+    ranked = sorted(
+        (
+            index
+            for index in range(len(AMINO_ACIDS))
+            if weighted[index] > 0.0
+        ),
+        key=lambda index: (-weighted[index], AMINO_ACIDS[index]),
+    )
+    top_six = ranked[:6]
+    return {
+        "amino_acid_fractions": {
+            residue: float(weighted[index])
+            for index, residue in enumerate(AMINO_ACIDS)
+        },
+        "top_six_residues": [AMINO_ACIDS[index] for index in top_six],
+        "top_six_residue_fraction": float(np.sum(weighted[top_six])),
+        "normalized_amino_acid_entropy": (
+            entropy / math.log(len(AMINO_ACIDS))
+        ),
+        "effective_amino_acid_count": math.exp(entropy),
+    }
+
+
 def select_candidates(
     pool: CandidatePool,
     *,
@@ -298,6 +495,7 @@ def select_candidates(
     _positive_integer("preference_count", preference_count)
     sequences, objectives, records, preferences, scores = pool.arrays()
     if not sequences:
+        composition_metrics = sequence_composition_metrics(())
         return CandidateSelection(
             (),
             objectives,
@@ -307,13 +505,29 @@ def select_candidates(
             {
                 "pool_size": 0,
                 "quality_count": 0,
+                "strict_quality_count": 0,
                 "selected_count": 0,
                 "target_selected": generation_config.target_selected,
                 "target_reached": False,
                 "selected_by_preference": [0] * preference_count,
+                "selected_strict_quality_count": 0,
+                "composition_signature_size": (
+                    generation_config.composition_signature_size
+                ),
+                "composition_pool_factor": (
+                    generation_config.composition_pool_factor
+                ),
+                "eligible_composition_signature_count": 0,
+                "selected_composition_signature_count": 0,
+                "selected_composition_signature_fraction": 0.0,
                 "diversity_reference_count": len(
                     tuple(dict.fromkeys(diversity_reference_sequences))
                 ),
+                "composition_reference_signature_count": 0,
+                **{
+                    f"selected_{name}": value
+                    for name, value in composition_metrics.items()
+                },
             },
         )
     feasible = np.asarray(
@@ -329,6 +543,7 @@ def select_candidates(
         dtype=bool,
     )
     quality = np.zeros(len(sequences), dtype=bool)
+    strict_quality = np.zeros(len(sequences), dtype=bool)
     if np.any(feasible):
         feasible_records = tuple(
             record for index, record in enumerate(records) if feasible[index]
@@ -337,6 +552,15 @@ def select_candidates(
             objectives[feasible],
             feasible_records,
             quality_config,
+        )
+        strict_quality[feasible] = candidate_quality_mask(
+            objectives[feasible],
+            feasible_records,
+            replace(
+                quality_config,
+                near_log10_mic_margin=0.0,
+                near_log10_hc50_margin=0.0,
+            ),
         )
     eligible = np.flatnonzero(quality)
     quota = math.ceil(generation_config.target_selected / preference_count)
@@ -371,14 +595,44 @@ def select_candidates(
     ordered_by_preference: list[np.ndarray] = []
     for preference in range(preference_count):
         candidates = eligible[preferences[eligible] == preference]
-        ordered = candidates[np.argsort(scores[candidates], kind="mergesort")]
-        ordered_by_preference.append(ordered)
+        ordered_tiers: list[np.ndarray] = []
         accepted = 0
-        for index in ordered:
-            if try_add(int(index)):
-                accepted += 1
-                if accepted >= quota:
-                    break
+        for tier_mask in (strict_quality, ~strict_quality):
+            tier = candidates[tier_mask[candidates]]
+            tier = tier[np.argsort(scores[tier], kind="mergesort")]
+            shortlist_size = (
+                quota * generation_config.composition_pool_factor
+            )
+            tier = _identity_filtered_shortlist(
+                tier,
+                sequences,
+                identity_threshold=(
+                    generation_config.diversity_identity_threshold
+                ),
+                shortlist_size=shortlist_size,
+                reference_sequences=(
+                    *reference_sequences,
+                    *selected_sequences,
+                ),
+            )
+            ordered = _composition_diverse_order(
+                tier,
+                sequences,
+                shortlist_size=shortlist_size,
+                reference_sequences=(
+                    *reference_sequences,
+                    *selected_sequences,
+                ),
+            )
+            ordered_tiers.append(ordered)
+            if accepted >= quota:
+                continue
+            for index in ordered:
+                if try_add(int(index)):
+                    accepted += 1
+                    if accepted >= quota:
+                        break
+        ordered_by_preference.append(np.concatenate(ordered_tiers))
 
     if len(selected_indices) < generation_config.target_selected:
         cursors = [0] * preference_count
@@ -397,24 +651,60 @@ def select_candidates(
                 break
 
     selected_indices = selected_indices[: generation_config.target_selected]
+    selected_sequences = selected_sequences[: generation_config.target_selected]
     selected = np.asarray(selected_indices, dtype=np.int32)
     selected_preferences = preferences[selected]
     counts = [
         int(np.count_nonzero(selected_preferences == preference))
         for preference in range(preference_count)
     ]
+    signature_size = generation_config.composition_signature_size
+    if signature_size == 0:
+        eligible_signatures: set[tuple[str, ...]] = set()
+        selected_signatures: set[tuple[str, ...]] = set()
+        reference_signatures: set[tuple[str, ...]] = set()
+    else:
+        eligible_signatures = {
+            _composition_signature(sequences[int(index)], signature_size)
+            for index in eligible
+        }
+        selected_signatures = {
+            _composition_signature(sequence, signature_size)
+            for sequence in selected_sequences
+        }
+        reference_signatures = {
+            _composition_signature(sequence, signature_size)
+            for sequence in reference_sequences
+        }
+    composition_metrics = sequence_composition_metrics(selected_sequences)
     metrics = {
         "pool_size": len(sequences),
         "feasible_count": int(np.count_nonzero(feasible)),
         "quality_count": int(np.count_nonzero(quality)),
+        "strict_quality_count": int(np.count_nonzero(strict_quality)),
         "selected_count": len(selected_indices),
         "target_selected": generation_config.target_selected,
         "target_reached": len(selected_indices) >= generation_config.target_selected,
         "selected_by_preference": counts,
+        "selected_strict_quality_count": int(
+            np.count_nonzero(strict_quality[selected])
+        ),
+        "composition_signature_size": signature_size,
+        "composition_pool_factor": generation_config.composition_pool_factor,
+        "eligible_composition_signature_count": len(eligible_signatures),
+        "selected_composition_signature_count": len(selected_signatures),
+        "selected_composition_signature_fraction": (
+            len(selected_signatures) / max(len(selected_indices), 1)
+        ),
         "diversity_identity_threshold": (
             generation_config.diversity_identity_threshold
         ),
         "diversity_reference_count": len(reference_sequences),
+        "composition_reference_signature_count": len(reference_signatures),
+        **{
+            f"selected_{name}": value
+            for name, value in composition_metrics.items()
+        },
     }
     return CandidateSelection(
         tuple(sequences[index] for index in selected_indices),
@@ -431,5 +721,6 @@ __all__ = [
     "CandidateGenerationConfig",
     "CandidatePool",
     "CandidateSelection",
+    "sequence_composition_metrics",
     "select_candidates",
 ]

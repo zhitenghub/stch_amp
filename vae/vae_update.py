@@ -350,16 +350,41 @@ def _sample_candidate_pool(
         return [], np.empty(0, dtype=np.int32)
     if not sequences:
         raise ValueError("A non-empty candidate pool is required for sampling.")
-    active_preferences = np.unique(preference_indices)
+    preferences = np.asarray(preference_indices, dtype=np.int32)
+    if preferences.shape != (len(sequences),):
+        raise ValueError("Candidate preferences must align with sequences.")
+    active_preferences = np.unique(preferences)
     if not include_all and count <= len(sequences):
-        indices = rng.choice(
-            len(sequences),
-            size=count,
-            replace=False,
-        ).astype(np.int32, copy=False)
+        per_preference, remainder = divmod(count, len(active_preferences))
+        indices_list: list[int] = []
+        selected: set[int] = set()
+        for offset, preference in enumerate(active_preferences):
+            source = np.flatnonzero(preferences == preference)
+            quota = per_preference + (offset < remainder)
+            for index in source[:quota]:
+                value = int(index)
+                indices_list.append(value)
+                selected.add(value)
+        while len(indices_list) < count:
+            progressed = False
+            for preference in active_preferences:
+                source = np.flatnonzero(preferences == preference)
+                for index in source:
+                    value = int(index)
+                    if value in selected:
+                        continue
+                    indices_list.append(value)
+                    selected.add(value)
+                    progressed = True
+                    break
+                if len(indices_list) >= count:
+                    break
+            if not progressed:
+                raise RuntimeError("Unable to fill the candidate sample.")
+        indices = np.asarray(indices_list, dtype=np.int32)
         indices = indices[rng.permutation(len(indices))]
         sampled_sequences = [sequences[int(index)] for index in indices]
-        return sampled_sequences, preference_indices[indices]
+        return sampled_sequences, preferences[indices]
 
     initial_indices = (
         np.arange(len(sequences), dtype=np.int32)
@@ -383,7 +408,7 @@ def _sample_candidate_pool(
     )
     sampled_indices = initial_indices.tolist()
     for preference in active_preferences:
-        source_indices = np.flatnonzero(preference_indices == preference)
+        source_indices = np.flatnonzero(preferences == preference)
         preference_count = per_preference + (
             int(preference) in extra_preferences
         )
@@ -400,7 +425,7 @@ def _sample_candidate_pool(
     indices = np.asarray(sampled_indices, dtype=np.int32)
     indices = indices[rng.permutation(len(indices))]
     sampled_sequences = [sequences[int(index)] for index in indices]
-    return sampled_sequences, preference_indices[indices]
+    return sampled_sequences, preferences[indices]
 
 
 def _training_source_counts(
