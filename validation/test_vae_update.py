@@ -297,7 +297,7 @@ def test_historical_sampling_does_not_repeat_candidates():
     sequences = [f"sequence_{index}" for index in range(100)]
     preferences = np.asarray([0] * 99 + [1], dtype=np.int32)
 
-    sampled, _ = _sample_candidate_pool(
+    sampled, sampled_preferences = _sample_candidate_pool(
         sequences,
         preferences,
         50,
@@ -305,6 +305,34 @@ def test_historical_sampling_does_not_repeat_candidates():
     )
 
     assert len(sampled) == len(set(sampled)) == 50
+    assert np.bincount(sampled_preferences, minlength=2).tolist() == [49, 1]
+
+
+def test_historical_sampling_keeps_diverse_prefix_per_preference():
+    sequences = [
+        "p0_diverse_0",
+        "p0_diverse_1",
+        "p0_later_2",
+        "p1_diverse_0",
+        "p1_diverse_1",
+        "p1_later_2",
+    ]
+    preferences = np.asarray([0, 0, 0, 1, 1, 1], dtype=np.int32)
+
+    sampled, sampled_preferences = _sample_candidate_pool(
+        sequences,
+        preferences,
+        4,
+        np.random.default_rng(7),
+    )
+
+    assert set(sampled) == {
+        "p0_diverse_0",
+        "p0_diverse_1",
+        "p1_diverse_0",
+        "p1_diverse_1",
+    }
+    assert np.bincount(sampled_preferences, minlength=2).tolist() == [2, 2]
 
 
 @pytest.mark.parametrize(

@@ -38,4 +38,3 @@ reports/label_conflicts.csv
 模型只读取 `processed/properties/` 和所选 `splits/qmap_split_N.csv`。原始表不会被
 训练器直接拼接。QMAP 与本地标签冲突时使用 QMAP 共识值，并把差异写入冲突报告。
 
-大型原始数据、派生训练表和分割清单均可由固定配置重建，因此不会上传 Git。

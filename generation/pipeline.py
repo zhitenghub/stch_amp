@@ -44,6 +44,7 @@ from .candidate_selection import (
     CandidateGenerationConfig,
     CandidatePool,
     CandidateSelection,
+    sequence_composition_metrics,
     select_candidates,
 )
 from .parallel_guidance import GuidanceWorker
@@ -61,6 +62,26 @@ def _next_proposal_batch_size(
     return min(
         config.proposal_batch_size,
         config.max_proposals - generated_count,
+    )
+
+
+def _should_generate_more(
+    generated_count: int,
+    selected_count: int,
+    config: CandidateGenerationConfig,
+) -> bool:
+    """Return whether a cycle still needs proposals within its fixed budget."""
+
+    if generated_count < 0 or generated_count > config.max_proposals:
+        raise ValueError("generated_count is outside the proposal budget.")
+    if selected_count < 0:
+        raise ValueError("selected_count cannot be negative.")
+    return bool(
+        generated_count < config.max_proposals
+        and (
+            generated_count < config.min_proposals_before_stop
+            or selected_count < config.target_selected
+        )
     )
 
 
@@ -276,25 +297,52 @@ def _choose_latent_centres(
     *,
     cycle: int,
     count: int,
-    seed: int,
+    preference_count: int,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Choose composition-prioritized centres evenly across preferences."""
+
+    if count < 1:
+        raise ValueError("count must be positive.")
+    if preference_count < 1:
+        raise ValueError("preference_count must be positive.")
     selected_count = min(len(selection.sequences), count)
     if selected_count < 1:
         return (), ()
-    rng = np.random.default_rng(seed)
-    indices = np.sort(
-        rng.choice(
-            len(selection.sequences),
-            size=selected_count,
-            replace=False,
-        )
-    )
+    preferences = np.asarray(selection.preference_indices, dtype=np.int32)
+    if np.any(preferences < 0) or np.any(preferences >= preference_count):
+        raise ValueError("Latent-centre preference index is outside range.")
+    per_preference, remainder = divmod(selected_count, preference_count)
+    indices: list[int] = []
+    selected_indices: set[int] = set()
+    for preference in range(preference_count):
+        source = np.flatnonzero(preferences == preference)
+        quota = per_preference + (preference < remainder)
+        for index in source[:quota]:
+            value = int(index)
+            indices.append(value)
+            selected_indices.add(value)
+    while len(indices) < selected_count:
+        progressed = False
+        for preference in range(preference_count):
+            source = np.flatnonzero(preferences == preference)
+            for index in source:
+                value = int(index)
+                if value in selected_indices:
+                    continue
+                indices.append(value)
+                selected_indices.add(value)
+                progressed = True
+                break
+            if len(indices) >= selected_count:
+                break
+        if not progressed:
+            raise RuntimeError("Unable to fill the latent-centre selection.")
     sequences = tuple(
-        selection.sequences[int(index)]
+        selection.sequences[index]
         for index in indices
     )
     origins = tuple(
-        f"cycle={cycle}:candidate={int(index)}"
+        f"cycle={cycle}:candidate={index}"
         for index in indices
     )
     return sequences, origins
@@ -514,9 +562,10 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 generation_config=generation_config,
                 preference_count=len(guidance_config.preference_vectors),
             )
-            while (
-                raw_count < generation_config.max_proposals
-                and len(selection.sequences) < generation_config.target_selected
+            while _should_generate_more(
+                raw_count,
+                len(selection.sequences),
+                generation_config,
             ):
                 batch_size = _next_proposal_batch_size(
                     raw_count,
@@ -636,6 +685,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 "evaluated_unique_count": len(pool),
                 "batch_count": batch_index,
                 "proposal_batch_size": generation_config.proposal_batch_size,
+                "minimum_proposals_before_stop": (
+                    generation_config.min_proposals_before_stop
+                ),
                 "guidance_batch_size": generation_config.guidance_batch_size,
                 "guidance_devices": guidance_devices,
                 "maximum_proposals": generation_config.max_proposals,
@@ -721,7 +773,12 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                         selection,
                         cycle=cycle,
                         count=int(vae_config.get("latent_center_count", 256)),
-                        seed=cycle_seed,
+                        preference_count=len(
+                            guidance_config.preference_vectors
+                        ),
+                    )
+                    update_result["latent_centre_composition"] = (
+                        sequence_composition_metrics(latent_centres)
                     )
                     vae_updated = True
             elif selection.sequences:

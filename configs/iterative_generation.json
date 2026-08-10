@@ -72,9 +72,12 @@
   "generation": {
     "proposal_batch_size": 2048,
     "guidance_batch_size": 128,
+    "min_proposals_before_stop": 4096,
     "target_selected": 1000,
     "max_proposals": 20000,
     "diversity_identity_threshold": 0.8,
+    "composition_signature_size": 2,
+    "composition_pool_factor": 4,
     "seed": 2025
   },
   "candidate_selection": {

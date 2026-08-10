@@ -5,10 +5,13 @@ import pytest
 
 from amp_iterative_gen.generation.candidate_selection import (
     CandidateGenerationConfig,
+    CandidateSelection,
 )
 from amp_iterative_gen.generation.pipeline import (
+    _choose_latent_centres,
     _monitor_tchebycheff_metrics,
     _next_proposal_batch_size,
+    _should_generate_more,
 )
 from amp_iterative_gen.vae.tchebycheff import TchebycheffConfig
 
@@ -29,6 +32,73 @@ def test_proposal_budget_ends_with_exact_partial_batch():
     assert sizes == [2048] * 9 + [1568]
     assert generated == 20_000
     assert _next_proposal_batch_size(generated, config) == 0
+
+
+def test_cycle_collects_at_least_the_configured_minimum_proposals():
+    config = CandidateGenerationConfig(
+        min_proposals_before_stop=4096,
+        target_selected=1000,
+    )
+
+    assert _should_generate_more(2048, 1000, config) is True
+    assert _should_generate_more(4096, 1000, config) is False
+    assert _should_generate_more(4096, 999, config) is True
+    assert _should_generate_more(config.max_proposals, 999, config) is False
+
+
+def test_latent_centres_use_diverse_prefixes_from_all_preferences():
+    sequences = tuple(f"SEQ{index}" for index in range(10))
+    preferences = np.asarray([0, 0, 0, 1, 1, 2, 2, 3, 3, 4])
+    selection = CandidateSelection(
+        sequences=sequences,
+        objectives=np.zeros((10, 2), dtype=np.float64),
+        records=tuple({} for _ in sequences),
+        preference_indices=preferences,
+        scores=np.arange(10, dtype=np.float64),
+        metrics={},
+    )
+
+    centres, origins = _choose_latent_centres(
+        selection,
+        cycle=3,
+        count=7,
+        preference_count=5,
+    )
+
+    assert centres == (
+        "SEQ0",
+        "SEQ1",
+        "SEQ3",
+        "SEQ4",
+        "SEQ5",
+        "SEQ7",
+        "SEQ9",
+    )
+    assert origins == tuple(
+        f"cycle=3:candidate={index}"
+        for index in (0, 1, 3, 4, 5, 7, 9)
+    )
+
+
+def test_latent_centres_redistribute_missing_preference_capacity():
+    sequences = ("A", "B", "C", "D")
+    selection = CandidateSelection(
+        sequences=sequences,
+        objectives=np.zeros((4, 2), dtype=np.float64),
+        records=tuple({} for _ in sequences),
+        preference_indices=np.asarray([0, 0, 2, 2]),
+        scores=np.arange(4, dtype=np.float64),
+        metrics={},
+    )
+
+    centres, _ = _choose_latent_centres(
+        selection,
+        cycle=0,
+        count=4,
+        preference_count=5,
+    )
+
+    assert set(centres) == set(sequences)
 
 
 @pytest.mark.parametrize("generated", [-1, 20_001])
