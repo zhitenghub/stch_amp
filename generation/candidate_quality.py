@@ -13,7 +13,7 @@ import numpy as np
 class CandidateQualityConfig:
     """Broad two-property thresholds plus uncertainty and support checks."""
 
-    max_robust_broad_log10_mic: float = math.log10(16.0)
+    max_robust_broad_log10_mic: float = math.log10(10.0)
     max_broad_log10_mic_uncertainty: float | None = None
     min_robust_hc50_um: float = 100.0
     max_mic_ood_penalty: float | None = 0.25

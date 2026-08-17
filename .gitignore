@@ -60,9 +60,13 @@ data/reports/property_data.json
 data/reports/label_conflicts.csv
 
 # Large external predictor assets
+external/esampmic/
 external/hemopi2/
 external/toxinpred3/
 external/peptide_dashboard/
+
+# External MIC/HC50 scoring cache
+compare/mic_hc50/cache/
 
 # Archives
 *.zip
