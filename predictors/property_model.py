@@ -50,7 +50,7 @@ DEFAULT_SPECIES = (
 class RobustObjectiveConfig:
     """Configuration for thresholded, uncertainty-aware property objectives."""
 
-    mic_target_um: float = 16.0
+    mic_target_um: float = 10.0
     hc50_target_um: float = 100.0
     uncertainty_weight: float = 1.0
     ood_penalty_weight: float = 0.0

@@ -44,7 +44,7 @@
     "hc50_metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/hc50_metadata.json",
     "support_path": "${AMP_OUTPUT_ROOT}/training/properties/property_support.npz",
     "robust_objectives": {
-      "mic_target_um": 16.0,
+      "mic_target_um": 10.0,
       "hc50_target_um": 100.0,
       "uncertainty_weight": 1.0,
       "ood_penalty_weight": 0.25,
@@ -81,7 +81,7 @@
     "seed": 2025
   },
   "candidate_selection": {
-    "max_robust_broad_log10_mic": 1.2041199826559248,
+    "max_robust_broad_log10_mic": 1.0,
     "max_broad_log10_mic_uncertainty": 0.35,
     "min_robust_hc50_um": 100.0,
     "max_mic_ood_penalty": 0.25,
