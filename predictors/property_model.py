@@ -628,7 +628,7 @@ def load_mic_rows(
     *,
     max_length: int = 60,
 ) -> pd.DataFrame:
-    """Load one normalized, species-conditioned MIC table."""
+    """Load MIC rows, excluding otherwise valid sequences above ``max_length``."""
 
     if len(species) != len(set(species)):
         raise ValueError("species contains duplicate identifiers.")
@@ -661,20 +661,29 @@ def load_mic_rows(
     valid = (
         combined["Sequence"].map(is_standard_sequence)
         & (combined["Sequence"].map(normalize_sequence) == combined["Sequence"])
-        & combined["Sequence"].str.len().between(1, max_length)
+        & combined["Sequence"].str.len().ge(1)
         & np.isfinite(mic_values)
         & (mic_values > 0.0)
     )
     if not bool(valid.all()):
         raise ValueError(f"MIC data contain {int((~valid).sum())} invalid rows.")
+    within_model_length = combined["Sequence"].str.len().le(max_length)
+    excluded_over_max_length = int((~within_model_length).sum())
+    combined = combined.loc[within_model_length].copy()
+    if combined.empty:
+        raise ValueError("MIC data contain no rows within the model length limit.")
     duplicate = combined.duplicated(["Sequence", "Species"], keep=False)
     if bool(duplicate.any()):
         raise ValueError(
             "MIC data contain duplicate Sequence+Species keys; resolve them "
             "during property-data preparation."
         )
-    combined["Log10MIC_uM"] = np.log10(mic_values)
-    return combined.sort_values(["Species", "Sequence"]).reset_index(drop=True)
+    combined["Log10MIC_uM"] = np.log10(
+        combined["MIC_uM"].to_numpy(dtype=np.float64)
+    )
+    result = combined.sort_values(["Species", "Sequence"]).reset_index(drop=True)
+    result.attrs["excluded_over_max_length"] = excluded_over_max_length
+    return result
 
 
 def load_hc50_rows(
@@ -682,7 +691,7 @@ def load_hc50_rows(
     *,
     max_length: int = 60,
 ) -> pd.DataFrame:
-    """Load one continuous HC50 table in micromolar units."""
+    """Load HC50 rows, excluding otherwise valid sequences above ``max_length``."""
 
     source = Path(path)
     if not source.is_file():
@@ -703,19 +712,28 @@ def load_hc50_rows(
     valid = (
         rows["Sequence"].map(is_standard_sequence)
         & (rows["Sequence"].map(normalize_sequence) == rows["Sequence"])
-        & rows["Sequence"].str.len().between(1, max_length)
+        & rows["Sequence"].str.len().ge(1)
         & np.isfinite(hc50)
         & (hc50 > 0.0)
     )
     if not bool(valid.all()):
         raise ValueError(f"HC50 data contain {int((~valid).sum())} invalid rows.")
+    within_model_length = rows["Sequence"].str.len().le(max_length)
+    excluded_over_max_length = int((~within_model_length).sum())
+    rows = rows.loc[within_model_length].copy()
+    if rows.empty:
+        raise ValueError("HC50 data contain no rows within the model length limit.")
     if bool(rows["Sequence"].duplicated(keep=False).any()):
         raise ValueError(
             "HC50 data contain duplicate Sequence keys; resolve them during "
             "property-data preparation."
         )
-    rows["Log10HC50_uM"] = np.log10(hc50)
-    return rows.sort_values("Sequence").reset_index(drop=True)
+    rows["Log10HC50_uM"] = np.log10(
+        rows["HC50_uM"].to_numpy(dtype=np.float64)
+    )
+    result = rows.sort_values("Sequence").reset_index(drop=True)
+    result.attrs["excluded_over_max_length"] = excluded_over_max_length
+    return result
 
 
 def similarity_group_split(

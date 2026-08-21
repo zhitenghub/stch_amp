@@ -1079,6 +1079,9 @@ def main() -> None:
         species,
         max_length=max_length,
     )
+    mic_excluded_over_max_length = int(
+        mic_rows.attrs.get("excluded_over_max_length", 0)
+    )
     mic_splits = _prepare_mic_splits(
         mic_rows,
         species=species,
@@ -1201,6 +1204,7 @@ def main() -> None:
         "data": {
             "source_csv": str(resolve_path(base_dir, data_config["mic_csv"])),
             "rows": int(len(mic_rows)),
+            "excluded_over_max_length": mic_excluded_over_max_length,
             "rows_by_species": {
                 name: int(np.count_nonzero(mic_rows["Species"] == name))
                 for name in species
@@ -1268,6 +1272,9 @@ def main() -> None:
     hc50_rows = load_hc50_rows(
         resolve_path(base_dir, data_config["hc50_csv"]),
         max_length=max_length,
+    )
+    hc50_excluded_over_max_length = int(
+        hc50_rows.attrs.get("excluded_over_max_length", 0)
     )
     hc50_splits = _prepare_hc50_splits(
         hc50_rows,
@@ -1392,6 +1399,7 @@ def main() -> None:
         "data": {
             "source_csv": str(resolve_path(base_dir, data_config["hc50_csv"])),
             "rows": int(len(hc50_rows)),
+            "excluded_over_max_length": hc50_excluded_over_max_length,
         },
         "split": {
             "method": (

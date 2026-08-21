@@ -73,8 +73,8 @@ def load_short_sequences(
     path: str | Path,
     *,
     sequence_column: str = "sequence",
-    minimum_length: int = 11,
-    maximum_length: int = 19,
+    minimum_length: int = 1,
+    maximum_length: int = 20,
     max_sequences: int | None = None,
 ) -> ShortSequenceData:
     """Load, validate, and deduplicate a prepared short-peptide CSV.
@@ -542,8 +542,8 @@ def train_from_config(config_path: str | Path) -> dict[str, object]:
         overwrite=bool(training_config.get("overwrite", False)),
     )
     input_path = resolve_path(base_dir, data_config["pretrain_csv"])
-    minimum_length = int(data_config.get("minimum_length", 11))
-    maximum_length = int(data_config.get("maximum_length", 19))
+    minimum_length = int(data_config.get("minimum_length", 1))
+    maximum_length = int(data_config.get("maximum_length", 20))
     max_sequences_value = data_config.get("max_sequences")
     max_sequences = (
         None

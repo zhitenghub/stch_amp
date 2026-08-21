@@ -24,8 +24,8 @@ NEGATIVE_AMINO_ACIDS = frozenset("DE")
 class ConstraintConfig:
     """Configurable hard constraints for generated linear AMP sequences."""
 
-    min_length: int = 19
-    max_length: int = 35
+    min_length: int = 1
+    max_length: int = 40
     alphabet: str = CANONICAL_AMINO_ACIDS
     min_unique_residues: int = 6
     max_dominant_fraction: float = 0.40
@@ -172,11 +172,15 @@ def evaluate_sequence(
     if length > config.max_length:
         reasons.append("length_above_maximum")
         components.append((length - config.max_length) / config.max_length)
-    if unique_residues < config.min_unique_residues:
+    required_unique_residues = min(
+        config.min_unique_residues,
+        canonical_length,
+    )
+    if unique_residues < required_unique_residues:
         reasons.append("too_few_unique_residues")
         components.append(
-            (config.min_unique_residues - unique_residues)
-            / config.min_unique_residues
+            (required_unique_residues - unique_residues)
+            / max(required_unique_residues, 1)
         )
     if dominant_fraction > config.max_dominant_fraction:
         reasons.append("dominant_residue_fraction")
@@ -267,11 +271,13 @@ def repair_sequence(
     config: ConstraintConfig | None = None,
     rng: np.random.Generator | None = None,
 ) -> str:
-    """Repair syntax, length, repeats, complexity, and extreme chemistry.
+    """Repair syntax, repeats, complexity, and extreme chemistry.
 
     Repair is stochastic but deterministic for a supplied NumPy generator.  A
     caller must still inspect :func:`evaluate_sequence`; an unusual input may
     remain infeasible when conservative repair cannot satisfy every rule.
+    Length is never changed: out-of-domain sequences remain infeasible and
+    must be rejected or resampled by the caller.
     """
 
     config = config or ConstraintConfig()
@@ -284,12 +290,8 @@ def repair_sequence(
         if residue in alphabet_set
     ]
 
-    if len(residues) > config.max_length:
-        start = int(rng.integers(0, len(residues) - config.max_length + 1))
-        residues = residues[start : start + config.max_length]
-    while len(residues) < config.min_length:
-        position = int(rng.integers(0, len(residues) + 1))
-        residues.insert(position, str(rng.choice(alphabet)))
+    if not config.min_length <= len(residues) <= config.max_length:
+        return "".join(residues)
 
     hydrophobic = tuple(
         residue for residue in alphabet if residue in HYDROPHOBIC_AMINO_ACIDS
@@ -319,7 +321,11 @@ def repair_sequence(
                 run = 1
 
         counts = Counter(residues)
-        while len(counts) < config.min_unique_residues:
+        required_unique_residues = min(
+            config.min_unique_residues,
+            len(residues),
+        )
+        while len(counts) < required_unique_residues:
             absent = [residue for residue in alphabet if residue not in counts]
             dominant = max(counts, key=counts.get)
             positions = [

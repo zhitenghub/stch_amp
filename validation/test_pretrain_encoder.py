@@ -79,11 +79,11 @@ def test_encoder_accepts_soft_inputs_and_reloads(tmp_path):
     )
 
 
-def test_loader_rejects_sequences_outside_short_peptide_range(tmp_path):
+def test_loader_rejects_sequences_above_training_domain(tmp_path):
     path = tmp_path / "invalid.csv"
-    pd.DataFrame({"sequence": ["ACDEFGHIKL"]}).to_csv(path, index=False)
+    pd.DataFrame({"sequence": ["A" * 21]}).to_csv(path, index=False)
 
-    with pytest.raises(ValueError, match="expected 11-19 aa"):
+    with pytest.raises(ValueError, match="expected 1-20 aa"):
         load_short_sequences(path)
 
 

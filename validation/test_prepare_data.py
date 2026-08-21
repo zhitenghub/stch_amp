@@ -54,12 +54,24 @@ def test_build_short_peptide_data_filters_and_deduplicates_tsv(tmp_path):
 
     ampsphere_sequences = set(_read_sequences(output_dir / "ampsphere_short.csv"))
     combined_sequences = set(_read_sequences(output_dir / "short_peptides.csv"))
-    assert ampsphere_sequences == {"ACDEFGHIKLM", "RRRRRRRRRRR"}
-    assert combined_sequences == {"ACDEFGHIKLM", "ACDEFGHIKLMNPQRSTVW", "RRRRRRRRRRR"}
+    assert ampsphere_sequences == {
+        "ACDEFGHIKLM",
+        "RRRRRRRRRRR",
+        "AAAAAAAAAAAAAAAAAAAA",
+    }
+    assert combined_sequences == {
+        "ACDEFGHIKL",
+        "ACDEFGHIKLM",
+        "ACDEFGHIKLMNPQRSTVW",
+        "RRRRRRRRRRR",
+        "AAAAAAAAAAAAAAAAAAAA",
+    }
     assert metadata["sources"]["uniref"]["stats"]["duplicate_records"] == 1
     assert metadata["sources"]["ampsphere"]["stats"]["duplicate_records"] == 1
     assert metadata["combined"]["cross_source_overlap"] == 1
-    assert metadata["combined"]["unique_sequences"] == 3
+    assert metadata["combined"]["unique_sequences"] == 5
+    assert metadata["filters"]["minimum_length"] == 1
+    assert metadata["filters"]["maximum_length"] == 20
 
     saved_metadata = json.loads(
         (output_dir / "short_peptides.json").read_text(encoding="utf-8")

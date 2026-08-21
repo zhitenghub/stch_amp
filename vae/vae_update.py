@@ -18,7 +18,7 @@ from ..sequence.fasta_utils import (
     normalize_sequence,
 )
 from ..sequence.peptide_features import low_complexity_penalty
-from .decoder_utils import sample_decoder
+from .decoder_utils import DECODER_LENGTH_MODE, sample_decoder
 from .tchebycheff import (
     TchebycheffConfig,
     property_loss_from_logits,
@@ -29,7 +29,8 @@ from .tchebycheff import (
 class VAEUpdateConfig:
     """Small update using reconstruction, KL and Tchebycheff property loss."""
 
-    max_length: int = 60
+    max_length: int = 40
+    feedback_max_length: int = 20
     beta: float = 0.05
     property_loss_weight: float = 0.10
     learning_rate: float = 3e-5
@@ -48,9 +49,19 @@ class VAEUpdateConfig:
     show_progress: bool = True
 
     def __post_init__(self) -> None:
-        for name in ("max_length", "epochs", "batch_size", "min_training_size"):
+        for name in (
+            "max_length",
+            "feedback_max_length",
+            "epochs",
+            "batch_size",
+            "min_training_size",
+        ):
             if int(getattr(self, name)) < 1:
                 raise ValueError(f"{name} must be positive.")
+        if self.feedback_max_length > self.max_length:
+            raise ValueError(
+                "feedback_max_length must not exceed the Decoder max_length."
+            )
         if self.diagnostic_samples < 1:
             raise ValueError("diagnostic_samples must be positive.")
         for name in ("beta", "property_loss_weight", "min_kl_per_dimension"):
@@ -216,17 +227,11 @@ def sample_replay_sequences(
 
 
 def _reconstruction_loss(encoder: object, decoder: object, tokens: np.ndarray) -> float:
-    import tensorflow as tf
+    from .seq_vae import masked_sparse_ce
 
     z_mean, _, _ = encoder(tokens, training=False)
     logits = decoder(z_mean, training=False)
-    mask = tf.cast(tf.not_equal(tokens, 0), tf.float32)
-    per_token = tf.keras.losses.sparse_categorical_crossentropy(
-        tokens,
-        logits,
-        from_logits=True,
-    )
-    return float((tf.reduce_sum(per_token * mask) / (tf.reduce_sum(mask) + 1e-6)).numpy())
+    return float(masked_sparse_ce(tokens, logits).numpy())
 
 
 def _mean_kl(encoder: object, tokens: np.ndarray) -> float:
@@ -242,7 +247,6 @@ def _generation_metrics(
     decoder: object,
     *,
     latent_dim: int,
-    lengths: np.ndarray,
     sample_count: int,
     temperature: float,
     seed: int,
@@ -250,11 +254,9 @@ def _generation_metrics(
 ) -> dict[str, float | int]:
     rng = np.random.default_rng(seed)
     latents = rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
-    sampled_lengths = rng.choice(lengths, size=sample_count, replace=True)
     sequences = sample_decoder(
         decoder,
         latents,
-        sampled_lengths,
         temperature=temperature,
         seed=seed,
     )
@@ -262,12 +264,22 @@ def _generation_metrics(
         sequences,
         known_sequences=reference_sequences,
     )
+    lengths = np.asarray([len(sequence) for sequence in sequences], dtype=np.int32)
     metrics.update(
         {
             "low_complexity_fraction": float(
-                np.mean([low_complexity_penalty(sequence) > 0.65 for sequence in sequences])
+                np.mean(
+                    [
+                        low_complexity_penalty(sequence) > 0.65
+                        for sequence in sequences
+                    ]
+                )
             ),
-            "mean_length": float(np.mean([len(sequence) for sequence in sequences])),
+            "minimum_length": int(np.min(lengths)),
+            "median_length": float(np.median(lengths)),
+            "mean_length": float(np.mean(lengths)),
+            "maximum_length": int(np.max(lengths)),
+            "empty_fraction": float(np.mean(lengths == 0)),
         }
     )
     return metrics
@@ -513,14 +525,14 @@ def update_vae(
     current, current_preferences = _prepare_candidate_pool(
         current_sequences,
         current_preference_indices,
-        max_length=config.max_length,
+        max_length=config.feedback_max_length,
         preference_count=preference_count,
         source_name="Current candidate",
     )
     historical, historical_preferences = _prepare_candidate_pool(
         historical_sequences,
         historical_preference_indices,
-        max_length=config.max_length,
+        max_length=config.feedback_max_length,
         preference_count=preference_count,
         source_name="Historical candidate",
     )
@@ -540,7 +552,7 @@ def update_vae(
             normalize_sequence(sequence)
             for sequence in replay_sequences
             if is_standard_sequence(normalize_sequence(sequence))
-            and len(normalize_sequence(sequence)) <= config.max_length
+            and len(normalize_sequence(sequence)) <= config.feedback_max_length
         )
     )
     if not current:
@@ -724,15 +736,10 @@ def update_vae(
         reasons.append("updated_latent_kl_nonfinite")
     elif kl / max(latent_dim, 1) < config.min_kl_per_dimension:
         reasons.append("latent_kl_below_minimum")
-    length_pool = np.asarray(
-        [len(sequence) for sequence in training_sequences],
-        dtype=np.int32,
-    )
     candidate_references = [*current, *historical]
     generation = _generation_metrics(
         decoder,
         latent_dim=latent_dim,
-        lengths=length_pool,
         sample_count=config.diagnostic_samples,
         temperature=config.temperature,
         seed=config.seed,
@@ -784,6 +791,7 @@ def update_vae(
     metadata = {
         "config": asdict(config),
         "tchebycheff": asdict(guidance),
+        "decoder_length_mode": DECODER_LENGTH_MODE,
         "source_encoder": str(encoder_path.resolve()),
         "source_decoder": str(decoder_path.resolve()),
         "loss": (

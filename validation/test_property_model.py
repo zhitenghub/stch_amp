@@ -13,6 +13,7 @@ from amp_iterative_gen.predictors.property_model import (
     build_hc50_model,
     build_mic_audit_model,
     build_mic_model,
+    load_hc50_rows,
     load_mic_rows,
     load_pretrained_property_encoder,
     pairwise_ranking_loss,
@@ -69,6 +70,32 @@ def test_mic_loader_rejects_duplicate_training_keys(tmp_path):
 
     with pytest.raises(ValueError, match=r"duplicate Sequence\+Species"):
         load_mic_rows(path, species=("EC",), max_length=6)
+
+
+def test_property_loaders_exclude_rows_above_model_length(tmp_path):
+    mic_path = tmp_path / "mic.csv"
+    pd.DataFrame(
+        {
+            "Sequence": ["ACDE", "ACDEFGH"],
+            "Species": ["EC", "EC"],
+            "MIC_uM": [10.0, 20.0],
+        }
+    ).to_csv(mic_path, index=False)
+    hc50_path = tmp_path / "hc50.csv"
+    pd.DataFrame(
+        {
+            "Sequence": ["ACDE", "ACDEFGH"],
+            "HC50_uM": [100.0, 200.0],
+        }
+    ).to_csv(hc50_path, index=False)
+
+    mic_rows = load_mic_rows(mic_path, species=("EC",), max_length=6)
+    hc50_rows = load_hc50_rows(hc50_path, max_length=6)
+
+    assert mic_rows["Sequence"].tolist() == ["ACDE"]
+    assert hc50_rows["Sequence"].tolist() == ["ACDE"]
+    assert mic_rows.attrs["excluded_over_max_length"] == 1
+    assert hc50_rows.attrs["excluded_over_max_length"] == 1
 
 
 def test_ranking_loss_can_compare_only_matching_species():

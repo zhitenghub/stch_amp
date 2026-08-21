@@ -18,6 +18,7 @@ from amp_iterative_gen.gen_iter import (
 from amp_iterative_gen.generation.candidate_evaluator import EvaluationBatch
 from amp_iterative_gen.generation.candidate_quality import CandidateQualityConfig
 from amp_iterative_gen.predictors.property_model import RobustObjectiveConfig
+from amp_iterative_gen.vae.decoder_utils import infer_decoder_lengths
 from amp_iterative_gen.vae.tchebycheff import (
     LatentGuidanceResult,
     TchebycheffConfig,
@@ -25,13 +26,36 @@ from amp_iterative_gen.vae.tchebycheff import (
 )
 
 
-def _save_toy_decoder(path, *, latent_dim: int = 4, max_length: int = 10) -> None:
+def _save_toy_decoder(
+    path,
+    *,
+    latent_dim: int = 4,
+    max_length: int = 10,
+    terminal_position: int = 6,
+) -> None:
     from tensorflow import keras
 
+    if not 0 <= terminal_position < max_length:
+        raise ValueError("terminal_position must fit within max_length.")
     latent = keras.Input(shape=(latent_dim,))
-    values = keras.layers.Dense(max_length * 21)(latent)
+    bias = np.zeros(max_length * 21, dtype=np.float32)
+    bias.reshape(max_length, 21)[:, 0] = -20.0
+    bias.reshape(max_length, 21)[terminal_position, 0] = 20.0
+    values = keras.layers.Dense(
+        max_length * 21,
+        bias_initializer=keras.initializers.Constant(bias),
+    )(latent)
     logits = keras.layers.Reshape((max_length, 21))(values)
     keras.Model(latent, logits).save(path)
+
+
+def test_decoder_lengths_follow_first_terminal_prediction():
+    logits = np.zeros((3, 5, 21), dtype=np.float32)
+    logits[:, :, 0] = -1.0
+    logits[0, 3, 0] = 1.0
+    logits[2, 0, 0] = 1.0
+
+    assert infer_decoder_lengths(logits).tolist() == [3, 5, 0]
 
 
 def test_population_result_requires_aligned_finite_latents():
@@ -54,7 +78,6 @@ def test_vae_population_generation_is_repeatable(tmp_path):
         path,
         latent_dim=4,
         population_size=4,
-        min_length=5,
         max_length=8,
         temperature=1.0,
         oversample_factor=2,
@@ -65,7 +88,6 @@ def test_vae_population_generation_is_repeatable(tmp_path):
         path,
         latent_dim=4,
         population_size=4,
-        min_length=5,
         max_length=8,
         temperature=1.0,
         oversample_factor=2,
@@ -74,7 +96,7 @@ def test_vae_population_generation_is_repeatable(tmp_path):
     )
 
     assert len(first) >= 4
-    assert all(5 <= len(sequence) <= 8 for sequence in first)
+    assert all(len(sequence) == 6 for sequence in first)
     assert first == repeated
 
 
@@ -84,6 +106,8 @@ def test_fixed_sampling_retains_duplicates_and_is_repeatable(tmp_path):
     latent = keras.Input(shape=(4,))
     bias = np.zeros(10 * 21, dtype=np.float32)
     bias.reshape(10, 21)[:, 1] = 100.0
+    bias.reshape(10, 21)[:, 0] = -100.0
+    bias.reshape(10, 21)[5:, 0] = 200.0
     values = keras.layers.Dense(
         10 * 21,
         kernel_initializer="zeros",
@@ -97,8 +121,7 @@ def test_fixed_sampling_retains_duplicates_and_is_repeatable(tmp_path):
         path,
         latent_dim=4,
         sample_count=8,
-        min_length=5,
-        max_length=5,
+        max_length=10,
         temperature=1.0,
         seed=17,
     )
@@ -106,8 +129,7 @@ def test_fixed_sampling_retains_duplicates_and_is_repeatable(tmp_path):
         path,
         latent_dim=4,
         sample_count=8,
-        min_length=5,
-        max_length=5,
+        max_length=10,
         temperature=1.0,
         seed=17,
     )
@@ -115,6 +137,22 @@ def test_fixed_sampling_retains_duplicates_and_is_repeatable(tmp_path):
     assert first == repeated
     assert len(first) == 8
     assert len(set(first)) == 1
+
+
+def test_generation_can_naturally_exceed_20_but_not_decoder_width(tmp_path):
+    path = tmp_path / "decoder.keras"
+    _save_toy_decoder(path, max_length=40, terminal_position=25)
+
+    sequences = generate_fixed_vae_samples(
+        path,
+        latent_dim=4,
+        sample_count=4,
+        max_length=40,
+        temperature=1.0,
+        seed=19,
+    )
+
+    assert [len(sequence) for sequence in sequences] == [25] * 4
 
 
 def test_directional_generation_optimizes_each_latent_batch(monkeypatch):
@@ -125,6 +163,13 @@ def test_directional_generation_optimizes_each_latent_batch(monkeypatch):
     class FakeDecoder:
         input_shape = (None, 4)
         output_shape = (None, 8, 21)
+
+        def predict(self, latents, verbose=0):
+            del verbose
+            logits = np.zeros((len(latents), 8, 21), dtype=np.float32)
+            logits[:, :, 0] = -10.0
+            logits[:, 5, 0] = 10.0
+            return logits
 
     monkeypatch.setattr(
         pipeline,
@@ -171,7 +216,6 @@ def test_directional_generation_optimizes_each_latent_batch(monkeypatch):
         ),
         latent_dim=4,
         population_size=5,
-        min_length=5,
         max_length=8,
         temperature=1.0,
         oversample_factor=1,
@@ -188,6 +232,7 @@ def test_directional_generation_optimizes_each_latent_batch(monkeypatch):
     assert result.latent_guidance["applied"] is True
     assert result.latent_history
     assert result.sampled_latents.shape == (len(result.sequences), 4)
+    assert len(result.raw_sequences) == result.latent_guidance["decoded_count"]
 
 
 def test_scored_batch_writes_two_objectives_and_quality_flags(tmp_path):

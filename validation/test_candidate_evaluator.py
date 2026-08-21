@@ -5,6 +5,10 @@ from dataclasses import dataclass
 import numpy as np
 
 from amp_iterative_gen.generation.candidate_evaluator import CandidateEvaluator
+from amp_iterative_gen.sequence.sequence_constraints import (
+    ConstraintConfig,
+    repair_sequence,
+)
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,13 @@ class FakePropertyPredictor:
             "hc50_ood_penalty": np.zeros(count),
             "objectives": np.column_stack((broad_mic, -log_hc50)),
         }
+
+
+def test_sequence_repair_does_not_change_length():
+    constraints = ConstraintConfig(min_length=5, max_length=8)
+
+    assert repair_sequence("ACD", constraints) == "ACD"
+    assert repair_sequence("ACDEFGHIK", constraints) == "ACDEFGHIK"
 
 
 def test_two_objectives_and_cache(monkeypatch, tmp_path):

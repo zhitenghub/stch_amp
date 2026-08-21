@@ -3,12 +3,12 @@
   "data": {
     "pretrain_csv": "data/processed/pretraining/ampsphere_short.csv",
     "sequence_column": "sequence",
-    "minimum_length": 11,
-    "maximum_length": 19,
+    "minimum_length": 1,
+    "maximum_length": 20,
     "max_sequences": null
   },
   "model": {
-    "max_length": 60,
+    "max_length": 40,
     "model_dim": 64,
     "num_heads": 4,
     "feed_forward_dim": 128,

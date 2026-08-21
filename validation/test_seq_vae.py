@@ -51,3 +51,19 @@ def test_validation_reconstruction_matches_decoder_of_latent_mean():
         float(expected_reconstruction),
         abs=1e-7,
     )
+
+
+def test_reconstruction_loss_learns_the_terminal_region():
+    tf = pytest.importorskip("tensorflow")
+    tokens = tf.constant([[1, 2, 0, 0]], dtype=tf.int32)
+    baseline_logits = tf.zeros((1, 4, 21), dtype=tf.float32)
+    terminal_logits = tf.tensor_scatter_nd_update(
+        baseline_logits,
+        indices=tf.constant([[0, 2, 0], [0, 3, 0]]),
+        updates=tf.constant([10.0, 10.0]),
+    )
+
+    baseline = masked_sparse_ce(tokens, baseline_logits)
+    improved = masked_sparse_ce(tokens, terminal_logits)
+
+    assert float(improved) < float(baseline)

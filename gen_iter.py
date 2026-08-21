@@ -31,7 +31,11 @@ from .predictors.property_model import (
     RobustObjectiveConfig,
 )
 from .sequence.fasta_utils import encode_sequences, write_fasta
-from .vae.decoder_utils import sample_decoder
+from .vae.decoder_utils import (
+    DECODER_LENGTH_MODE,
+    infer_decoder_lengths,
+    sample_decoder,
+)
 from .vae.tchebycheff import TchebycheffConfig, optimize_latents
 
 
@@ -297,6 +301,7 @@ class VAEPopulationResult:
     sampled_latents: np.ndarray
     latent_origin_ids: tuple[str, ...]
     preference_indices: np.ndarray
+    raw_sequences: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         latents = np.asarray(self.sampled_latents, dtype=np.float32).copy()
@@ -318,6 +323,60 @@ class VAEPopulationResult:
         object.__setattr__(self, "preference_indices", preference_indices)
 
 
+def _summarize_decoded_lengths(
+    lengths: Sequence[int],
+    *,
+    feedback_max_length: int | None = None,
+    decoder_max_length: int | None = None,
+) -> dict[str, object]:
+    """Summarize unfiltered Decoder lengths without hiding long outputs."""
+
+    values = np.asarray(lengths, dtype=np.int32)
+    if values.ndim != 1 or not len(values):
+        raise ValueError("At least one decoded length is required.")
+    if np.any(values < 0):
+        raise ValueError("Decoded lengths cannot be negative.")
+    if decoder_max_length is not None and (
+        decoder_max_length < 1 or np.any(values > decoder_max_length)
+    ):
+        raise ValueError("Decoded lengths must fit within the Decoder width.")
+    if feedback_max_length is not None and feedback_max_length < 1:
+        raise ValueError("feedback_max_length must be positive when provided.")
+
+    unique_lengths, counts = np.unique(values, return_counts=True)
+    summary: dict[str, object] = {
+        "decoded_length_min": int(values.min()),
+        "decoded_length_q1": float(np.percentile(values, 25)),
+        "decoded_length_median": float(np.median(values)),
+        "decoded_length_q3": float(np.percentile(values, 75)),
+        "decoded_length_max": int(values.max()),
+        "empty_decoded_count": int(np.count_nonzero(values == 0)),
+        "decoded_length_distribution": {
+            str(int(length)): int(count)
+            for length, count in zip(unique_lengths, counts, strict=True)
+        },
+    }
+    if feedback_max_length is not None:
+        above_feedback = int(np.count_nonzero(values > feedback_max_length))
+        summary.update(
+            {
+                "feedback_max_length": feedback_max_length,
+                "above_feedback_max_count": above_feedback,
+                "above_feedback_max_fraction": above_feedback / len(values),
+            }
+        )
+    if decoder_max_length is not None:
+        at_limit = int(np.count_nonzero(values == decoder_max_length))
+        summary.update(
+            {
+                "decoder_max_length": decoder_max_length,
+                "at_decoder_limit_count": at_limit,
+                "at_decoder_limit_fraction": at_limit / len(values),
+            }
+        )
+    return summary
+
+
 def _generate_vae_population_result(
     decoder_path: str | Path,
     *,
@@ -328,9 +387,9 @@ def _generate_vae_population_result(
     latent_center_origin_ids: Sequence[str] = (),
     latent_dim: int,
     population_size: int,
-    min_length: int,
     max_length: int,
     temperature: float,
+    feedback_max_length: int | None = None,
     oversample_factor: int = 3,
     local_fraction: float = 0.70,
     local_scale: float = 0.35,
@@ -390,6 +449,8 @@ def _generate_vae_population_result(
 
     batch_summaries: list[dict[str, object]] = []
     history: list[dict[str, object]] = []
+    decoded_lengths: list[int] = []
+    raw_sequences: list[str] = []
     decoded_count = 0
     batch_size = target_count
     for batch_index in range(max_batches):
@@ -422,12 +483,12 @@ def _generate_vae_population_result(
         permutation = rng.permutation(len(latents))
         latents = latents[permutation]
         origins = [origins[int(index)] for index in permutation]
-        lengths = rng.integers(
-            min_length,
-            max_length + 1,
-            size=len(latents),
-            dtype=np.int32,
-        )
+        initial_logits = np.asarray(
+            decoder.predict(latents, verbose=0),
+            dtype=np.float32,
+        )[:, :max_length, :]
+        lengths = infer_decoder_lengths(initial_logits)
+        decoded_lengths.extend(int(value) for value in lengths)
         batch_preference_offset = (
             int(preference_offset) + batch_index * len(latents)
         )
@@ -501,6 +562,7 @@ def _generate_vae_population_result(
         if len(sequences) != len(latents):
             raise RuntimeError("Decoder returned a misaligned sequence batch.")
         decoded_count += len(sequences)
+        raw_sequences.extend(sequences)
         for row, sequence in enumerate(sequences):
             if sequence:
                 unique.setdefault(
@@ -533,6 +595,12 @@ def _generate_vae_population_result(
         "steps": guidance_config.steps,
         "preference_vectors": guidance_config.preference_vectors,
         "ideal_point": guidance_config.ideal_point,
+        "decoder_length_mode": DECODER_LENGTH_MODE,
+        **_summarize_decoded_lengths(
+            decoded_lengths,
+            feedback_max_length=feedback_max_length,
+            decoder_max_length=max_length,
+        ),
         "decoded_count": decoded_count,
         "unique_decoded_count": len(unique),
         "batches": batch_summaries,
@@ -544,6 +612,7 @@ def _generate_vae_population_result(
         selected_latents,
         selected_origins,
         selected_preferences,
+        tuple(raw_sequences),
     )
 
 
@@ -555,7 +624,6 @@ def generate_vae_population(
     latent_center_origin_ids: Sequence[str] = (),
     latent_dim: int,
     population_size: int,
-    min_length: int,
     max_length: int,
     temperature: float,
     oversample_factor: int = 3,
@@ -573,7 +641,6 @@ def generate_vae_population(
         latent_center_origin_ids=latent_center_origin_ids,
         latent_dim=latent_dim,
         population_size=population_size,
-        min_length=min_length,
         max_length=max_length,
         temperature=temperature,
         oversample_factor=oversample_factor,
@@ -595,7 +662,6 @@ def generate_directional_vae_population(
     latent_center_origin_ids: Sequence[str] = (),
     latent_dim: int,
     population_size: int,
-    min_length: int,
     max_length: int,
     temperature: float,
     oversample_factor: int = 3,
@@ -614,7 +680,6 @@ def generate_directional_vae_population(
         latent_center_origin_ids=latent_center_origin_ids,
         latent_dim=latent_dim,
         population_size=population_size,
-        min_length=min_length,
         max_length=max_length,
         temperature=temperature,
         oversample_factor=oversample_factor,
@@ -631,7 +696,6 @@ def generate_fixed_vae_samples(
     *,
     latent_dim: int,
     sample_count: int,
-    min_length: int,
     max_length: int,
     temperature: float,
     seed: int,
@@ -658,12 +722,11 @@ def generate_fixed_vae_samples(
             )
     rng = np.random.default_rng(seed)
     latents = rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
-    lengths = rng.integers(
-        min_length,
-        max_length + 1,
-        size=sample_count,
-        dtype=np.int32,
-    )
+    logits = np.asarray(
+        decoder.predict(latents, verbose=0),
+        dtype=np.float32,
+    )[:, :max_length, :]
+    lengths = infer_decoder_lengths(logits)
     sequences = sample_decoder(
         decoder,
         latents,

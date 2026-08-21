@@ -8,9 +8,11 @@ from amp_iterative_gen.generation.candidate_selection import (
     CandidateGenerationConfig,
     CandidatePool,
     _identity_filtered_shortlist,
+    fit_composition_cluster_reference,
     select_candidates,
 )
 from amp_iterative_gen.generation.candidate_quality import CandidateQualityConfig
+from amp_iterative_gen.sequence.sequence_constraints import ConstraintConfig
 from amp_iterative_gen.vae.tchebycheff import TchebycheffConfig
 
 
@@ -43,6 +45,24 @@ def _quality_record(sequence: str) -> dict[str, object]:
     }
 
 
+def _fit_reference(
+    sequences: tuple[str, ...],
+    records: tuple[dict[str, object], ...],
+    *,
+    cluster_count: int,
+    seed: int,
+) -> tuple[np.ndarray, ConstraintConfig]:
+    constraints = ConstraintConfig(min_length=11, max_length=19)
+    centroids = fit_composition_cluster_reference(
+        sequences,
+        records,
+        cluster_count=cluster_count,
+        constraints=constraints,
+        seed=seed,
+    )
+    return centroids, constraints
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -60,6 +80,8 @@ def _quality_record(sequence: str) -> dict[str, object]:
         {"composition_signature_size": -1},
         {"composition_signature_size": 21},
         {"composition_pool_factor": 0},
+        {"composition_cluster_count": -1},
+        {"composition_cluster_count": True},
         {"seed": -1},
     ],
 )
@@ -286,6 +308,7 @@ def test_selection_uses_full_composition_max_min_order():
         generation_config=CandidateGenerationConfig(
             target_selected=2,
             diversity_identity_threshold=1.0,
+            composition_cluster_count=2,
         ),
         preference_count=1,
     )
@@ -295,6 +318,249 @@ def test_selection_uses_full_composition_max_min_order():
         "RRRRYYYYCCC",
     )
     assert selection.metrics["selected_composition_signature_count"] == 1
+    assert selection.metrics["composition_cluster_reference_active"] is False
+
+
+def test_fixed_cluster_reference_uses_basic_feasibility_not_property_quality():
+    sequences = (
+        "RRRRYYYYAAA",
+        "KKKKVVVVGGG",
+        "DDDDEEEEAAA",
+    )
+    records = tuple(_quality_record(sequence) for sequence in sequences)
+    records[1]["robust_broad_log10_mic"] = 2.0
+    records[1]["robust_log10_hc50"] = 1.0
+    records[2]["basic_feasible"] = False
+    records[2]["constraint_violation"] = 1.0
+
+    first, _ = _fit_reference(
+        sequences,
+        records,
+        cluster_count=3,
+        seed=17,
+    )
+    second, _ = _fit_reference(
+        sequences,
+        records,
+        cluster_count=3,
+        seed=17,
+    )
+
+    assert first.shape == (2, 23)
+    np.testing.assert_allclose(first, second)
+
+
+def test_fixed_cluster_reference_requires_a_basic_feasible_candidate():
+    sequence = "RRRRYYYYAAA"
+    record = _quality_record(sequence)
+    record["basic_feasible"] = False
+    record["constraint_violation"] = 1.0
+
+    with pytest.raises(ValueError, match="basic-feasible"):
+        _fit_reference(
+            (sequence,),
+            (record,),
+            cluster_count=2,
+            seed=17,
+        )
+
+
+def test_selection_round_robins_across_composition_clusters():
+    sequences = (
+        "RRRRYYYYAAA",
+        "RRRRYYYYAAC",
+        "RRRRYYYYAAG",
+        "KKKKVVVVGGG",
+    )
+    pool = CandidatePool()
+    records = tuple(_quality_record(sequence) for sequence in sequences)
+    pool.add(
+        sequences,
+        np.asarray(
+            [
+                [0.01, 0.01],
+                [0.02, 0.02],
+                [0.03, 0.03],
+                [0.04, 0.04],
+            ]
+        ),
+        records,
+        np.zeros(len(sequences), dtype=np.int32),
+        _tchebycheff(),
+    )
+    config = CandidateGenerationConfig(
+        target_selected=2,
+        diversity_identity_threshold=1.0,
+        composition_cluster_count=2,
+        seed=17,
+    )
+    centroids, constraints = _fit_reference(
+        sequences,
+        records,
+        cluster_count=2,
+        seed=17,
+    )
+
+    first = select_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=config,
+        preference_count=1,
+        constraint_config=constraints,
+        composition_cluster_centroids=centroids,
+    )
+    second = select_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=config,
+        preference_count=1,
+        constraint_config=constraints,
+        composition_cluster_centroids=centroids,
+    )
+
+    assert first.sequences == (sequences[0], sequences[3])
+    assert second.sequences == first.sequences
+    assert first.metrics["composition_cluster_reference_active"] is True
+    assert first.metrics["composition_reference_cluster_count"] == 2
+    assert first.metrics["eligible_cluster_count"] == 2
+    assert sum(first.metrics["eligible_cluster_counts"]) == len(sequences)
+    assert first.metrics["selected_cluster_counts"] == [1, 1]
+    assert first.metrics["selected_largest_cluster_fraction"] == pytest.approx(
+        0.5
+    )
+
+
+def test_cluster_selection_keeps_strict_property_candidates_first():
+    strict_sequences = ("RRRRYYYYAAA", "KKKKVVVVGGG")
+    relaxed_sequence = "DDDDEEEEAAA"
+    relaxed_record = _quality_record(relaxed_sequence)
+    relaxed_record["robust_log10_hc50"] = 1.8
+    pool = CandidatePool()
+    records = (
+        *(_quality_record(sequence) for sequence in strict_sequences),
+        relaxed_record,
+    )
+    pool.add(
+        (*strict_sequences, relaxed_sequence),
+        np.asarray([[0.01, 0.01], [0.02, 0.02], [0.03, 0.03]]),
+        records,
+        np.zeros(3, dtype=np.int32),
+        _tchebycheff(),
+    )
+
+    config = CandidateGenerationConfig(
+        target_selected=2,
+        diversity_identity_threshold=1.0,
+        composition_cluster_count=3,
+        seed=19,
+    )
+    centroids, constraints = _fit_reference(
+        (*strict_sequences, relaxed_sequence),
+        records,
+        cluster_count=3,
+        seed=19,
+    )
+    selection = select_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=config,
+        preference_count=1,
+        constraint_config=constraints,
+        composition_cluster_centroids=centroids,
+    )
+
+    assert set(selection.sequences) == set(strict_sequences)
+    assert selection.metrics["selected_strict_quality_count"] == 2
+
+
+def test_cluster_selection_preserves_preference_quotas():
+    sequences = (
+        "RRRRYYYYAAA",
+        "KKKKVVVVGGG",
+        "AAAALLLLCCC",
+        "DDDDEEEEAAA",
+        "NNNNQQQQVVV",
+        "HHHHSSSSTTT",
+    )
+    pool = CandidatePool()
+    records = tuple(_quality_record(sequence) for sequence in sequences)
+    pool.add(
+        sequences,
+        np.asarray([[0.01, 0.01]] * len(sequences)),
+        records,
+        np.asarray([0, 0, 0, 1, 1, 1]),
+        _tchebycheff(),
+    )
+
+    config = CandidateGenerationConfig(
+        target_selected=4,
+        diversity_identity_threshold=1.0,
+        composition_cluster_count=3,
+        seed=23,
+    )
+    centroids, constraints = _fit_reference(
+        sequences,
+        records,
+        cluster_count=3,
+        seed=23,
+    )
+    selection = select_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=config,
+        preference_count=2,
+        constraint_config=constraints,
+        composition_cluster_centroids=centroids,
+    )
+
+    assert selection.metrics["selected_by_preference"] == [2, 2]
+    assert selection.metrics["selected_count"] == 4
+
+
+def test_cluster_selection_redistributes_absent_cluster_capacity():
+    reference_sequences = (
+        "RRRRYYYYAAA",
+        "KKKKVVVVGGG",
+        "DDDDEEEEAAA",
+    )
+    reference_records = tuple(
+        _quality_record(sequence) for sequence in reference_sequences
+    )
+    centroids, constraints = _fit_reference(
+        reference_sequences,
+        reference_records,
+        cluster_count=3,
+        seed=29,
+    )
+    sequences = ("RRRRYYYYAAA", "RRRRYYYYAAC")
+    pool = CandidatePool()
+    pool.add(
+        sequences,
+        np.asarray([[0.01, 0.01], [0.02, 0.02]]),
+        tuple(_quality_record(sequence) for sequence in sequences),
+        np.zeros(2, dtype=np.int32),
+        _tchebycheff(),
+    )
+
+    selection = select_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=2,
+            diversity_identity_threshold=1.0,
+            composition_cluster_count=3,
+            seed=29,
+        ),
+        preference_count=1,
+        constraint_config=constraints,
+        composition_cluster_centroids=centroids,
+    )
+
+    assert selection.metrics["eligible_cluster_count"] == 1
+    assert sorted(selection.metrics["eligible_cluster_counts"]) == [0, 0, 2]
+    assert selection.metrics["eligible_largest_cluster_fraction"] == 1.0
+    assert selection.metrics["selected_count"] == 2
+    assert selection.metrics["target_reached"] is True
 
 
 def test_zero_signature_size_only_disables_signature_metrics():

@@ -8,10 +8,24 @@ from numbers import Integral
 from typing import Mapping, Sequence
 
 import numpy as np
+from scipy.cluster.vq import kmeans2, vq
 
 from ..sequence.fasta_utils import AMINO_ACIDS
+from ..sequence.sequence_constraints import (
+    HYDROPHOBIC_AMINO_ACIDS,
+    ConstraintConfig,
+    net_charge,
+)
 from ..vae.tchebycheff import TchebycheffConfig
 from .candidate_quality import CandidateQualityConfig, candidate_quality_mask
+
+
+COMPOSITION_CLUSTER_FEATURE_NAMES = (
+    *tuple(AMINO_ACIDS),
+    "normalized_length",
+    "normalized_net_charge",
+    "hydrophobic_fraction",
+)
 
 
 def _positive_integer(name: str, value: int) -> None:
@@ -33,6 +47,7 @@ class CandidateGenerationConfig:
     diversity_identity_threshold: float = 0.80
     composition_signature_size: int = 2
     composition_pool_factor: int = 4
+    composition_cluster_count: int = 0
     seed: int = 2025
 
     def __post_init__(self) -> None:
@@ -68,6 +83,15 @@ class CandidateGenerationConfig:
             "composition_pool_factor",
             self.composition_pool_factor,
         )
+        if (
+            isinstance(self.composition_cluster_count, bool)
+            or not isinstance(self.composition_cluster_count, Integral)
+        ):
+            raise TypeError("composition_cluster_count must be an integer.")
+        if int(self.composition_cluster_count) < 0:
+            raise ValueError(
+                "composition_cluster_count must be non-negative."
+            )
         if isinstance(self.seed, bool) or not isinstance(self.seed, Integral):
             raise TypeError("seed must be an integer.")
         if int(self.seed) < 0:
@@ -342,6 +366,230 @@ def _composition_matrix(sequences: Sequence[str]) -> np.ndarray:
     return matrix
 
 
+def _composition_feature_matrix(
+    sequences: Sequence[str],
+    constraints: ConstraintConfig,
+) -> np.ndarray:
+    """Return fixed composition and physicochemical clustering features."""
+
+    compositions = _composition_matrix(sequences)
+    length_span = constraints.max_length - constraints.min_length
+    charge_span = constraints.max_net_charge - constraints.min_net_charge
+    if length_span <= 0:
+        raise ValueError("Composition clustering requires a length range.")
+    if charge_span <= 0.0:
+        raise ValueError("Composition clustering requires a charge range.")
+    lengths = np.asarray(
+        [len(sequence) for sequence in sequences],
+        dtype=np.float64,
+    )
+    charges = np.asarray(
+        [net_charge(sequence) for sequence in sequences],
+        dtype=np.float64,
+    )
+    hydrophobic = np.asarray(
+        [
+            sum(
+                residue in HYDROPHOBIC_AMINO_ACIDS
+                for residue in sequence
+            )
+            / len(sequence)
+            for sequence in sequences
+        ],
+        dtype=np.float64,
+    )
+    normalized_lengths = (
+        lengths - constraints.min_length
+    ) / length_span
+    normalized_charges = (
+        charges - constraints.min_net_charge
+    ) / charge_span
+    return np.column_stack(
+        [
+            compositions,
+            normalized_lengths,
+            normalized_charges,
+            hydrophobic,
+        ]
+    )
+
+
+def _basic_feasible_mask(
+    records: Sequence[Mapping[str, object]],
+) -> np.ndarray:
+    """Return the basic sequence-constraint mask used before property gates."""
+
+    return np.asarray(
+        [
+            bool(
+                record.get(
+                    "basic_feasible",
+                    float(record.get("constraint_violation", 1.0)) <= 1e-12,
+                )
+            )
+            for record in records
+        ],
+        dtype=bool,
+    )
+
+
+def fit_composition_cluster_reference(
+    sequences: Sequence[str],
+    records: Sequence[Mapping[str, object]],
+    *,
+    cluster_count: int,
+    constraints: ConstraintConfig,
+    seed: int,
+) -> np.ndarray:
+    """Fit fixed centroids from unique, basic-feasible cycle-zero candidates."""
+
+    if len(records) != len(sequences):
+        raise ValueError("records must align with reference sequences.")
+    if isinstance(cluster_count, bool) or not isinstance(
+        cluster_count,
+        Integral,
+    ):
+        raise TypeError("cluster_count must be an integer.")
+    if cluster_count < 0:
+        raise ValueError("cluster_count must be non-negative.")
+    if cluster_count == 0:
+        return np.empty(
+            (0, len(COMPOSITION_CLUSTER_FEATURE_NAMES)),
+            dtype=np.float64,
+        )
+    feasible = _basic_feasible_mask(records)
+    reference_sequences = [
+        str(sequence).strip().upper()
+        for sequence, keep in zip(sequences, feasible)
+        if keep
+    ]
+    if not reference_sequences:
+        raise ValueError(
+            "Cannot fit composition clusters without a basic-feasible "
+            "cycle-zero candidate."
+        )
+    features = _composition_feature_matrix(reference_sequences, constraints)
+    unique_count = len(np.unique(features, axis=0))
+    effective_count = min(int(cluster_count), len(features), unique_count)
+    if effective_count == 1:
+        return np.mean(features, axis=0, keepdims=True)
+    centroids, _ = kmeans2(
+        features,
+        effective_count,
+        iter=20,
+        minit="++",
+        missing="raise",
+        seed=int(seed),
+    )
+    result = np.asarray(centroids, dtype=np.float64)
+    if not np.all(np.isfinite(result)):
+        raise RuntimeError("Composition cluster fitting produced non-finite centroids.")
+    return result
+
+
+def _validated_composition_cluster_reference(
+    centroids: np.ndarray | None,
+    *,
+    maximum_cluster_count: int,
+) -> np.ndarray:
+    """Validate optional fixed centroids and return a read-only copy."""
+
+    feature_count = len(COMPOSITION_CLUSTER_FEATURE_NAMES)
+    if centroids is None:
+        return np.empty((0, feature_count), dtype=np.float64)
+    values = np.asarray(centroids, dtype=np.float64)
+    if values.ndim != 2 or values.shape[1] != feature_count:
+        raise ValueError(
+            "Composition cluster centroids must have shape "
+            f"[N, {feature_count}]."
+        )
+    if len(values) > maximum_cluster_count:
+        raise ValueError(
+            "Composition cluster reference exceeds the configured cluster count."
+        )
+    if len(values) and maximum_cluster_count == 0:
+        raise ValueError(
+            "Composition cluster centroids require a positive configured count."
+        )
+    if not np.all(np.isfinite(values)):
+        raise ValueError("Composition cluster centroids must be finite.")
+    result = values.copy()
+    result.setflags(write=False)
+    return result
+
+
+def _composition_cluster_labels(
+    sequences: Sequence[str],
+    eligible_indices: np.ndarray,
+    *,
+    centroids: np.ndarray,
+    constraints: ConstraintConfig,
+) -> np.ndarray:
+    """Assign eligible candidates to the fixed cycle-zero reference."""
+
+    labels = np.full(len(sequences), -1, dtype=np.int32)
+    eligible = np.asarray(eligible_indices, dtype=np.int32)
+    if not len(centroids) or not len(eligible):
+        return labels
+    eligible_sequences = [sequences[int(index)] for index in eligible]
+    features = _composition_feature_matrix(
+        eligible_sequences,
+        constraints,
+    )
+    eligible_labels, _ = vq(features, centroids)
+    labels[eligible] = np.asarray(eligible_labels, dtype=np.int32)
+    return labels
+
+
+def _cluster_round_robin_order(
+    ordered_indices: np.ndarray,
+    cluster_labels: np.ndarray,
+    *,
+    shortlist_size: int,
+) -> np.ndarray:
+    """Interleave clusters while preserving score order within each cluster."""
+
+    ordered = np.asarray(ordered_indices, dtype=np.int32)
+    if len(ordered) < 2:
+        return ordered
+    head_size = min(len(ordered), max(1, int(shortlist_size)))
+    head = ordered[:head_size]
+    tail = ordered[head_size:]
+    cluster_order = tuple(
+        dict.fromkeys(int(cluster_labels[int(index)]) for index in head)
+    )
+    if cluster_order == (-1,):
+        return ordered
+    buckets = {
+        cluster: [
+            int(index)
+            for index in head
+            if int(cluster_labels[int(index)]) == cluster
+        ]
+        for cluster in cluster_order
+    }
+    cursors = {cluster: 0 for cluster in cluster_order}
+    interleaved: list[int] = []
+    while len(interleaved) < len(head):
+        progressed = False
+        for cluster in cluster_order:
+            cursor = cursors[cluster]
+            bucket = buckets[cluster]
+            if cursor >= len(bucket):
+                continue
+            interleaved.append(bucket[cursor])
+            cursors[cluster] = cursor + 1
+            progressed = True
+        if not progressed:
+            raise RuntimeError("Unable to interleave composition clusters.")
+    return np.concatenate(
+        [
+            np.asarray(interleaved, dtype=np.int32),
+            tail,
+        ]
+    )
+
+
 def _minimum_composition_distances(
     candidates: np.ndarray,
     references: np.ndarray,
@@ -489,10 +737,17 @@ def select_candidates(
     generation_config: CandidateGenerationConfig,
     preference_count: int,
     diversity_reference_sequences: Sequence[str] = (),
+    constraint_config: ConstraintConfig | None = None,
+    composition_cluster_centroids: np.ndarray | None = None,
 ) -> CandidateSelection:
     """Select quality candidates evenly across configured preference vectors."""
 
     _positive_integer("preference_count", preference_count)
+    cluster_centroids = _validated_composition_cluster_reference(
+        composition_cluster_centroids,
+        maximum_cluster_count=generation_config.composition_cluster_count,
+    )
+    cluster_reference_active = bool(len(cluster_centroids))
     sequences, objectives, records, preferences, scores = pool.arrays()
     if not sequences:
         composition_metrics = sequence_composition_metrics(())
@@ -517,6 +772,20 @@ def select_candidates(
                 "composition_pool_factor": (
                     generation_config.composition_pool_factor
                 ),
+                "composition_cluster_count": (
+                    generation_config.composition_cluster_count
+                ),
+                "composition_cluster_reference_active": (
+                    cluster_reference_active
+                ),
+                "composition_reference_cluster_count": len(
+                    cluster_centroids
+                ),
+                "eligible_cluster_count": 0,
+                "eligible_cluster_counts": [],
+                "eligible_largest_cluster_fraction": 0.0,
+                "selected_cluster_counts": [],
+                "selected_largest_cluster_fraction": 0.0,
                 "eligible_composition_signature_count": 0,
                 "selected_composition_signature_count": 0,
                 "selected_composition_signature_fraction": 0.0,
@@ -530,18 +799,7 @@ def select_candidates(
                 },
             },
         )
-    feasible = np.asarray(
-        [
-            bool(
-                record.get(
-                    "basic_feasible",
-                    float(record.get("constraint_violation", 1.0)) <= 1e-12,
-                )
-            )
-            for record in records
-        ],
-        dtype=bool,
-    )
+    feasible = _basic_feasible_mask(records)
     quality = np.zeros(len(sequences), dtype=bool)
     strict_quality = np.zeros(len(sequences), dtype=bool)
     if np.any(feasible):
@@ -563,6 +821,12 @@ def select_candidates(
             ),
         )
     eligible = np.flatnonzero(quality)
+    cluster_labels = _composition_cluster_labels(
+        sequences,
+        eligible,
+        centroids=cluster_centroids,
+        constraints=constraint_config or ConstraintConfig(),
+    )
     quota = math.ceil(generation_config.target_selected / preference_count)
     selected_indices: list[int] = []
     selected_sequences: list[str] = []
@@ -615,15 +879,22 @@ def select_candidates(
                     *selected_sequences,
                 ),
             )
-            ordered = _composition_diverse_order(
-                tier,
-                sequences,
-                shortlist_size=shortlist_size,
-                reference_sequences=(
-                    *reference_sequences,
-                    *selected_sequences,
-                ),
-            )
+            if cluster_reference_active:
+                ordered = _cluster_round_robin_order(
+                    tier,
+                    cluster_labels,
+                    shortlist_size=shortlist_size,
+                )
+            else:
+                ordered = _composition_diverse_order(
+                    tier,
+                    sequences,
+                    shortlist_size=shortlist_size,
+                    reference_sequences=(
+                        *reference_sequences,
+                        *selected_sequences,
+                    ),
+                )
             ordered_tiers.append(ordered)
             if accepted >= quota:
                 continue
@@ -676,6 +947,33 @@ def select_candidates(
             _composition_signature(sequence, signature_size)
             for sequence in reference_sequences
         }
+    reference_clusters = list(range(len(cluster_centroids)))
+    eligible_cluster_counts = [
+        int(np.count_nonzero(cluster_labels[eligible] == cluster))
+        for cluster in reference_clusters
+    ]
+    eligible_clusters = [
+        cluster
+        for cluster, count in zip(
+            reference_clusters,
+            eligible_cluster_counts,
+        )
+        if count > 0
+    ]
+    selected_cluster_counts = [
+        int(np.count_nonzero(cluster_labels[selected] == cluster))
+        for cluster in reference_clusters
+    ]
+    eligible_largest_cluster_fraction = (
+        max(eligible_cluster_counts) / len(eligible)
+        if len(eligible) and eligible_cluster_counts
+        else 0.0
+    )
+    largest_cluster_fraction = (
+        max(selected_cluster_counts) / len(selected)
+        if len(selected) and selected_cluster_counts
+        else 0.0
+    )
     composition_metrics = sequence_composition_metrics(selected_sequences)
     metrics = {
         "pool_size": len(sequences),
@@ -691,6 +989,18 @@ def select_candidates(
         ),
         "composition_signature_size": signature_size,
         "composition_pool_factor": generation_config.composition_pool_factor,
+        "composition_cluster_count": (
+            generation_config.composition_cluster_count
+        ),
+        "composition_cluster_reference_active": cluster_reference_active,
+        "composition_reference_cluster_count": len(cluster_centroids),
+        "eligible_cluster_count": len(eligible_clusters),
+        "eligible_cluster_counts": eligible_cluster_counts,
+        "eligible_largest_cluster_fraction": (
+            eligible_largest_cluster_fraction
+        ),
+        "selected_cluster_counts": selected_cluster_counts,
+        "selected_largest_cluster_fraction": largest_cluster_fraction,
         "eligible_composition_signature_count": len(eligible_signatures),
         "selected_composition_signature_count": len(selected_signatures),
         "selected_composition_signature_fraction": (
