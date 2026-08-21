@@ -301,15 +301,36 @@ class SequenceVAE(keras.Model):
 
 
 def masked_sparse_ce(tokens: tf.Tensor, logits: tf.Tensor) -> tf.Tensor:
-    """Mean token cross-entropy excluding padding positions."""
+    """Balanced residue and terminal-region reconstruction loss.
 
-    mask = tf.cast(tf.not_equal(tokens, PAD_TOKEN), tf.float32)
+    Padding positions teach the non-autoregressive Decoder where a peptide
+    ends.  Residue and padding losses receive equal per-sequence weight so
+    short peptides do not make the terminal class dominate training.
+    """
+
+    residue_mask = tf.cast(tf.not_equal(tokens, PAD_TOKEN), tf.float32)
+    terminal_mask = 1.0 - residue_mask
     per_token = keras.losses.sparse_categorical_crossentropy(
         tokens,
         logits,
         from_logits=True,
     )
-    return tf.reduce_sum(per_token * mask) / (tf.reduce_sum(mask) + 1e-6)
+    residue_count = tf.reduce_sum(residue_mask, axis=1)
+    terminal_count = tf.reduce_sum(terminal_mask, axis=1)
+    residue_loss = tf.reduce_sum(per_token * residue_mask, axis=1) / tf.maximum(
+        residue_count,
+        1.0,
+    )
+    terminal_loss = tf.reduce_sum(
+        per_token * terminal_mask,
+        axis=1,
+    ) / tf.maximum(terminal_count, 1.0)
+    per_sequence = tf.where(
+        terminal_count > 0.0,
+        0.5 * (residue_loss + terminal_loss),
+        residue_loss,
+    )
+    return tf.reduce_mean(per_sequence)
 
 
 def kl_divergence(z_mean: tf.Tensor, z_log_var: tf.Tensor) -> tf.Tensor:

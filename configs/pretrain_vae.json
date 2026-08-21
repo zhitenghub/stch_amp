@@ -4,10 +4,12 @@
     "pretrain_csv": "data/processed/pretraining/short_peptides.csv",
     "sequence_column": "sequence",
     "strict_standard_amino_acids": true,
+    "minimum_length": 1,
+    "maximum_length": 20,
     "max_sequences": null
   },
   "model": {
-    "max_length": 60,
+    "max_length": 40,
     "latent_dim": 64,
     "model_dim": 64,
     "num_heads": 4,

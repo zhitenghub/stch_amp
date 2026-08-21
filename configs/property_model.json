@@ -33,7 +33,7 @@
     }
   },
   "model": {
-    "max_length": 60,
+    "max_length": 40,
     "pretrained_encoder_path": "${AMP_OUTPUT_ROOT}/training/property_pretraining/property_encoder.keras",
     "mic": {
       "model_dim": 64,

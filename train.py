@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from hashlib import blake2b
 import json
 import math
@@ -84,12 +85,24 @@ def main() -> None:
             "tensorflow installed, then rerun train.py."
         ) from exc
 
+    from .vae.decoder_utils import DECODER_LENGTH_MODE
     from .vae.seq_vae import build_sequence_vae
 
     set_global_determinism(seed, tf)
 
     pretrain_path = resolve_path(base_dir, data_config["pretrain_csv"])
     max_length = int(model_config["max_length"])
+    minimum_training_length = int(data_config.get("minimum_length", 1))
+    maximum_training_length = int(data_config.get("maximum_length", 20))
+    if (
+        minimum_training_length < 1
+        or maximum_training_length < minimum_training_length
+        or maximum_training_length > max_length
+    ):
+        raise ValueError(
+            "The configured VAE training length range must be positive and fit "
+            "within model.max_length."
+        )
 
     sequence_column = str(data_config.get("sequence_column", "sequence"))
     strict_standard = bool(data_config.get("strict_standard_amino_acids", True))
@@ -102,9 +115,14 @@ def main() -> None:
         max_sequences=max_sequences,
     )
 
-    sequences = filter_by_length(sequences, min_length=1, max_length=max_length)
+    sequences = filter_by_length(
+        sequences,
+        min_length=minimum_training_length,
+        max_length=maximum_training_length,
+    )
     if not sequences:
         raise RuntimeError("No training sequences were loaded.")
+    training_length_distribution = Counter(len(sequence) for sequence in sequences)
 
     val_fraction = float(train_config.get("validation_fraction", 0.1))
     train_sequences, validation_sequences = exact_sequence_group_split(
@@ -195,6 +213,14 @@ def main() -> None:
         "strict_standard_amino_acids": strict_standard,
         "max_sequences": max_sequences,
         "num_sequences": len(sequences),
+        "training_sequence_min_length_limit": minimum_training_length,
+        "training_sequence_max_length_limit": maximum_training_length,
+        "training_sequence_min_length": min(training_length_distribution),
+        "training_sequence_max_length": max(training_length_distribution),
+        "training_sequence_length_distribution": {
+            str(length): training_length_distribution[length]
+            for length in sorted(training_length_distribution)
+        },
         "training_sequences": len(train_sequences),
         "validation_sequences": len(validation_sequences),
         "validation_split": "stable exact-sequence hash; duplicates remain together",
@@ -203,6 +229,7 @@ def main() -> None:
         "max_length": max_length,
         "latent_dim": int(model_config["latent_dim"]),
         "model_type": "small_transformer_vae",
+        "decoder_length_mode": DECODER_LENGTH_MODE,
         "model_dim": int(model_config["model_dim"]),
         "num_heads": int(model_config["num_heads"]),
         "feed_forward_dim": int(model_config["feed_forward_dim"]),

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 
@@ -9,10 +11,14 @@ from amp_iterative_gen.generation.candidate_selection import (
 )
 from amp_iterative_gen.generation.pipeline import (
     _choose_latent_centres,
+    _filter_selection_by_max_length,
     _monitor_tchebycheff_metrics,
     _next_proposal_batch_size,
+    _summarize_decoded_lengths,
     _should_generate_more,
+    _validate_decoder_length_mode,
 )
+from amp_iterative_gen.vae.decoder_utils import DECODER_LENGTH_MODE
 from amp_iterative_gen.vae.tchebycheff import TchebycheffConfig
 
 
@@ -32,6 +38,74 @@ def test_proposal_budget_ends_with_exact_partial_batch():
     assert sizes == [2048] * 9 + [1568]
     assert generated == 20_000
     assert _next_proposal_batch_size(generated, config) == 0
+
+
+def test_generation_requires_a_learned_length_checkpoint(tmp_path):
+    decoder_path = tmp_path / "decoder.keras"
+    metadata_path = tmp_path / "vae_metadata.json"
+
+    with pytest.raises(FileNotFoundError, match="pretraining"):
+        _validate_decoder_length_mode(decoder_path)
+
+    metadata_path.write_text(
+        json.dumps({"decoder_length_mode": "legacy_external_length"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="terminal lengths"):
+        _validate_decoder_length_mode(decoder_path)
+
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "decoder_length_mode": DECODER_LENGTH_MODE,
+                "training_sequence_max_length_limit": 20,
+            }
+        ),
+        encoding="utf-8",
+    )
+    _validate_decoder_length_mode(decoder_path)
+    _validate_decoder_length_mode(
+        decoder_path,
+        expected_training_max_length_limit=20,
+    )
+    with pytest.raises(ValueError, match="feedback domain"):
+        _validate_decoder_length_mode(
+            decoder_path,
+            expected_training_max_length_limit=19,
+        )
+
+
+def test_raw_length_summary_exposes_long_output_drift():
+    metrics = _summarize_decoded_lengths(
+        [0, 10, 20, 21, 40, 40],
+        feedback_max_length=20,
+        decoder_max_length=40,
+    )
+
+    assert metrics["decoded_length_median"] == 20.5
+    assert metrics["above_feedback_max_count"] == 3
+    assert metrics["above_feedback_max_fraction"] == 0.5
+    assert metrics["at_decoder_limit_count"] == 2
+    assert metrics["decoded_length_distribution"]["40"] == 2
+
+
+def test_feedback_selection_keeps_only_sequences_up_to_20_aa():
+    sequences = ("A" * 20, "C" * 21, "D" * 40)
+    selection = CandidateSelection(
+        sequences=sequences,
+        objectives=np.zeros((3, 2), dtype=np.float64),
+        records=tuple({"sequence": sequence} for sequence in sequences),
+        preference_indices=np.asarray([0, 1, 2], dtype=np.int32),
+        scores=np.asarray([0.1, 0.2, 0.3], dtype=np.float64),
+        metrics={"selected_count": 3},
+    )
+
+    filtered = _filter_selection_by_max_length(selection, 20)
+
+    assert filtered.sequences == ("A" * 20,)
+    assert filtered.preference_indices.tolist() == [0]
+    assert filtered.metrics["source_selected_count"] == 3
+    assert filtered.metrics["feedback_max_length"] == 20
 
 
 def test_cycle_collects_at_least_the_configured_minimum_proposals():

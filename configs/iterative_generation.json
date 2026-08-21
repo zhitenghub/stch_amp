@@ -20,7 +20,7 @@
   "vae": {
     "encoder_path": "${AMP_OUTPUT_ROOT}/training/vae/encoder.keras",
     "decoder_path": "${AMP_OUTPUT_ROOT}/training/vae/decoder.keras",
-    "replay_csv": "data/processed/pretraining/short_peptides.csv",
+    "replay_csv": "data/processed/pretraining/ampsphere_short.csv",
     "sequence_column": "sequence",
     "latent_dim": 64,
     "temperature": 0.85,
@@ -56,8 +56,8 @@
     }
   },
   "constraints": {
-    "min_length": 11,
-    "max_length": 19,
+    "min_length": 1,
+    "max_length": 40,
     "min_unique_residues": 6,
     "max_dominant_fraction": 0.4,
     "max_run_length": 4,
@@ -71,13 +71,14 @@
   },
   "generation": {
     "proposal_batch_size": 2048,
-    "guidance_batch_size": 128,
+    "guidance_batch_size": 512,
     "min_proposals_before_stop": 4096,
     "target_selected": 1000,
     "max_proposals": 20000,
     "diversity_identity_threshold": 0.8,
     "composition_signature_size": 2,
     "composition_pool_factor": 4,
+    "composition_cluster_count": 8,
     "seed": 2025
   },
   "candidate_selection": {
@@ -109,7 +110,8 @@
     "show_progress": true
   },
   "vae_update": {
-    "max_length": 60,
+    "max_length": 40,
+    "feedback_max_length": 20,
     "beta": 0.05,
     "property_loss_weight": 0.1,
     "learning_rate": 0.00003,

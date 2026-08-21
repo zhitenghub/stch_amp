@@ -3,8 +3,8 @@
 ## AMPSphere peptide sequences
 
 The data-preparation command downloads the pinned AMPSphere v.2021-03 peptide
-FASTA and retains only canonical 11–19 aa sequences. The downloaded archive and
-derived large CSV files are excluded from Git.
+FASTA and retains canonical sequences no longer than 20 aa. The downloaded
+archive and derived large CSV files are excluded from Git.
 
 - Dataset: <https://doi.org/10.5281/zenodo.4606582>
 - File: `AMPSphere_v.2021-03.faa.gz`

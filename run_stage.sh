@@ -39,8 +39,8 @@ case "$1" in
       --uniref "${PROJECT_DIR}/data/raw/pretraining/uniref-cropped.csv"
       --ampsphere "${PROJECT_DIR}/data/raw/pretraining/AMPSphere_v.2021-03.faa.gz"
       --output-dir "${PROJECT_DIR}/data/processed/pretraining"
-      --min-length 11
-      --max-length 19
+      --min-length 1
+      --max-length 20
     )
     STAGE_OUTPUT=""
     ;;

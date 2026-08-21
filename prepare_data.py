@@ -18,8 +18,8 @@ from urllib.request import Request, urlopen
 
 
 AMINO_ACIDS = frozenset("ACDEFGHIKLMNPQRSTVWY")
-DEFAULT_MIN_LENGTH = 11
-DEFAULT_MAX_LENGTH = 19
+DEFAULT_MIN_LENGTH = 1
+DEFAULT_MAX_LENGTH = 20
 DEFAULT_SEED = 20260716
 DEFAULT_TIMEOUT_SECONDS = 60.0
 DEFAULT_MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
@@ -478,7 +478,7 @@ def download_ampsphere(
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Prepare 11-19 aa UniRef and AMPSphere pretraining data."
+        description="Prepare canonical peptides up to 20 aa for pretraining."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

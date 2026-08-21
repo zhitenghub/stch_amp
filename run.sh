@@ -153,8 +153,8 @@ prepare_short_data() {
     --uniref "${RAW_UNIREF}" \
     --ampsphere "${RAW_AMPSPHERE}" \
     --output-dir "${PROJECT_DIR}/data/processed/pretraining" \
-    --min-length 11 \
-    --max-length 19
+    --min-length 1 \
+    --max-length 20
 }
 
 property_file_count() {

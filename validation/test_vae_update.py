@@ -277,6 +277,19 @@ def test_candidate_preferences_are_required_and_checked_before_int32_cast():
         )
 
 
+def test_candidate_pool_excludes_sequences_above_feedback_limit():
+    sequences, preferences = _prepare_candidate_pool(
+        ["A" * 20, "C" * 21],
+        np.asarray([0, 1], dtype=np.int32),
+        max_length=20,
+        preference_count=5,
+        source_name="Current candidate",
+    )
+
+    assert sequences == ["A" * 20]
+    assert preferences.tolist() == [0]
+
+
 def test_current_sampling_keeps_every_unique_candidate():
     sequences = [f"sequence_{index}" for index in range(100)]
     preferences = np.asarray([0] * 99 + [1], dtype=np.int32)
@@ -400,6 +413,7 @@ def test_vae_update_uses_current_history_and_replay(tmp_path):
         historical_preference_indices=np.asarray([1, 2, 3]),
         config=VAEUpdateConfig(
             max_length=8,
+            feedback_max_length=8,
             epochs=1,
             batch_size=4,
             min_training_size=10,

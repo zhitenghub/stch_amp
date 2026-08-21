@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from dataclasses import asdict, replace
@@ -16,6 +17,7 @@ from ..gen_iter import (
     _jsonable,
     _known_kwargs,
     _load_vae_models,
+    _summarize_decoded_lengths,
     _write_candidate_csv,
     _write_all_candidates,
     _write_guidance_history,
@@ -31,6 +33,7 @@ from ..predictors.property_model import (
 from ..reproducibility import configure_visible_gpus, set_global_determinism
 from ..sequence.fasta_utils import write_fasta
 from ..sequence.sequence_constraints import ConstraintConfig
+from ..vae.decoder_utils import DECODER_LENGTH_MODE
 from ..vae.tchebycheff import TchebycheffConfig
 from ..vae.vae_update import (
     VAEUpdateConfig,
@@ -40,15 +43,51 @@ from ..vae.vae_update import (
 from .candidate_evaluator import CandidateEvaluator
 from .candidate_quality import CandidateQualityConfig
 from .candidate_selection import (
+    COMPOSITION_CLUSTER_FEATURE_NAMES,
     CandidateArchive,
     CandidateGenerationConfig,
     CandidatePool,
     CandidateSelection,
+    fit_composition_cluster_reference,
     sequence_composition_metrics,
     select_candidates,
 )
 from .parallel_guidance import GuidanceWorker
 from .progress import IterationStopConfig, assess_iteration_stop
+
+
+def _validate_decoder_length_mode(
+    decoder_path: Path,
+    *,
+    expected_training_max_length_limit: int | None = None,
+) -> None:
+    """Reject incompatible VAE checkpoints before generation starts."""
+
+    metadata_path = decoder_path.parent / "vae_metadata.json"
+    if not metadata_path.is_file():
+        raise FileNotFoundError(
+            "VAE metadata is required for learned-length generation: "
+            f"{metadata_path}. Rerun the VAE pretraining stage."
+        )
+    with metadata_path.open("r", encoding="utf-8") as handle:
+        metadata = json.load(handle)
+    observed = metadata.get("decoder_length_mode")
+    if observed != DECODER_LENGTH_MODE:
+        raise ValueError(
+            "The VAE checkpoint was not trained for learned terminal lengths. "
+            "Rerun the VAE pretraining stage before generation."
+        )
+    if expected_training_max_length_limit is not None:
+        observed_training_limit = metadata.get(
+            "training_sequence_max_length_limit"
+        )
+        if observed_training_limit != expected_training_max_length_limit:
+            raise ValueError(
+                "The VAE checkpoint was not pretrained on the configured feedback "
+                f"domain (expected a {expected_training_max_length_limit} aa "
+                f"training limit, observed {observed_training_limit!r}). Rerun "
+                "VAE pretraining."
+            )
 
 
 def _next_proposal_batch_size(
@@ -137,6 +176,7 @@ def _annotate_selection(
     *,
     cycle: int,
     preferences: Sequence[Sequence[float]],
+    selected_for_vae_update: bool,
 ) -> CandidateSelection:
     records: list[dict[str, object]] = []
     for index, record in enumerate(selection.records):
@@ -144,7 +184,7 @@ def _annotate_selection(
         annotated = dict(record)
         annotated.update(
             {
-                "selected_for_vae_update": True,
+                "selected_for_vae_update": selected_for_vae_update,
                 "source_cycle": cycle,
                 "tchebycheff_preference_index": preference,
                 "tchebycheff_preference_weights": list(preferences[preference]),
@@ -159,6 +199,46 @@ def _annotate_selection(
         selection.preference_indices,
         selection.scores,
         dict(selection.metrics),
+    )
+
+
+def _filter_selection_by_max_length(
+    selection: CandidateSelection,
+    max_length: int,
+) -> CandidateSelection:
+    """Keep scored candidates eligible for iterative VAE feedback."""
+
+    if max_length < 1:
+        raise ValueError("max_length must be positive.")
+    indices = np.asarray(
+        [
+            index
+            for index, sequence in enumerate(selection.sequences)
+            if len(sequence) <= max_length
+        ],
+        dtype=np.int32,
+    )
+    preferences = selection.preference_indices[indices]
+    preference_count = (
+        int(np.max(selection.preference_indices)) + 1
+        if len(selection.preference_indices)
+        else 0
+    )
+    return CandidateSelection(
+        sequences=tuple(selection.sequences[int(index)] for index in indices),
+        objectives=selection.objectives[indices],
+        records=tuple(selection.records[int(index)] for index in indices),
+        preference_indices=preferences,
+        scores=selection.scores[indices],
+        metrics={
+            "source_selected_count": len(selection.sequences),
+            "selected_count": len(indices),
+            "feedback_max_length": max_length,
+            "selected_by_preference": np.bincount(
+                preferences,
+                minlength=preference_count,
+            ).tolist(),
+        },
     )
 
 
@@ -393,6 +473,10 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     )
     if constraints.max_length > update_config.max_length:
         raise ValueError("Generation lengths must fit within vae_update.max_length.")
+    if update_config.feedback_max_length > constraints.max_length:
+        raise ValueError(
+            "VAE feedback lengths must fit within the scoring length domain."
+        )
     try:
         import tensorflow as tf
     except ModuleNotFoundError as exc:  # pragma: no cover
@@ -446,9 +530,16 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     )
     current_encoder = resolve_path(base_dir, vae_config["encoder_path"])
     current_decoder = resolve_path(base_dir, vae_config["decoder_path"])
+    _validate_decoder_length_mode(
+        current_decoder,
+        expected_training_max_length_limit=update_config.feedback_max_length,
+    )
     replay_path = resolve_path(base_dir, vae_config["replay_csv"])
     replay_pool: list[str] | None = None
+    composition_cluster_centroids: np.ndarray | None = None
+    composition_cluster_reference: dict[str, object] | None = None
     archive = CandidateArchive()
+    feedback_archive = CandidateArchive()
     cycle_summaries: list[dict[str, object]] = []
     latent_centres: tuple[str, ...] = ()
     latent_centre_origins: tuple[str, ...] = ()
@@ -476,7 +567,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     current_encoder,
                     current_decoder,
                     latent_dim=int(vae_config["latent_dim"]),
-                    max_length=constraints.max_length,
+                    max_length=update_config.max_length,
                 )
             if guidance_devices[1:] and not secondary_decoders:
                 for device in guidance_devices[1:]:
@@ -485,7 +576,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                             None,
                             current_decoder,
                             latent_dim=int(vae_config["latent_dim"]),
-                            max_length=constraints.max_length,
+                            max_length=update_config.max_length,
                         )
                     secondary_decoders.append(replica_decoder)
             elif secondary_decoders:
@@ -517,8 +608,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 current_decoder,
                 latent_dim=int(vae_config["latent_dim"]),
                 sample_count=stopping_config.monitor_sample_count,
-                min_length=constraints.min_length,
-                max_length=constraints.max_length,
+                max_length=update_config.max_length,
                 temperature=float(vae_config.get("temperature", 0.85)),
                 seed=stopping_config.monitor_seed,
                 loaded_decoder=loaded_decoder,
@@ -545,6 +635,11 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 {
                     "measurement_scope": "fixed_decoder_samples",
                     "seed": stopping_config.monitor_seed,
+                    "raw_length_metrics": _summarize_decoded_lengths(
+                        [len(sequence) for sequence in fixed_sequences],
+                        feedback_max_length=update_config.feedback_max_length,
+                        decoder_max_length=update_config.max_length,
+                    ),
                     **monitor_metrics,
                 }
             )
@@ -552,6 +647,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
 
             pool = CandidatePool()
             raw_count = 0
+            raw_lengths: list[int] = []
             batch_index = 0
             batch_metrics: list[dict[str, object]] = []
             guidance_summaries: list[dict[str, object]] = []
@@ -561,12 +657,79 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 quality_config=quality_config,
                 generation_config=generation_config,
                 preference_count=len(guidance_config.preference_vectors),
+                constraint_config=constraints,
+                composition_cluster_centroids=(
+                    composition_cluster_centroids
+                ),
             )
-            while _should_generate_more(
-                raw_count,
-                len(selection.sequences),
-                generation_config,
-            ):
+            while True:
+                should_generate = _should_generate_more(
+                    raw_count,
+                    len(selection.sequences),
+                    generation_config,
+                )
+                if not should_generate:
+                    should_fit_reference = bool(
+                        cycle == 0
+                        and generation_config.composition_cluster_count > 0
+                        and composition_cluster_centroids is None
+                    )
+                    if not should_fit_reference:
+                        break
+                    reference_sequences, _, reference_records, _, _ = (
+                        pool.arrays()
+                    )
+                    composition_cluster_centroids = (
+                        fit_composition_cluster_reference(
+                            reference_sequences,
+                            reference_records,
+                            cluster_count=(
+                                generation_config.composition_cluster_count
+                            ),
+                            constraints=constraints,
+                            seed=generation_config.seed,
+                        )
+                    )
+                    selection = select_candidates(
+                        pool,
+                        quality_config=quality_config,
+                        generation_config=generation_config,
+                        preference_count=len(
+                            guidance_config.preference_vectors
+                        ),
+                        constraint_config=constraints,
+                        composition_cluster_centroids=(
+                            composition_cluster_centroids
+                        ),
+                    )
+                    composition_cluster_reference = {
+                        "source": "cycle_000_basic_feasible_candidates",
+                        "reference_sequence_count": selection.metrics[
+                            "feasible_count"
+                        ],
+                        "evaluated_unique_count_at_fit": len(pool),
+                        "raw_decoded_count_at_fit": raw_count,
+                        "requested_cluster_count": (
+                            generation_config.composition_cluster_count
+                        ),
+                        "fitted_cluster_count": len(
+                            composition_cluster_centroids
+                        ),
+                        "feature_names": COMPOSITION_CLUSTER_FEATURE_NAMES,
+                        "seed": generation_config.seed,
+                        "centroids": composition_cluster_centroids.tolist(),
+                    }
+                    _write_json(
+                        intermediate_dir
+                        / "composition_cluster_reference.json",
+                        composition_cluster_reference,
+                    )
+                    if not _should_generate_more(
+                        raw_count,
+                        len(selection.sequences),
+                        generation_config,
+                    ):
+                        break
                 batch_size = _next_proposal_batch_size(
                     raw_count,
                     generation_config,
@@ -580,8 +743,8 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     latent_center_origin_ids=latent_centre_origins,
                     latent_dim=int(vae_config["latent_dim"]),
                     population_size=batch_size,
-                    min_length=constraints.min_length,
-                    max_length=constraints.max_length,
+                    max_length=update_config.max_length,
+                    feedback_max_length=update_config.feedback_max_length,
                     temperature=float(vae_config.get("temperature", 0.85)),
                     oversample_factor=1,
                     local_fraction=float(vae_config.get("local_fraction", 0.70)),
@@ -600,12 +763,16 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                         "Decoder batch size does not match the proposal budget."
                     )
                 raw_count += decoded_count
-                batch = evaluator.evaluate(generation.sequences)
+                for length, count in generation.latent_guidance[
+                    "decoded_length_distribution"
+                ].items():
+                    raw_lengths.extend([int(length)] * int(count))
+                raw_batch = evaluator.evaluate(generation.raw_sequences)
                 metrics = _write_scored_batch(
                     cycle_dir
                     / "proposal_batches"
                     / f"batch_{batch_index:03d}.csv",
-                    batch,
+                    raw_batch,
                     quality_config,
                 )
                 metrics.update(
@@ -626,6 +793,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     {**row, "batch": batch_index}
                     for row in generation.latent_history
                 )
+                batch = evaluator.evaluate(generation.sequences)
                 pool.add(
                     batch.sequences,
                     batch.objectives,
@@ -638,6 +806,10 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     quality_config=quality_config,
                     generation_config=generation_config,
                     preference_count=len(guidance_config.preference_vectors),
+                    constraint_config=constraints,
+                    composition_cluster_centroids=(
+                        composition_cluster_centroids
+                    ),
                 )
                 batch_index += 1
 
@@ -645,13 +817,27 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 selection,
                 cycle=cycle,
                 preferences=guidance_config.preference_vectors,
+                selected_for_vae_update=False,
+            )
+            feedback_selection = _annotate_selection(
+                _filter_selection_by_max_length(
+                    selection,
+                    update_config.feedback_max_length,
+                ),
+                cycle=cycle,
+                preferences=guidance_config.preference_vectors,
+                selected_for_vae_update=True,
             )
             historical_selection = select_candidates(
-                archive,
+                feedback_archive,
                 quality_config=quality_config,
                 generation_config=generation_config,
                 preference_count=len(guidance_config.preference_vectors),
-                diversity_reference_sequences=selection.sequences,
+                diversity_reference_sequences=feedback_selection.sequences,
+                constraint_config=constraints,
+                composition_cluster_centroids=(
+                    composition_cluster_centroids
+                ),
             )
             historical_source_cycles = sorted(
                 {
@@ -666,7 +852,13 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 raise RuntimeError(
                     "Historical VAE candidates must come from earlier cycles."
                 )
-            _write_selected_candidates(cycle_dir, selection)
+            _write_candidate_selection(
+                cycle_dir,
+                selection,
+                stem="selected_candidates",
+                fasta_prefix="selected_candidate",
+            )
+            _write_selected_candidates(cycle_dir, feedback_selection)
             _write_candidate_selection(
                 cycle_dir,
                 historical_selection,
@@ -682,6 +874,11 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             collection_metrics = {
                 **selection.metrics,
                 "raw_decoded_count": raw_count,
+                "raw_length_metrics": _summarize_decoded_lengths(
+                    raw_lengths,
+                    feedback_max_length=update_config.feedback_max_length,
+                    decoder_max_length=update_config.max_length,
+                ),
                 "evaluated_unique_count": len(pool),
                 "batch_count": batch_index,
                 "proposal_batch_size": generation_config.proposal_batch_size,
@@ -697,6 +894,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 "standards_relaxed": False,
                 "duplicate_fill_used": False,
                 "historical_update_candidates": historical_selection.metrics,
+                "feedback_update_candidates": feedback_selection.metrics,
                 "historical_source_cycles": historical_source_cycles,
                 "batches": batch_metrics,
             }
@@ -706,7 +904,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             else:
                 with tf.device("/CPU:0"):
                     audit_summary = _write_independent_audit(
-                        cycle_dir / "update_candidates_audited.csv",
+                        cycle_dir / "selected_candidates_audited.csv",
                         selection.sequences,
                         selection.objectives,
                         selection.records,
@@ -714,6 +912,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                         objective_config,
                     )
             archive.add_selection(selection)
+            feedback_archive.add_selection(feedback_selection)
 
             completed_cycles = cycle + 1
             monitor_loss = float(
@@ -732,7 +931,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             update_result: dict[str, object]
             should_update = bool(
                 pipeline_config.get("update_vae", True)
-                and selection.sequences
+                and feedback_selection.sequences
                 and not stop.should_stop
             )
             if should_update:
@@ -743,17 +942,19 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                         sequence_column=str(
                             vae_config.get("sequence_column", "sequence")
                         ),
-                        max_length=update_config.max_length,
+                        max_length=update_config.feedback_max_length,
                         seed=update_config.seed,
                     )
                 candidate = update_vae(
                     current_encoder,
                     current_decoder,
-                    selection.sequences,
+                    feedback_selection.sequences,
                     replay_pool,
                     property_predictor,
                     cycle_dir / "vae_update",
-                    current_preference_indices=selection.preference_indices,
+                    current_preference_indices=(
+                        feedback_selection.preference_indices
+                    ),
                     historical_sequences=historical_selection.sequences,
                     historical_preference_indices=(
                         historical_selection.preference_indices
@@ -770,7 +971,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     current_encoder = Path(candidate.encoder_path)
                     current_decoder = Path(candidate.decoder_path)
                     latent_centres, latent_centre_origins = _choose_latent_centres(
-                        selection,
+                        feedback_selection,
                         cycle=cycle,
                         count=int(vae_config.get("latent_center_count", 256)),
                         preference_count=len(
@@ -781,7 +982,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                         sequence_composition_metrics(latent_centres)
                     )
                     vae_updated = True
-            elif selection.sequences:
+            elif stop.should_stop and selection.sequences:
                 update_result = {
                     "accepted": False,
                     "adopted_for_next_cycle": False,
@@ -790,12 +991,19 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                         "iteration_stopped_before_a_model_for_an_unused_cycle"
                     ],
                 }
+            elif not feedback_selection.sequences:
+                update_result = {
+                    "accepted": False,
+                    "adopted_for_next_cycle": False,
+                    "skipped": True,
+                    "reasons": ["no_feedback_eligible_candidates"],
+                }
             else:
                 update_result = {
                     "accepted": False,
                     "adopted_for_next_cycle": False,
                     "skipped": True,
-                    "reasons": ["no_qualified_generated_candidates"],
+                    "reasons": ["vae_update_disabled"],
                 }
             _write_json(cycle_dir / "vae_update_result.json", update_result)
 
@@ -804,6 +1012,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 "fixed_sample_metrics": fixed_metrics,
                 "candidate_collection": collection_metrics,
                 "selected_candidate_count": len(selection.sequences),
+                "feedback_candidate_count": len(feedback_selection.sequences),
                 "independent_audit": audit_summary,
                 "cross_cycle_candidate_count": len(archive),
                 "vae_updated": vae_updated,
@@ -883,6 +1092,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         "cycles": cycle_summaries,
         "final_encoder": str(current_encoder),
         "final_decoder": str(current_decoder),
+        "composition_cluster_reference": composition_cluster_reference,
         "property_models": {
             "mic": [
                 str(path) for path in property_predictor.mic_model_paths
