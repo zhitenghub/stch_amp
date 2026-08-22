@@ -201,16 +201,16 @@ def test_training_source_counts_use_history_and_replay():
     without_history = _training_source_counts(2, 0, config)
 
     assert (with_history.current, with_history.historical, with_history.replay) == (
-        5,
-        3,
         2,
+        2,
+        6,
     )
     assert with_history.history_fallback_applied is False
     assert (
         without_history.current,
         without_history.historical,
         without_history.replay,
-    ) == (6, 0, 4)
+    ) == (5, 0, 5)
     assert without_history.history_fallback_applied is True
 
 
@@ -236,15 +236,15 @@ def test_history_shortfall_is_reassigned_to_current_candidates():
         counts.historical_target,
         counts.historical,
         counts.replay,
-    ) == (7, 3, 1, 2)
+    ) == (3, 2, 1, 6)
 
 
 @pytest.mark.parametrize(
     ("minimum_size", "expected"),
     [
-        (7, (3, 2, 2)),
-        (11, (5, 3, 3)),
-        (1024, (512, 307, 205)),
+        (7, (1, 1, 5)),
+        (11, (2, 2, 7)),
+        (1024, (256, 256, 512)),
     ],
 )
 def test_source_count_rounding_preserves_total(minimum_size, expected):
@@ -365,6 +365,20 @@ def test_vae_update_config_rejects_invalid_source_fractions(overrides):
         VAEUpdateConfig(**overrides)
 
 
+@pytest.mark.parametrize(
+    "length_bands",
+    [
+        (),
+        ((11, 20, 0.7), (21, 40, 0.2)),
+        ((11, 20, 0.5), (20, 40, 0.5)),
+        ((11, 41, 1.0),),
+    ],
+)
+def test_vae_update_config_rejects_invalid_feedback_length_bands(length_bands):
+    with pytest.raises((TypeError, ValueError)):
+        VAEUpdateConfig(feedback_length_bands=length_bands)
+
+
 def test_vae_update_uses_current_history_and_replay(tmp_path):
     tf = pytest.importorskip("tensorflow")
 
@@ -414,6 +428,7 @@ def test_vae_update_uses_current_history_and_replay(tmp_path):
         config=VAEUpdateConfig(
             max_length=8,
             feedback_max_length=8,
+            feedback_length_bands=((1, 8, 1.0),),
             epochs=1,
             batch_size=4,
             min_training_size=10,
@@ -433,34 +448,36 @@ def test_vae_update_uses_current_history_and_replay(tmp_path):
     assert Path(result.decoder_path).is_file()
     assert result.metrics["epochs_completed"] == 1
     assert result.metrics["training_history"][0]["property"] > 0.0
-    assert result.metrics["current_candidate_training_examples"] == 5
-    assert result.metrics["historical_candidate_training_examples"] == 3
-    assert result.metrics["historical_candidate_target_examples"] == 3
+    assert result.metrics["current_candidate_training_examples"] == 2
+    assert result.metrics["historical_candidate_training_examples"] == 2
+    assert result.metrics["historical_candidate_target_examples"] == 2
     assert (
         result.metrics[
             "historical_candidate_shortfall_reassigned_to_current"
         ]
         == 0
     )
-    assert result.metrics["short_peptide_replay_training_examples"] == 2
+    assert result.metrics["short_peptide_replay_training_examples"] == 6
     assert result.metrics["unique_current_candidates_used"] == 2
-    assert result.metrics["unique_historical_candidates_used"] == 3
-    assert result.metrics["current_candidate_training_fraction"] == pytest.approx(0.5)
+    assert result.metrics["unique_historical_candidates_used"] == 2
+    assert result.metrics["current_candidate_training_fraction"] == pytest.approx(0.2)
     assert result.metrics["historical_candidate_training_fraction"] == pytest.approx(
-        0.3
-    )
-    assert result.metrics["short_peptide_replay_training_fraction"] == pytest.approx(
         0.2
     )
-    assert result.metrics["guided_training_fraction"] == pytest.approx(0.8)
+    assert result.metrics["short_peptide_replay_training_fraction"] == pytest.approx(
+        0.6
+    )
+    assert result.metrics["guided_training_fraction"] == pytest.approx(0.4)
     current_by_preference = result.metrics[
         "current_candidate_training_examples_by_preference"
     ]
     historical_by_preference = result.metrics[
         "historical_candidate_training_examples_by_preference"
     ]
-    assert sum(current_by_preference) == 5
+    assert sum(current_by_preference) == 2
     assert current_by_preference[1:4] == [0, 0, 0]
-    assert abs(current_by_preference[0] - current_by_preference[4]) == 1
-    assert historical_by_preference == [0, 1, 1, 1, 0]
+    assert current_by_preference[0] == current_by_preference[4] == 1
+    assert sum(historical_by_preference) == 2
+    assert historical_by_preference[0] == 0
+    assert historical_by_preference[4] == 0
     assert result.metrics["history_fallback_applied"] is False

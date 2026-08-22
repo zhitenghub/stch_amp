@@ -6,6 +6,7 @@ import csv
 import json
 import math
 from dataclasses import asdict, dataclass, field
+from numbers import Integral
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -30,15 +31,20 @@ class VAEUpdateConfig:
     """Small update using reconstruction, KL and Tchebycheff property loss."""
 
     max_length: int = 40
-    feedback_max_length: int = 20
+    feedback_max_length: int = 40
+    feedback_length_bands: tuple[tuple[int, int, float], ...] = (
+        (11, 20, 0.60),
+        (21, 30, 0.30),
+        (31, 40, 0.10),
+    )
     beta: float = 0.05
     property_loss_weight: float = 0.10
     learning_rate: float = 3e-5
     epochs: int = 3
     batch_size: int = 128
-    current_candidate_fraction: float = 0.50
-    historical_candidate_fraction: float = 0.30
-    no_history_current_candidate_fraction: float = 0.60
+    current_candidate_fraction: float = 0.25
+    historical_candidate_fraction: float = 0.25
+    no_history_current_candidate_fraction: float = 0.50
     min_training_size: int = 1024
     validation_fraction: float = 0.10
     seed: int = 23
@@ -62,6 +68,47 @@ class VAEUpdateConfig:
             raise ValueError(
                 "feedback_max_length must not exceed the Decoder max_length."
             )
+        normalized_bands: list[tuple[int, int, float]] = []
+        previous_maximum = 0
+        total_fraction = 0.0
+        for value in self.feedback_length_bands:
+            if len(value) != 3:
+                raise ValueError(
+                    "Each feedback length band must contain minimum, maximum, "
+                    "and target fraction."
+                )
+            minimum, maximum, fraction = value
+            if (
+                isinstance(minimum, bool)
+                or not isinstance(minimum, Integral)
+                or isinstance(maximum, bool)
+                or not isinstance(maximum, Integral)
+            ):
+                raise TypeError("Feedback length limits must be integers.")
+            minimum = int(minimum)
+            maximum = int(maximum)
+            fraction = float(fraction)
+            if minimum <= previous_maximum or maximum < minimum:
+                raise ValueError(
+                    "Feedback length bands must be ordered, non-overlapping, "
+                    "and non-empty."
+                )
+            if maximum > self.feedback_max_length:
+                raise ValueError(
+                    "Feedback length bands must not exceed feedback_max_length."
+                )
+            if not math.isfinite(fraction) or fraction <= 0.0:
+                raise ValueError(
+                    "Feedback length-band fractions must be positive and finite."
+                )
+            normalized_bands.append((minimum, maximum, fraction))
+            previous_maximum = maximum
+            total_fraction += fraction
+        if not normalized_bands:
+            raise ValueError("At least one feedback length band is required.")
+        if not math.isclose(total_fraction, 1.0, rel_tol=0.0, abs_tol=1e-9):
+            raise ValueError("Feedback length-band fractions must sum to one.")
+        object.__setattr__(self, "feedback_length_bands", tuple(normalized_bands))
         if self.diagnostic_samples < 1:
             raise ValueError("diagnostic_samples must be positive.")
         for name in ("beta", "property_loss_weight", "min_kl_per_dimension"):

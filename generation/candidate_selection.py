@@ -227,6 +227,25 @@ class CandidatePool:
             ),
         )
 
+    def length_subset(
+        self,
+        minimum_length: int,
+        maximum_length: int,
+    ) -> "CandidatePool":
+        """Return an independent pool restricted to one sequence-length band."""
+
+        _positive_integer("minimum_length", minimum_length)
+        _positive_integer("maximum_length", maximum_length)
+        if maximum_length < minimum_length:
+            raise ValueError("maximum_length must be at least minimum_length.")
+        subset = CandidatePool()
+        subset._items = {
+            sequence: item
+            for sequence, item in self._items.items()
+            if minimum_length <= len(sequence) <= maximum_length
+        }
+        return subset
+
 
 class CandidateArchive(CandidatePool):
     """Cross-cycle collection of selected unique candidates."""
@@ -433,18 +452,47 @@ def _basic_feasible_mask(
     )
 
 
+def _candidate_quality_masks(
+    objectives: np.ndarray,
+    records: Sequence[Mapping[str, object]],
+    quality_config: CandidateQualityConfig,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return basic-feasible, near-quality, and strict-quality masks."""
+
+    feasible = _basic_feasible_mask(records)
+    quality = np.zeros(len(records), dtype=bool)
+    strict_quality = np.zeros(len(records), dtype=bool)
+    if not np.any(feasible):
+        return feasible, quality, strict_quality
+    feasible_records = tuple(
+        record for index, record in enumerate(records) if feasible[index]
+    )
+    quality[feasible] = candidate_quality_mask(
+        objectives[feasible],
+        feasible_records,
+        quality_config,
+    )
+    strict_quality[feasible] = candidate_quality_mask(
+        objectives[feasible],
+        feasible_records,
+        replace(
+            quality_config,
+            near_log10_mic_margin=0.0,
+            near_log10_hc50_margin=0.0,
+        ),
+    )
+    return feasible, quality, strict_quality
+
+
 def fit_composition_cluster_reference(
     sequences: Sequence[str],
-    records: Sequence[Mapping[str, object]],
     *,
     cluster_count: int,
     constraints: ConstraintConfig,
     seed: int,
 ) -> np.ndarray:
-    """Fit fixed centroids from unique, basic-feasible cycle-zero candidates."""
+    """Fit deterministic composition centroids from reference AMP sequences."""
 
-    if len(records) != len(sequences):
-        raise ValueError("records must align with reference sequences.")
     if isinstance(cluster_count, bool) or not isinstance(
         cluster_count,
         Integral,
@@ -457,16 +505,21 @@ def fit_composition_cluster_reference(
             (0, len(COMPOSITION_CLUSTER_FEATURE_NAMES)),
             dtype=np.float64,
         )
-    feasible = _basic_feasible_mask(records)
-    reference_sequences = [
-        str(sequence).strip().upper()
-        for sequence, keep in zip(sequences, feasible)
-        if keep
-    ]
+    reference_sequences = list(
+        dict.fromkeys(str(sequence).strip().upper() for sequence in sequences)
+    )
     if not reference_sequences:
         raise ValueError(
-            "Cannot fit composition clusters without a basic-feasible "
-            "cycle-zero candidate."
+            "Cannot fit composition clusters without a reference sequence."
+        )
+    alphabet = frozenset(AMINO_ACIDS)
+    if any(
+        not sequence or not set(sequence).issubset(alphabet)
+        for sequence in reference_sequences
+    ):
+        raise ValueError(
+            "Composition cluster references must contain only non-empty "
+            "canonical sequences."
         )
     features = _composition_feature_matrix(reference_sequences, constraints)
     unique_count = len(np.unique(features, axis=0))
@@ -525,7 +578,7 @@ def _composition_cluster_labels(
     centroids: np.ndarray,
     constraints: ConstraintConfig,
 ) -> np.ndarray:
-    """Assign eligible candidates to the fixed cycle-zero reference."""
+    """Assign eligible candidates to fixed reference centroids."""
 
     labels = np.full(len(sequences), -1, dtype=np.int32)
     eligible = np.asarray(eligible_indices, dtype=np.int32)
@@ -588,6 +641,47 @@ def _cluster_round_robin_order(
             tail,
         ]
     )
+
+
+def _quality_diversity_cluster_order(
+    candidate_indices: np.ndarray,
+    cluster_labels: np.ndarray,
+    strict_quality: np.ndarray,
+    scores: np.ndarray,
+) -> np.ndarray:
+    """Interleave fixed clusters, ranking strict candidates within each one."""
+
+    candidates = np.asarray(candidate_indices, dtype=np.int32)
+    if len(candidates) < 2:
+        return candidates
+    cluster_order = sorted(
+        set(int(cluster_labels[int(index)]) for index in candidates)
+    )
+    buckets: dict[int, np.ndarray] = {}
+    for cluster in cluster_order:
+        bucket = candidates[cluster_labels[candidates] == cluster]
+        bucket = bucket[np.argsort(scores[bucket], kind="mergesort")]
+        buckets[cluster] = np.concatenate(
+            [
+                bucket[strict_quality[bucket]],
+                bucket[~strict_quality[bucket]],
+            ]
+        )
+    cursors = {cluster: 0 for cluster in cluster_order}
+    interleaved: list[int] = []
+    while len(interleaved) < len(candidates):
+        progressed = False
+        for cluster in cluster_order:
+            cursor = cursors[cluster]
+            bucket = buckets[cluster]
+            if cursor >= len(bucket):
+                continue
+            interleaved.append(int(bucket[cursor]))
+            cursors[cluster] = cursor + 1
+            progressed = True
+        if not progressed:
+            raise RuntimeError("Unable to interleave feedback composition clusters.")
+    return np.asarray(interleaved, dtype=np.int32)
 
 
 def _minimum_composition_distances(
@@ -739,6 +833,7 @@ def select_candidates(
     diversity_reference_sequences: Sequence[str] = (),
     constraint_config: ConstraintConfig | None = None,
     composition_cluster_centroids: np.ndarray | None = None,
+    cluster_coverage_across_quality_tiers: bool = False,
 ) -> CandidateSelection:
     """Select quality candidates evenly across configured preference vectors."""
 
@@ -799,27 +894,11 @@ def select_candidates(
                 },
             },
         )
-    feasible = _basic_feasible_mask(records)
-    quality = np.zeros(len(sequences), dtype=bool)
-    strict_quality = np.zeros(len(sequences), dtype=bool)
-    if np.any(feasible):
-        feasible_records = tuple(
-            record for index, record in enumerate(records) if feasible[index]
-        )
-        quality[feasible] = candidate_quality_mask(
-            objectives[feasible],
-            feasible_records,
-            quality_config,
-        )
-        strict_quality[feasible] = candidate_quality_mask(
-            objectives[feasible],
-            feasible_records,
-            replace(
-                quality_config,
-                near_log10_mic_margin=0.0,
-                near_log10_hc50_margin=0.0,
-            ),
-        )
+    feasible, quality, strict_quality = _candidate_quality_masks(
+        objectives,
+        records,
+        quality_config,
+    )
     eligible = np.flatnonzero(quality)
     cluster_labels = _composition_cluster_labels(
         sequences,
@@ -859,6 +938,21 @@ def select_candidates(
     ordered_by_preference: list[np.ndarray] = []
     for preference in range(preference_count):
         candidates = eligible[preferences[eligible] == preference]
+        if cluster_reference_active and cluster_coverage_across_quality_tiers:
+            ordered = _quality_diversity_cluster_order(
+                candidates,
+                cluster_labels,
+                strict_quality,
+                scores,
+            )
+            accepted = 0
+            for index in ordered:
+                if try_add(int(index)):
+                    accepted += 1
+                    if accepted >= quota:
+                        break
+            ordered_by_preference.append(ordered)
+            continue
         ordered_tiers: list[np.ndarray] = []
         accepted = 0
         for tier_mask in (strict_quality, ~strict_quality):
@@ -1026,11 +1120,302 @@ def select_candidates(
     )
 
 
+def _normalized_feedback_length_bands(
+    length_bands: Sequence[Sequence[int | float]],
+) -> tuple[tuple[int, int, float], ...]:
+    """Validate and normalize feedback length-band targets."""
+
+    normalized: list[tuple[int, int, float]] = []
+    previous_maximum = 0
+    total_fraction = 0.0
+    for value in length_bands:
+        if len(value) != 3:
+            raise ValueError(
+                "Each feedback length band must contain minimum, maximum, "
+                "and target fraction."
+            )
+        minimum, maximum, fraction = value
+        if (
+            isinstance(minimum, bool)
+            or not isinstance(minimum, Integral)
+            or isinstance(maximum, bool)
+            or not isinstance(maximum, Integral)
+        ):
+            raise TypeError("Feedback length limits must be integers.")
+        minimum = int(minimum)
+        maximum = int(maximum)
+        fraction = float(fraction)
+        if minimum <= previous_maximum or maximum < minimum:
+            raise ValueError(
+                "Feedback length bands must be ordered, non-overlapping, "
+                "and non-empty."
+            )
+        if not math.isfinite(fraction) or fraction <= 0.0:
+            raise ValueError(
+                "Feedback length-band fractions must be positive and finite."
+            )
+        normalized.append((minimum, maximum, fraction))
+        previous_maximum = maximum
+        total_fraction += fraction
+    if not normalized:
+        raise ValueError("At least one feedback length band is required.")
+    if not math.isclose(total_fraction, 1.0, rel_tol=0.0, abs_tol=1e-9):
+        raise ValueError("Feedback length-band fractions must sum to one.")
+    return tuple(normalized)
+
+
+def _feedback_band_targets(
+    target_count: int,
+    length_bands: Sequence[tuple[int, int, float]],
+) -> tuple[int, ...]:
+    """Allocate an exact integer target by largest fractional remainder."""
+
+    _positive_integer("target_count", target_count)
+    raw_targets = [target_count * fraction for _, _, fraction in length_bands]
+    targets = [int(math.floor(value)) for value in raw_targets]
+    remainder = target_count - sum(targets)
+    order = sorted(
+        range(len(length_bands)),
+        key=lambda index: (-(raw_targets[index] - targets[index]), index),
+    )
+    for index in order[:remainder]:
+        targets[index] += 1
+    return tuple(targets)
+
+
+def select_feedback_candidates(
+    pool: CandidatePool,
+    *,
+    quality_config: CandidateQualityConfig,
+    generation_config: CandidateGenerationConfig,
+    preference_count: int,
+    length_bands: Sequence[Sequence[int | float]],
+    diversity_reference_sequences: Sequence[str] = (),
+    constraint_config: ConstraintConfig | None = None,
+    composition_cluster_centroids: np.ndarray | None = None,
+) -> CandidateSelection:
+    """Select quality candidates with soft length and composition coverage."""
+
+    bands = _normalized_feedback_length_bands(length_bands)
+    targets = _feedback_band_targets(
+        generation_config.target_selected,
+        bands,
+    )
+    references = list(
+        dict.fromkeys(
+            str(sequence).strip().upper()
+            for sequence in diversity_reference_sequences
+            if str(sequence).strip()
+        )
+    )
+    selections: list[CandidateSelection] = []
+    for (minimum, maximum, _), target in zip(bands, targets):
+        if target == 0:
+            continue
+        selection = select_candidates(
+            pool.length_subset(minimum, maximum),
+            quality_config=quality_config,
+            generation_config=replace(
+                generation_config,
+                target_selected=target,
+            ),
+            preference_count=preference_count,
+            diversity_reference_sequences=references,
+            constraint_config=constraint_config,
+            composition_cluster_centroids=composition_cluster_centroids,
+            cluster_coverage_across_quality_tiers=True,
+        )
+        selections.append(selection)
+        references.extend(selection.sequences)
+
+    selected_count = sum(len(selection.sequences) for selection in selections)
+    shortfall = generation_config.target_selected - selected_count
+    if shortfall > 0:
+        allowed_pool = pool.length_subset(bands[0][0], bands[-1][1])
+        backfill = select_candidates(
+            allowed_pool,
+            quality_config=quality_config,
+            generation_config=replace(
+                generation_config,
+                target_selected=shortfall,
+            ),
+            preference_count=preference_count,
+            diversity_reference_sequences=references,
+            constraint_config=constraint_config,
+            composition_cluster_centroids=composition_cluster_centroids,
+            cluster_coverage_across_quality_tiers=True,
+        )
+        selections.append(backfill)
+
+    selected_sequences = tuple(
+        sequence
+        for selection in selections
+        for sequence in selection.sequences
+    )
+    if len(set(selected_sequences)) != len(selected_sequences):
+        raise RuntimeError("Feedback selection produced duplicate sequences.")
+    if selections:
+        selected_objectives = np.concatenate(
+            [selection.objectives for selection in selections],
+            axis=0,
+        )
+        selected_preferences = np.concatenate(
+            [selection.preference_indices for selection in selections]
+        )
+        selected_scores = np.concatenate(
+            [selection.scores for selection in selections]
+        )
+    else:
+        selected_objectives = np.empty((0, 2), dtype=np.float64)
+        selected_preferences = np.empty(0, dtype=np.int32)
+        selected_scores = np.empty(0, dtype=np.float64)
+
+    def band_label(sequence: str) -> str:
+        for minimum, maximum, _ in bands:
+            if minimum <= len(sequence) <= maximum:
+                return f"{minimum}-{maximum}"
+        raise RuntimeError("Selected feedback sequence is outside configured bands.")
+
+    selected_records = tuple(
+        {
+            **record,
+            "feedback_length_band": band_label(sequence),
+        }
+        for selection in selections
+        for sequence, record in zip(selection.sequences, selection.records)
+    )
+    sequences, objectives, records, _, _ = pool.arrays()
+    feasible, quality, strict_quality = _candidate_quality_masks(
+        objectives,
+        records,
+        quality_config,
+    )
+    within_bands = np.asarray(
+        [
+            any(minimum <= len(sequence) <= maximum for minimum, maximum, _ in bands)
+            for sequence in sequences
+        ],
+        dtype=bool,
+    )
+    selected_lookup = {sequence: index for index, sequence in enumerate(sequences)}
+    selected_indices = np.asarray(
+        [selected_lookup[sequence] for sequence in selected_sequences],
+        dtype=np.int32,
+    )
+    centroids = _validated_composition_cluster_reference(
+        composition_cluster_centroids,
+        maximum_cluster_count=generation_config.composition_cluster_count,
+    )
+    selected_cluster_labels = _composition_cluster_labels(
+        selected_sequences,
+        np.arange(len(selected_sequences), dtype=np.int32),
+        centroids=centroids,
+        constraints=constraint_config or ConstraintConfig(),
+    )
+    eligible = np.flatnonzero(quality & within_bands)
+    eligible_cluster_labels = _composition_cluster_labels(
+        sequences,
+        eligible,
+        centroids=centroids,
+        constraints=constraint_config or ConstraintConfig(),
+    )
+    cluster_indices = range(len(centroids))
+    selected_cluster_counts = [
+        int(np.count_nonzero(selected_cluster_labels == cluster))
+        for cluster in cluster_indices
+    ]
+    eligible_cluster_counts = [
+        int(np.count_nonzero(eligible_cluster_labels[eligible] == cluster))
+        for cluster in cluster_indices
+    ]
+    labels = [f"{minimum}-{maximum}" for minimum, maximum, _ in bands]
+    target_by_band = dict(zip(labels, targets))
+    actual_by_band = {
+        label: sum(
+            band_label(sequence) == label for sequence in selected_sequences
+        )
+        for label in labels
+    }
+    missing_by_band = {
+        label: max(0, target_by_band[label] - actual_by_band[label])
+        for label in labels
+    }
+    composition_metrics = sequence_composition_metrics(selected_sequences)
+    amino_acid_fractions = composition_metrics["amino_acid_fractions"]
+    ryw_fraction = sum(
+        float(amino_acid_fractions[residue]) for residue in "RYW"
+    )
+    selected_strict_count = int(
+        np.count_nonzero(strict_quality[selected_indices])
+    )
+    selected_by_preference = [
+        int(np.count_nonzero(selected_preferences == preference))
+        for preference in range(preference_count)
+    ]
+    metrics: dict[str, object] = {
+        "pool_size": len(sequences),
+        "feasible_count": int(np.count_nonzero(feasible)),
+        "quality_count": int(np.count_nonzero(quality & within_bands)),
+        "strict_quality_count": int(
+            np.count_nonzero(strict_quality & within_bands)
+        ),
+        "selected_count": len(selected_sequences),
+        "target_selected": generation_config.target_selected,
+        "target_reached": (
+            len(selected_sequences) >= generation_config.target_selected
+        ),
+        "selected_by_preference": selected_by_preference,
+        "selected_strict_quality_count": selected_strict_count,
+        "feedback_length_target": target_by_band,
+        "feedback_length_actual": actual_by_band,
+        "feedback_missing_length_bands": missing_by_band,
+        "feedback_outside_length_bands_quality_count": int(
+            np.count_nonzero(quality & ~within_bands)
+        ),
+        "feedback_eligible_cluster_counts": eligible_cluster_counts,
+        "feedback_cluster_counts": selected_cluster_counts,
+        "feedback_largest_cluster_fraction": (
+            max(selected_cluster_counts) / len(selected_sequences)
+            if selected_cluster_counts and selected_sequences
+            else 0.0
+        ),
+        "feedback_missing_clusters": [
+            cluster
+            for cluster, count in enumerate(selected_cluster_counts)
+            if count == 0
+        ],
+        "feedback_strict_count": selected_strict_count,
+        "feedback_near_threshold_count": (
+            len(selected_sequences) - selected_strict_count
+        ),
+        "feedback_ryw_fraction": ryw_fraction,
+        "composition_cluster_reference_active": bool(len(centroids)),
+        "composition_reference_cluster_count": len(centroids),
+        "diversity_reference_count": len(
+            tuple(dict.fromkeys(diversity_reference_sequences))
+        ),
+        **{
+            f"selected_{name}": value
+            for name, value in composition_metrics.items()
+        },
+    }
+    return CandidateSelection(
+        selected_sequences,
+        selected_objectives,
+        selected_records,
+        selected_preferences,
+        selected_scores,
+        metrics,
+    )
+
+
 __all__ = [
     "CandidateArchive",
     "CandidateGenerationConfig",
     "CandidatePool",
     "CandidateSelection",
+    "fit_composition_cluster_reference",
+    "select_feedback_candidates",
     "sequence_composition_metrics",
     "select_candidates",
 ]

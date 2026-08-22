@@ -124,6 +124,14 @@ prepare_short_data() {
   local count
   count="$(prepared_file_count)"
   if ((count == 3)); then
+    if ! python -c \
+      'import json,sys; p=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if p.get("filters", {}).get("maximum_length") == 40 else 1)' \
+      "${SHORT_PEPTIDES_METADATA}"; then
+      printf '%s\n' \
+        'Prepared peptide data does not use the required 1-40 aa domain.' \
+        'Move the three derived files to backup, then rerun the data stage.' >&2
+      exit 1
+    fi
     printf 'Prepared short-peptide data: %s\n' \
       "${PROJECT_DIR}/data/processed/pretraining"
     return
@@ -154,7 +162,7 @@ prepare_short_data() {
     --ampsphere "${RAW_AMPSPHERE}" \
     --output-dir "${PROJECT_DIR}/data/processed/pretraining" \
     --min-length 1 \
-    --max-length 20
+    --max-length 40
 }
 
 property_file_count() {
@@ -305,6 +313,7 @@ if ((DRY_RUN == 0)); then
     configs/property_data.json
     configs/property_model.json
     configs/iterative_generation.json
+    data/raw/properties/qmap/dbaasp.json
     data/processed/pretraining/ampsphere_short.csv
     data/processed/pretraining/short_peptides.csv
     data/processed/pretraining/short_peptides.json
