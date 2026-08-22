@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -31,7 +32,11 @@ from ..predictors.property_model import (
     RobustObjectiveConfig,
 )
 from ..reproducibility import configure_visible_gpus, set_global_determinism
-from ..sequence.fasta_utils import write_fasta
+from ..sequence.fasta_utils import (
+    is_standard_sequence,
+    normalize_sequence,
+    write_fasta,
+)
 from ..sequence.sequence_constraints import ConstraintConfig
 from ..vae.decoder_utils import DECODER_LENGTH_MODE
 from ..vae.tchebycheff import TchebycheffConfig
@@ -51,6 +56,7 @@ from .candidate_selection import (
     fit_composition_cluster_reference,
     sequence_composition_metrics,
     select_candidates,
+    select_feedback_candidates,
 )
 from .parallel_guidance import GuidanceWorker
 from .progress import IterationStopConfig, assess_iteration_stop
@@ -202,46 +208,6 @@ def _annotate_selection(
     )
 
 
-def _filter_selection_by_max_length(
-    selection: CandidateSelection,
-    max_length: int,
-) -> CandidateSelection:
-    """Keep scored candidates eligible for iterative VAE feedback."""
-
-    if max_length < 1:
-        raise ValueError("max_length must be positive.")
-    indices = np.asarray(
-        [
-            index
-            for index, sequence in enumerate(selection.sequences)
-            if len(sequence) <= max_length
-        ],
-        dtype=np.int32,
-    )
-    preferences = selection.preference_indices[indices]
-    preference_count = (
-        int(np.max(selection.preference_indices)) + 1
-        if len(selection.preference_indices)
-        else 0
-    )
-    return CandidateSelection(
-        sequences=tuple(selection.sequences[int(index)] for index in indices),
-        objectives=selection.objectives[indices],
-        records=tuple(selection.records[int(index)] for index in indices),
-        preference_indices=preferences,
-        scores=selection.scores[indices],
-        metrics={
-            "source_selected_count": len(selection.sequences),
-            "selected_count": len(indices),
-            "feedback_max_length": max_length,
-            "selected_by_preference": np.bincount(
-                preferences,
-                minlength=preference_count,
-            ).tolist(),
-        },
-    )
-
-
 def _write_selected_candidates(
     cycle_dir: Path,
     selection: CandidateSelection,
@@ -252,6 +218,91 @@ def _write_selected_candidates(
         stem="update_candidates",
         fasta_prefix="update_candidate",
     )
+
+
+def _file_sha256(path: Path) -> str:
+    """Return a streaming SHA-256 digest for reproducibility metadata."""
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_dbaasp_composition_reference(
+    path: Path,
+    *,
+    minimum_length: int,
+    maximum_length: int,
+) -> tuple[tuple[str, ...], dict[str, object]]:
+    """Load unmodified, linear, canonical DBAASP peptides with target data."""
+
+    if not path.is_file():
+        raise FileNotFoundError(f"DBAASP composition reference was not found: {path}")
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            value = json.load(handle)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid DBAASP JSON in {path}: {error}") from error
+    if not isinstance(value, list):
+        raise ValueError(f"DBAASP reference must be a JSON list: {path}")
+
+    rejected: dict[str, int] = {}
+    accepted: list[str] = []
+
+    def reject(reason: str) -> None:
+        rejected[reason] = rejected.get(reason, 0) + 1
+
+    for record in value:
+        if not isinstance(record, dict):
+            reject("invalid_record")
+            continue
+        raw_sequence = record.get("sequence")
+        if not isinstance(raw_sequence, str) or not raw_sequence:
+            reject("missing_sequence")
+            continue
+        sequence = normalize_sequence(raw_sequence)
+        if sequence != raw_sequence or not is_standard_sequence(sequence):
+            reject("noncanonical_sequence")
+            continue
+        if not minimum_length <= len(sequence) <= maximum_length:
+            reject("outside_length_range")
+            continue
+        if record.get("nterminal") is not None:
+            reject("nterminal_modification")
+            continue
+        if record.get("cterminal") is not None:
+            reject("cterminal_modification")
+            continue
+        if record.get("bonds") != []:
+            reject("bonded_or_invalid_bonds")
+            continue
+        targets = record.get("targets")
+        if not isinstance(targets, dict) or not targets:
+            reject("missing_target_activity")
+            continue
+        accepted.append(sequence)
+
+    unique_sequences = tuple(sorted(set(accepted)))
+    if not unique_sequences:
+        raise ValueError(
+            "DBAASP composition reference contains no eligible sequence."
+        )
+    report: dict[str, object] = {
+        "input_records": len(value),
+        "accepted_records": len(accepted),
+        "unique_sequences": len(unique_sequences),
+        "duplicate_sequences": len(accepted) - len(unique_sequences),
+        "rejected_records": len(value) - len(accepted),
+        "rejection_reasons": dict(sorted(rejected.items())),
+        "minimum_length": minimum_length,
+        "maximum_length": maximum_length,
+        "requires_unmodified_termini": True,
+        "requires_no_bonds": True,
+        "requires_target_activity": True,
+    }
+    return unique_sequences, report
 
 
 def _write_candidate_selection(
@@ -477,6 +528,45 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         raise ValueError(
             "VAE feedback lengths must fit within the scoring length domain."
         )
+    if generation_config.composition_cluster_count > 0:
+        reference_value = config.get("generation", {}).get(
+            "composition_reference_path"
+        )
+        if not isinstance(reference_value, str) or not reference_value.strip():
+            raise ValueError(
+                "generation.composition_reference_path is required when "
+                "composition clustering is enabled."
+            )
+        composition_reference_path = resolve_path(base_dir, reference_value)
+        reference_sequences, reference_filter = (
+            _load_dbaasp_composition_reference(
+                composition_reference_path,
+                minimum_length=constraints.min_length,
+                maximum_length=constraints.max_length,
+            )
+        )
+        composition_cluster_centroids = fit_composition_cluster_reference(
+            reference_sequences,
+            cluster_count=generation_config.composition_cluster_count,
+            constraints=constraints,
+            seed=generation_config.seed,
+        )
+        composition_cluster_reference: dict[str, object] | None = {
+            "source": "DBAASP_QMAP_linear_canonical_target_annotated",
+            "source_path": str(composition_reference_path),
+            "source_sha256": _file_sha256(composition_reference_path),
+            "filter": reference_filter,
+            "requested_cluster_count": (
+                generation_config.composition_cluster_count
+            ),
+            "fitted_cluster_count": len(composition_cluster_centroids),
+            "feature_names": COMPOSITION_CLUSTER_FEATURE_NAMES,
+            "seed": generation_config.seed,
+            "centroids": composition_cluster_centroids.tolist(),
+        }
+    else:
+        composition_cluster_centroids = None
+        composition_cluster_reference = None
     try:
         import tensorflow as tf
     except ModuleNotFoundError as exc:  # pragma: no cover
@@ -502,6 +592,11 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     output_dir.mkdir(parents=True, exist_ok=True)
     intermediate_dir.mkdir(parents=True, exist_ok=True)
     _write_json(intermediate_dir / "resolved_config.json", config)
+    if composition_cluster_reference is not None:
+        _write_json(
+            intermediate_dir / "composition_cluster_reference.json",
+            composition_cluster_reference,
+        )
 
     with tf.device(guidance_devices[0]):
         property_predictor, audit_predictor = _build_property_predictors(
@@ -536,8 +631,6 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     )
     replay_path = resolve_path(base_dir, vae_config["replay_csv"])
     replay_pool: list[str] | None = None
-    composition_cluster_centroids: np.ndarray | None = None
-    composition_cluster_reference: dict[str, object] | None = None
     archive = CandidateArchive()
     feedback_archive = CandidateArchive()
     cycle_summaries: list[dict[str, object]] = []
@@ -669,67 +762,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     generation_config,
                 )
                 if not should_generate:
-                    should_fit_reference = bool(
-                        cycle == 0
-                        and generation_config.composition_cluster_count > 0
-                        and composition_cluster_centroids is None
-                    )
-                    if not should_fit_reference:
-                        break
-                    reference_sequences, _, reference_records, _, _ = (
-                        pool.arrays()
-                    )
-                    composition_cluster_centroids = (
-                        fit_composition_cluster_reference(
-                            reference_sequences,
-                            reference_records,
-                            cluster_count=(
-                                generation_config.composition_cluster_count
-                            ),
-                            constraints=constraints,
-                            seed=generation_config.seed,
-                        )
-                    )
-                    selection = select_candidates(
-                        pool,
-                        quality_config=quality_config,
-                        generation_config=generation_config,
-                        preference_count=len(
-                            guidance_config.preference_vectors
-                        ),
-                        constraint_config=constraints,
-                        composition_cluster_centroids=(
-                            composition_cluster_centroids
-                        ),
-                    )
-                    composition_cluster_reference = {
-                        "source": "cycle_000_basic_feasible_candidates",
-                        "reference_sequence_count": selection.metrics[
-                            "feasible_count"
-                        ],
-                        "evaluated_unique_count_at_fit": len(pool),
-                        "raw_decoded_count_at_fit": raw_count,
-                        "requested_cluster_count": (
-                            generation_config.composition_cluster_count
-                        ),
-                        "fitted_cluster_count": len(
-                            composition_cluster_centroids
-                        ),
-                        "feature_names": COMPOSITION_CLUSTER_FEATURE_NAMES,
-                        "seed": generation_config.seed,
-                        "centroids": composition_cluster_centroids.tolist(),
-                    }
-                    _write_json(
-                        intermediate_dir
-                        / "composition_cluster_reference.json",
-                        composition_cluster_reference,
-                    )
-                    if not _should_generate_more(
-                        raw_count,
-                        len(selection.sequences),
-                        generation_config,
-                    ):
-                        break
+                    break
                 batch_size = _next_proposal_batch_size(
                     raw_count,
                     generation_config,
@@ -820,19 +853,29 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 selected_for_vae_update=False,
             )
             feedback_selection = _annotate_selection(
-                _filter_selection_by_max_length(
-                    selection,
-                    update_config.feedback_max_length,
+                select_feedback_candidates(
+                    pool,
+                    quality_config=quality_config,
+                    generation_config=generation_config,
+                    preference_count=len(
+                        guidance_config.preference_vectors
+                    ),
+                    length_bands=update_config.feedback_length_bands,
+                    constraint_config=constraints,
+                    composition_cluster_centroids=(
+                        composition_cluster_centroids
+                    ),
                 ),
                 cycle=cycle,
                 preferences=guidance_config.preference_vectors,
                 selected_for_vae_update=True,
             )
-            historical_selection = select_candidates(
+            historical_selection = select_feedback_candidates(
                 feedback_archive,
                 quality_config=quality_config,
                 generation_config=generation_config,
                 preference_count=len(guidance_config.preference_vectors),
+                length_bands=update_config.feedback_length_bands,
                 diversity_reference_sequences=feedback_selection.sequences,
                 constraint_config=constraints,
                 composition_cluster_centroids=(

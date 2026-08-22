@@ -71,7 +71,7 @@ def test_build_short_peptide_data_filters_and_deduplicates_tsv(tmp_path):
     assert metadata["combined"]["cross_source_overlap"] == 1
     assert metadata["combined"]["unique_sequences"] == 5
     assert metadata["filters"]["minimum_length"] == 1
-    assert metadata["filters"]["maximum_length"] == 20
+    assert metadata["filters"]["maximum_length"] == 40
 
     saved_metadata = json.loads(
         (output_dir / "short_peptides.json").read_text(encoding="utf-8")

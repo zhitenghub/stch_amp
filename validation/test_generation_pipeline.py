@@ -11,7 +11,7 @@ from amp_iterative_gen.generation.candidate_selection import (
 )
 from amp_iterative_gen.generation.pipeline import (
     _choose_latent_centres,
-    _filter_selection_by_max_length,
+    _load_dbaasp_composition_reference,
     _monitor_tchebycheff_metrics,
     _next_proposal_batch_size,
     _summarize_decoded_lengths,
@@ -89,23 +89,56 @@ def test_raw_length_summary_exposes_long_output_drift():
     assert metrics["decoded_length_distribution"]["40"] == 2
 
 
-def test_feedback_selection_keeps_only_sequences_up_to_20_aa():
-    sequences = ("A" * 20, "C" * 21, "D" * 40)
-    selection = CandidateSelection(
-        sequences=sequences,
-        objectives=np.zeros((3, 2), dtype=np.float64),
-        records=tuple({"sequence": sequence} for sequence in sequences),
-        preference_indices=np.asarray([0, 1, 2], dtype=np.int32),
-        scores=np.asarray([0.1, 0.2, 0.3], dtype=np.float64),
-        metrics={"selected_count": 3},
+def test_dbaasp_reference_keeps_only_unmodified_target_annotated_peptides(
+    tmp_path,
+):
+    path = tmp_path / "dbaasp.json"
+    records = [
+        {
+            "sequence": "ACDEFGHIKLM",
+            "nterminal": None,
+            "cterminal": None,
+            "bonds": [],
+            "targets": {"Escherichia coli": [1.0, 2.0, 1.5]},
+        },
+        {
+            "sequence": "ACDEFGHIKLM",
+            "nterminal": None,
+            "cterminal": None,
+            "bonds": [],
+            "targets": {"Staphylococcus aureus": [2.0, 4.0, 3.0]},
+        },
+        {
+            "sequence": "CDEFGHIKLMN",
+            "nterminal": None,
+            "cterminal": "AMD",
+            "bonds": [],
+            "targets": {"Escherichia coli": [1.0, 2.0, 1.5]},
+        },
+        {
+            "sequence": "DEFGHIKLMNP",
+            "nterminal": None,
+            "cterminal": None,
+            "bonds": [],
+            "targets": {},
+        },
+    ]
+    path.write_text(json.dumps(records), encoding="utf-8")
+
+    sequences, report = _load_dbaasp_composition_reference(
+        path,
+        minimum_length=1,
+        maximum_length=40,
     )
 
-    filtered = _filter_selection_by_max_length(selection, 20)
-
-    assert filtered.sequences == ("A" * 20,)
-    assert filtered.preference_indices.tolist() == [0]
-    assert filtered.metrics["source_selected_count"] == 3
-    assert filtered.metrics["feedback_max_length"] == 20
+    assert sequences == ("ACDEFGHIKLM",)
+    assert report["accepted_records"] == 2
+    assert report["unique_sequences"] == 1
+    assert report["duplicate_sequences"] == 1
+    assert report["rejection_reasons"] == {
+        "cterminal_modification": 1,
+        "missing_target_activity": 1,
+    }
 
 
 def test_cycle_collects_at_least_the_configured_minimum_proposals():

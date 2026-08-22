@@ -5,7 +5,7 @@
     "sequence_column": "sequence",
     "strict_standard_amino_acids": true,
     "minimum_length": 1,
-    "maximum_length": 20,
+    "maximum_length": 40,
     "max_sequences": null
   },
   "model": {

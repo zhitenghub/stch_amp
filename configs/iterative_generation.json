@@ -79,6 +79,7 @@
     "composition_signature_size": 2,
     "composition_pool_factor": 4,
     "composition_cluster_count": 8,
+    "composition_reference_path": "data/raw/properties/qmap/dbaasp.json",
     "seed": 2025
   },
   "candidate_selection": {
@@ -111,14 +112,19 @@
   },
   "vae_update": {
     "max_length": 40,
-    "feedback_max_length": 20,
+    "feedback_max_length": 40,
+    "feedback_length_bands": [
+      [11, 20, 0.6],
+      [21, 30, 0.3],
+      [31, 40, 0.1]
+    ],
     "beta": 0.05,
     "property_loss_weight": 0.1,
     "learning_rate": 0.00003,
     "epochs": 3,
     "batch_size": 128,
-    "current_candidate_fraction": 0.3,
-    "historical_candidate_fraction": 0.2,
+    "current_candidate_fraction": 0.25,
+    "historical_candidate_fraction": 0.25,
     "no_history_current_candidate_fraction": 0.5,
     "min_training_size": 1024,
     "validation_fraction": 0.1,

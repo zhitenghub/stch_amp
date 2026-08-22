@@ -40,7 +40,7 @@ case "$1" in
       --ampsphere "${PROJECT_DIR}/data/raw/pretraining/AMPSphere_v.2021-03.faa.gz"
       --output-dir "${PROJECT_DIR}/data/processed/pretraining"
       --min-length 1
-      --max-length 20
+      --max-length 40
     )
     STAGE_OUTPUT=""
     ;;
@@ -113,6 +113,14 @@ if [[ "$1" == "data" ]]; then
     fi
   done
   if ((prepared_count == 3)); then
+    if ! python -c \
+      'import json,sys; p=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if p.get("filters", {}).get("maximum_length") == 40 else 1)' \
+      "${PROJECT_DIR}/data/processed/pretraining/short_peptides.json"; then
+      printf '%s\n' \
+        'Prepared peptide data does not use the required 1-40 aa domain.' \
+        'Move the three derived files to backup, then rerun the data stage.' >&2
+      exit 1
+    fi
     printf 'Prepared short-peptide data already exists: %s\n' \
       "${PROJECT_DIR}/data/processed/pretraining"
     exit 0

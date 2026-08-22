@@ -10,6 +10,7 @@ from amp_iterative_gen.generation.candidate_selection import (
     _identity_filtered_shortlist,
     fit_composition_cluster_reference,
     select_candidates,
+    select_feedback_candidates,
 )
 from amp_iterative_gen.generation.candidate_quality import CandidateQualityConfig
 from amp_iterative_gen.sequence.sequence_constraints import ConstraintConfig
@@ -47,7 +48,6 @@ def _quality_record(sequence: str) -> dict[str, object]:
 
 def _fit_reference(
     sequences: tuple[str, ...],
-    records: tuple[dict[str, object], ...],
     *,
     cluster_count: int,
     seed: int,
@@ -55,7 +55,6 @@ def _fit_reference(
     constraints = ConstraintConfig(min_length=11, max_length=19)
     centroids = fit_composition_cluster_reference(
         sequences,
-        records,
         cluster_count=cluster_count,
         constraints=constraints,
         seed=seed,
@@ -321,48 +320,190 @@ def test_selection_uses_full_composition_max_min_order():
     assert selection.metrics["composition_cluster_reference_active"] is False
 
 
-def test_fixed_cluster_reference_uses_basic_feasibility_not_property_quality():
+def test_fixed_cluster_reference_is_deterministic_and_deduplicated():
     sequences = (
         "RRRRYYYYAAA",
         "KKKKVVVVGGG",
         "DDDDEEEEAAA",
+        "RRRRYYYYAAA",
     )
-    records = tuple(_quality_record(sequence) for sequence in sequences)
-    records[1]["robust_broad_log10_mic"] = 2.0
-    records[1]["robust_log10_hc50"] = 1.0
-    records[2]["basic_feasible"] = False
-    records[2]["constraint_violation"] = 1.0
-
     first, _ = _fit_reference(
         sequences,
-        records,
         cluster_count=3,
         seed=17,
     )
     second, _ = _fit_reference(
         sequences,
-        records,
         cluster_count=3,
         seed=17,
     )
 
-    assert first.shape == (2, 23)
+    assert first.shape == (3, 23)
     np.testing.assert_allclose(first, second)
 
 
-def test_fixed_cluster_reference_requires_a_basic_feasible_candidate():
-    sequence = "RRRRYYYYAAA"
-    record = _quality_record(sequence)
-    record["basic_feasible"] = False
-    record["constraint_violation"] = 1.0
-
-    with pytest.raises(ValueError, match="basic-feasible"):
+def test_fixed_cluster_reference_requires_a_reference_sequence():
+    with pytest.raises(ValueError, match="reference sequence"):
         _fit_reference(
-            (sequence,),
-            (record,),
+            (),
             cluster_count=2,
             seed=17,
         )
+
+
+def test_feedback_selection_meets_length_targets_when_quality_exists():
+    sequences = (
+        "ACDEFGHIKLM",
+        "CDEFGHIKLMN",
+        "DEFGHIKLMNP",
+        "EFGHIKLMNPQ",
+        "FGHIKLMNPQR",
+        "GHIKLMNPQRS",
+        "ACDEFGHIKLMNPQRSTVWYA",
+        "CDEFGHIKLMNPQRSTVWYAC",
+        "DEFGHIKLMNPQRSTVWYACD",
+        "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLM",
+    )
+    pool = CandidatePool()
+    records = tuple(_quality_record(sequence) for sequence in sequences)
+    pool.add(
+        sequences,
+        np.asarray([[0.01, 0.01]] * len(sequences)),
+        records,
+        np.asarray([index % 5 for index in range(len(sequences))]),
+        _tchebycheff(),
+    )
+    constraints = ConstraintConfig(min_length=1, max_length=40)
+    centroids = fit_composition_cluster_reference(
+        sequences,
+        cluster_count=3,
+        constraints=constraints,
+        seed=31,
+    )
+
+    selection = select_feedback_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=10,
+            diversity_identity_threshold=1.0,
+            composition_cluster_count=3,
+        ),
+        preference_count=5,
+        length_bands=((11, 20, 0.6), (21, 30, 0.3), (31, 40, 0.1)),
+        constraint_config=constraints,
+        composition_cluster_centroids=centroids,
+    )
+
+    assert selection.metrics["feedback_length_target"] == {
+        "11-20": 6,
+        "21-30": 3,
+        "31-40": 1,
+    }
+    assert selection.metrics["feedback_length_actual"] == {
+        "11-20": 6,
+        "21-30": 3,
+        "31-40": 1,
+    }
+    assert selection.metrics["feedback_strict_count"] == 10
+    assert selection.metrics["feedback_near_threshold_count"] == 0
+    assert selection.metrics["target_reached"] is True
+
+
+def test_feedback_selection_backfills_without_lowering_quality():
+    short = (
+        "ACDEFGHIKLM",
+        "CDEFGHIKLMN",
+        "DEFGHIKLMNP",
+        "EFGHIKLMNPQ",
+        "FGHIKLMNPQR",
+        "GHIKLMNPQRS",
+        "HIKLMNPQRST",
+        "IKLMNPQRSTV",
+    )
+    middle = "ACDEFGHIKLMNPQRSTVWYA"
+    long = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLM"
+    rejected = "CDEFGHIKLMNPQRSTVWYACDEFGHIKLMN"
+    sequences = (*short, middle, long, rejected)
+    records = [_quality_record(sequence) for sequence in sequences]
+    records[-1]["robust_broad_log10_mic"] = 2.0
+    pool = CandidatePool()
+    pool.add(
+        sequences,
+        np.asarray([[0.01, 0.01]] * len(sequences)),
+        records,
+        np.asarray([index % 5 for index in range(len(sequences))]),
+        _tchebycheff(),
+    )
+
+    selection = select_feedback_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=10,
+            diversity_identity_threshold=1.0,
+        ),
+        preference_count=5,
+        length_bands=((11, 20, 0.6), (21, 30, 0.3), (31, 40, 0.1)),
+    )
+
+    assert rejected not in selection.sequences
+    assert selection.metrics["feedback_length_actual"] == {
+        "11-20": 8,
+        "21-30": 1,
+        "31-40": 1,
+    }
+    assert selection.metrics["feedback_missing_length_bands"] == {
+        "11-20": 0,
+        "21-30": 2,
+        "31-40": 0,
+    }
+    assert selection.metrics["target_reached"] is True
+
+
+def test_feedback_selection_covers_clusters_across_quality_tiers():
+    strict_sequences = ("RRRRYYYYAAA", "RRRRYYYYAAC")
+    near_sequence = "DDDDEEEEAAA"
+    records = [
+        *(_quality_record(sequence) for sequence in strict_sequences),
+        _quality_record(near_sequence),
+    ]
+    records[-1]["robust_log10_hc50"] = 1.8
+    sequences = (*strict_sequences, near_sequence)
+    pool = CandidatePool()
+    pool.add(
+        sequences,
+        np.asarray([[0.01, 0.01], [0.02, 0.02], [0.03, 0.03]]),
+        records,
+        np.zeros(3, dtype=np.int32),
+        _tchebycheff(),
+    )
+    constraints = ConstraintConfig(min_length=1, max_length=40)
+    centroids = fit_composition_cluster_reference(
+        (strict_sequences[0], near_sequence),
+        cluster_count=2,
+        constraints=constraints,
+        seed=37,
+    )
+
+    selection = select_feedback_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=2,
+            diversity_identity_threshold=1.0,
+            composition_cluster_count=2,
+        ),
+        preference_count=1,
+        length_bands=((11, 20, 1.0),),
+        constraint_config=constraints,
+        composition_cluster_centroids=centroids,
+    )
+
+    assert near_sequence in selection.sequences
+    assert selection.metrics["feedback_cluster_counts"] == [1, 1]
+    assert selection.metrics["feedback_strict_count"] == 1
+    assert selection.metrics["feedback_near_threshold_count"] == 1
 
 
 def test_selection_round_robins_across_composition_clusters():
@@ -396,7 +537,6 @@ def test_selection_round_robins_across_composition_clusters():
     )
     centroids, constraints = _fit_reference(
         sequences,
-        records,
         cluster_count=2,
         seed=17,
     )
@@ -456,7 +596,6 @@ def test_cluster_selection_keeps_strict_property_candidates_first():
     )
     centroids, constraints = _fit_reference(
         (*strict_sequences, relaxed_sequence),
-        records,
         cluster_count=3,
         seed=19,
     )
@@ -500,7 +639,6 @@ def test_cluster_selection_preserves_preference_quotas():
     )
     centroids, constraints = _fit_reference(
         sequences,
-        records,
         cluster_count=3,
         seed=23,
     )
@@ -523,12 +661,8 @@ def test_cluster_selection_redistributes_absent_cluster_capacity():
         "KKKKVVVVGGG",
         "DDDDEEEEAAA",
     )
-    reference_records = tuple(
-        _quality_record(sequence) for sequence in reference_sequences
-    )
     centroids, constraints = _fit_reference(
         reference_sequences,
-        reference_records,
         cluster_count=3,
         seed=29,
     )
