@@ -366,6 +366,15 @@ def test_vae_update_config_rejects_invalid_source_fractions(overrides):
 
 
 @pytest.mark.parametrize(
+    "fraction",
+    [0.0, -0.1, 1.1, float("inf"), float("nan")],
+)
+def test_vae_update_config_rejects_invalid_feedback_cluster_cap(fraction):
+    with pytest.raises(ValueError, match="feedback_cluster_cap_fraction"):
+        VAEUpdateConfig(feedback_cluster_cap_fraction=fraction)
+
+
+@pytest.mark.parametrize(
     "length_bands",
     [
         (),

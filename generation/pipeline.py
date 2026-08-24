@@ -529,9 +529,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             "VAE feedback lengths must fit within the scoring length domain."
         )
     if generation_config.composition_cluster_count > 0:
-        reference_value = config.get("generation", {}).get(
-            "composition_reference_path"
-        )
+        reference_value = generation_config.composition_reference_path
         if not isinstance(reference_value, str) or not reference_value.strip():
             raise ValueError(
                 "generation.composition_reference_path is required when "
@@ -865,6 +863,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     composition_cluster_centroids=(
                         composition_cluster_centroids
                     ),
+                    cluster_cap_fraction=(
+                        update_config.feedback_cluster_cap_fraction
+                    ),
                 ),
                 cycle=cycle,
                 preferences=guidance_config.preference_vectors,
@@ -880,6 +881,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 constraint_config=constraints,
                 composition_cluster_centroids=(
                     composition_cluster_centroids
+                ),
+                cluster_cap_fraction=(
+                    update_config.feedback_cluster_cap_fraction
                 ),
             )
             historical_source_cycles = sorted(

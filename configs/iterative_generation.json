@@ -26,7 +26,7 @@
     "temperature": 0.85,
     "replay_pool_size": 4096,
     "latent_center_count": 256,
-    "local_fraction": 0.7,
+    "local_fraction": 0.5,
     "local_scale": 0.35
   },
   "predictor": {
@@ -71,7 +71,7 @@
   },
   "generation": {
     "proposal_batch_size": 2048,
-    "guidance_batch_size": 512,
+    "guidance_batch_size": 320,
     "min_proposals_before_stop": 4096,
     "target_selected": 1000,
     "max_proposals": 20000,
@@ -113,6 +113,7 @@
   "vae_update": {
     "max_length": 40,
     "feedback_max_length": 40,
+    "feedback_cluster_cap_fraction": 0.3,
     "feedback_length_bands": [
       [11, 20, 0.6],
       [21, 30, 0.3],

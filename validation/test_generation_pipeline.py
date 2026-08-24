@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -20,6 +21,26 @@ from amp_iterative_gen.generation.pipeline import (
 )
 from amp_iterative_gen.vae.decoder_utils import DECODER_LENGTH_MODE
 from amp_iterative_gen.vae.tchebycheff import TchebycheffConfig
+from amp_iterative_gen.vae.vae_update import VAEUpdateConfig
+
+
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+
+
+def test_repository_generation_config_matches_candidate_schema():
+    config_path = PROJECT_DIR / "configs" / "iterative_generation.json"
+    with config_path.open("r", encoding="utf-8") as handle:
+        config = json.load(handle)
+
+    generation_config = CandidateGenerationConfig(**config["generation"])
+    update_config = VAEUpdateConfig(**config["vae_update"])
+
+    assert generation_config.composition_cluster_count == 8
+    assert generation_config.composition_reference_path == (
+        "data/raw/properties/qmap/dbaasp.json"
+    )
+    assert config["vae"]["local_fraction"] == pytest.approx(0.5)
+    assert update_config.feedback_cluster_cap_fraction == pytest.approx(0.3)
 
 
 def test_proposal_budget_ends_with_exact_partial_batch():

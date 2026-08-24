@@ -506,6 +506,123 @@ def test_feedback_selection_covers_clusters_across_quality_tiers():
     assert selection.metrics["feedback_near_threshold_count"] == 1
 
 
+def test_feedback_cluster_cap_drops_excess_without_backfill():
+    dominant_cluster = (
+        "RRRRYYYYAAA",
+        "RRRRYYYYAAC",
+        "RRRRYYYYAAG",
+        "RRRRYYYYAAT",
+        "RRRRYYYYAAV",
+    )
+    minority_cluster = "KKKKVVVVGGG"
+    sequences = (*dominant_cluster, minority_cluster)
+    pool = CandidatePool()
+    pool.add(
+        sequences,
+        np.asarray([[0.01, 0.01]] * len(sequences)),
+        tuple(_quality_record(sequence) for sequence in sequences),
+        np.zeros(len(sequences), dtype=np.int32),
+        _tchebycheff(),
+    )
+    constraints = ConstraintConfig(min_length=1, max_length=40)
+    centroids = fit_composition_cluster_reference(
+        (dominant_cluster[0], minority_cluster),
+        cluster_count=2,
+        constraints=constraints,
+        seed=41,
+    )
+
+    selection = select_feedback_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=6,
+            diversity_identity_threshold=1.0,
+            composition_cluster_count=2,
+        ),
+        preference_count=1,
+        length_bands=((11, 20, 1.0),),
+        constraint_config=constraints,
+        composition_cluster_centroids=centroids,
+        cluster_cap_fraction=0.5,
+    )
+
+    assert sorted(selection.metrics["feedback_cluster_counts_before_cap"]) == [1, 5]
+    assert sorted(selection.metrics["feedback_cluster_counts"]) == [1, 3]
+    assert selection.metrics["feedback_cluster_cap_count"] == 3
+    assert selection.metrics["feedback_cluster_cap_removed_count"] == 2
+    assert selection.metrics["feedback_count_after_cap"] == 4
+    assert selection.metrics["selected_count"] == 4
+    assert selection.metrics["target_reached"] is False
+    assert minority_cluster in selection.sequences
+
+
+def test_feedback_cluster_cap_preserves_multiple_length_bands():
+    short = (
+        "RRRRYYYYAAA",
+        "RRRRYYYYAAC",
+        "RRRRYYYYAAG",
+        "RRRRYYYYAAT",
+    )
+    middle = (
+        "RRRRYYYYAAARRRRYYYYAA",
+        "RRRRYYYYAACRRRRYYYYAA",
+    )
+    sequences = (*short, *middle)
+    pool = CandidatePool()
+    pool.add(
+        sequences,
+        np.asarray([[0.01, 0.01]] * len(sequences)),
+        tuple(_quality_record(sequence) for sequence in sequences),
+        np.zeros(len(sequences), dtype=np.int32),
+        _tchebycheff(),
+    )
+    constraints = ConstraintConfig(min_length=1, max_length=40)
+    centroids = fit_composition_cluster_reference(
+        (short[0], "KKKKVVVVGGG"),
+        cluster_count=2,
+        constraints=constraints,
+        seed=43,
+    )
+
+    selection = select_feedback_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=6,
+            diversity_identity_threshold=1.0,
+            composition_cluster_count=2,
+        ),
+        preference_count=1,
+        length_bands=((11, 20, 0.5), (21, 30, 0.5)),
+        constraint_config=constraints,
+        composition_cluster_centroids=centroids,
+        cluster_cap_fraction=0.5,
+    )
+
+    assert selection.metrics["feedback_cluster_cap_count"] == 3
+    assert selection.metrics[
+        "feedback_cluster_cap_count_by_length_band"
+    ] == {"11-20": 2, "21-30": 2}
+    assert selection.metrics["feedback_length_actual"] == {
+        "11-20": 2,
+        "21-30": 1,
+    }
+    assert selection.metrics["feedback_count_after_cap"] == 3
+
+
+def test_feedback_cluster_cap_requires_fixed_centroids():
+    with pytest.raises(ValueError, match="requires fixed composition centroids"):
+        select_feedback_candidates(
+            CandidatePool(),
+            quality_config=CandidateQualityConfig(),
+            generation_config=CandidateGenerationConfig(target_selected=1),
+            preference_count=1,
+            length_bands=((11, 20, 1.0),),
+            cluster_cap_fraction=0.3,
+        )
+
+
 def test_selection_round_robins_across_composition_clusters():
     sequences = (
         "RRRRYYYYAAA",

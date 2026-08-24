@@ -48,6 +48,7 @@ class CandidateGenerationConfig:
     composition_signature_size: int = 2
     composition_pool_factor: int = 4
     composition_cluster_count: int = 0
+    composition_reference_path: str | None = None
     seed: int = 2025
 
     def __post_init__(self) -> None:
@@ -91,6 +92,14 @@ class CandidateGenerationConfig:
         if int(self.composition_cluster_count) < 0:
             raise ValueError(
                 "composition_cluster_count must be non-negative."
+            )
+        if self.composition_reference_path is not None and (
+            not isinstance(self.composition_reference_path, str)
+            or not self.composition_reference_path.strip()
+        ):
+            raise ValueError(
+                "composition_reference_path must be a non-empty string "
+                "when provided."
             )
         if isinstance(self.seed, bool) or not isinstance(self.seed, Integral):
             raise TypeError("seed must be an integer.")
@@ -1193,10 +1202,25 @@ def select_feedback_candidates(
     diversity_reference_sequences: Sequence[str] = (),
     constraint_config: ConstraintConfig | None = None,
     composition_cluster_centroids: np.ndarray | None = None,
+    cluster_cap_fraction: float = 1.0,
 ) -> CandidateSelection:
-    """Select quality candidates with soft length and composition coverage."""
+    """Select quality candidates with soft length and capped cluster coverage."""
 
     bands = _normalized_feedback_length_bands(length_bands)
+    cluster_cap_fraction = float(cluster_cap_fraction)
+    if (
+        not math.isfinite(cluster_cap_fraction)
+        or not 0.0 < cluster_cap_fraction <= 1.0
+    ):
+        raise ValueError("cluster_cap_fraction must be finite and in (0, 1].")
+    centroids = _validated_composition_cluster_reference(
+        composition_cluster_centroids,
+        maximum_cluster_count=generation_config.composition_cluster_count,
+    )
+    if cluster_cap_fraction < 1.0 and not len(centroids):
+        raise ValueError(
+            "A feedback cluster cap requires fixed composition centroids."
+        )
     targets = _feedback_band_targets(
         generation_config.target_selected,
         bands,
@@ -1284,6 +1308,58 @@ def select_feedback_candidates(
         for selection in selections
         for sequence, record in zip(selection.sequences, selection.records)
     )
+    labels = [f"{minimum}-{maximum}" for minimum, maximum, _ in bands]
+    target_by_band = dict(zip(labels, targets))
+    cluster_cap_count = int(
+        math.ceil(
+            generation_config.target_selected * cluster_cap_fraction
+        )
+    )
+    cluster_cap_count_by_band = {
+        label: int(math.ceil(target_by_band[label] * cluster_cap_fraction))
+        for label in labels
+    }
+    cluster_labels_before_cap = _composition_cluster_labels(
+        selected_sequences,
+        np.arange(len(selected_sequences), dtype=np.int32),
+        centroids=centroids,
+        constraints=constraint_config or ConstraintConfig(),
+    )
+    cluster_counts_before_cap = [
+        int(np.count_nonzero(cluster_labels_before_cap == cluster))
+        for cluster in range(len(centroids))
+    ]
+    kept_positions: list[int] = []
+    running_cluster_counts = [0] * len(centroids)
+    running_band_cluster_counts = {
+        (label, cluster): 0
+        for label in labels
+        for cluster in range(len(centroids))
+    }
+    for position, cluster in enumerate(cluster_labels_before_cap):
+        cluster_index = int(cluster)
+        label = band_label(selected_sequences[position])
+        if (
+            cluster_index >= 0
+            and (
+                running_cluster_counts[cluster_index] >= cluster_cap_count
+                or running_band_cluster_counts[(label, cluster_index)]
+                >= cluster_cap_count_by_band[label]
+            )
+        ):
+            continue
+        kept_positions.append(position)
+        if cluster_index >= 0:
+            running_cluster_counts[cluster_index] += 1
+            running_band_cluster_counts[(label, cluster_index)] += 1
+    kept = np.asarray(kept_positions, dtype=np.int32)
+    removed_by_cluster_cap = len(selected_sequences) - len(kept)
+    selected_sequences = tuple(selected_sequences[int(index)] for index in kept)
+    selected_objectives = selected_objectives[kept]
+    selected_preferences = selected_preferences[kept]
+    selected_scores = selected_scores[kept]
+    selected_records = tuple(selected_records[int(index)] for index in kept)
+
     sequences, objectives, records, _, _ = pool.arrays()
     feasible, quality, strict_quality = _candidate_quality_masks(
         objectives,
@@ -1301,10 +1377,6 @@ def select_feedback_candidates(
     selected_indices = np.asarray(
         [selected_lookup[sequence] for sequence in selected_sequences],
         dtype=np.int32,
-    )
-    centroids = _validated_composition_cluster_reference(
-        composition_cluster_centroids,
-        maximum_cluster_count=generation_config.composition_cluster_count,
     )
     selected_cluster_labels = _composition_cluster_labels(
         selected_sequences,
@@ -1328,8 +1400,6 @@ def select_feedback_candidates(
         int(np.count_nonzero(eligible_cluster_labels[eligible] == cluster))
         for cluster in cluster_indices
     ]
-    labels = [f"{minimum}-{maximum}" for minimum, maximum, _ in bands]
-    target_by_band = dict(zip(labels, targets))
     actual_by_band = {
         label: sum(
             band_label(sequence) == label for sequence in selected_sequences
@@ -1374,7 +1444,20 @@ def select_feedback_candidates(
         ),
         "feedback_eligible_cluster_counts": eligible_cluster_counts,
         "feedback_cluster_counts": selected_cluster_counts,
+        "feedback_cluster_counts_before_cap": cluster_counts_before_cap,
+        "feedback_cluster_cap_fraction": cluster_cap_fraction,
+        "feedback_cluster_cap_count": cluster_cap_count,
+        "feedback_cluster_cap_count_by_length_band": (
+            cluster_cap_count_by_band
+        ),
+        "feedback_cluster_cap_removed_count": removed_by_cluster_cap,
+        "feedback_count_after_cap": len(selected_sequences),
         "feedback_largest_cluster_fraction": (
+            max(selected_cluster_counts) / len(selected_sequences)
+            if selected_cluster_counts and selected_sequences
+            else 0.0
+        ),
+        "feedback_actual_largest_cluster_fraction": (
             max(selected_cluster_counts) / len(selected_sequences)
             if selected_cluster_counts and selected_sequences
             else 0.0
