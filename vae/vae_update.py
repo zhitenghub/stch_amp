@@ -32,6 +32,7 @@ class VAEUpdateConfig:
 
     max_length: int = 40
     feedback_max_length: int = 40
+    feedback_cluster_cap_fraction: float = 1.0
     feedback_length_bands: tuple[tuple[int, int, float], ...] = (
         (11, 20, 0.60),
         (21, 30, 0.30),
@@ -67,6 +68,14 @@ class VAEUpdateConfig:
         if self.feedback_max_length > self.max_length:
             raise ValueError(
                 "feedback_max_length must not exceed the Decoder max_length."
+            )
+        cluster_cap_fraction = float(self.feedback_cluster_cap_fraction)
+        if (
+            not math.isfinite(cluster_cap_fraction)
+            or not 0.0 < cluster_cap_fraction <= 1.0
+        ):
+            raise ValueError(
+                "feedback_cluster_cap_fraction must be finite and in (0, 1]."
             )
         normalized_bands: list[tuple[int, int, float]] = []
         previous_maximum = 0
