@@ -28,6 +28,7 @@ Thumbs.db
 !.env.example
 
 # Generated outputs and logs
+# Analysis source code is stored under versions/*/analysis/.
 outputs/
 backup/
 logs/
@@ -77,3 +78,30 @@ compare/mic_hc50/cache/
 
 # Local reference-paper library
 /apaper/
+
+# Local manuscript and font assets
+*.docx
+*.ttf
+*.otf
+
+# Downloaded reference sequences (retain SOURCE_INFO.json)
+/data/raw/properties/real_amp/*.fasta
+/data/raw/properties/real_amp/*.fa
+
+# Versioned analysis: retain scripts/configs, exclude generated and vendor assets
+/versions/*/runs/
+/versions/*/analysis/compare/assets/
+/versions/*/analysis/compare/runs/
+/versions/*/analysis/compare/methods/*/work/
+/versions/*/analysis/**/output/
+/versions/*/analysis/**/figures/
+/versions/*/analysis/**/cache/
+/versions/*/analysis/picture/**/*.png
+/versions/*/analysis/picture/**/*.tif
+/versions/*/analysis/picture/**/*.tiff
+/versions/*/analysis/picture/**/*.pdf
+
+# Screening results: retain the per-step README files
+/versions/*/ec_sa_selection/results_*/**/*
+!/versions/*/ec_sa_selection/results_*/**/
+!/versions/*/ec_sa_selection/results_*/**/README.md

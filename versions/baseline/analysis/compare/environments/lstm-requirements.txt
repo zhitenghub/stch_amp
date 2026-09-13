@@ -1,0 +1,3 @@
+# The LSTM reproduction runs in the existing `iter` environment.
+numpy>=1.26,<3
+tensorflow>=2.15,<3

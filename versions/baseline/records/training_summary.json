@@ -1,0 +1,31 @@
+{
+  "objective_count": 2,
+  "objectives": [
+    "broad-spectrum log10 MIC; minimize",
+    "log10 HC50; maximize"
+  ],
+  "mic_models": [
+    "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/mic_model_seed_29.keras",
+    "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/mic_model_seed_47.keras",
+    "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/mic_model_seed_71.keras"
+  ],
+  "mic_metadata": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/mic_metadata.json",
+  "hc50_models": [
+    "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/hc50_model_seed_31.keras",
+    "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/hc50_model_seed_53.keras",
+    "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/hc50_model_seed_79.keras"
+  ],
+  "hc50_metadata": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/hc50_metadata.json",
+  "support_artifact": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/property_support.npz",
+  "pretrained_property_encoder": {
+    "model_file": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/property_pretraining/property_encoder.keras",
+    "model_sha256": "93918ef1a14db42ed406874d1a992fae42b226d8ca6286ad32db5abe4424973c",
+    "metadata_file": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/property_pretraining/property_encoder_metadata.json",
+    "metadata_sha256": "fbc9a156c36252c0bdd209a8d49356ae3e072ceab41af705e58e3021306d7e0d",
+    "ensemble_initialization": "fresh model load for every MIC and HC50 ensemble member",
+    "supervised_training": "encoder and property-specific head are fine-tuned"
+  },
+  "audit_mic_model": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/audit_mic_cnn.keras",
+  "audit_hc50_model": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/audit_hc50_cnn.keras",
+  "audit_metadata": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/audit_metadata.json"
+}

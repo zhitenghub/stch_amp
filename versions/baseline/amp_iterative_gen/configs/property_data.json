@@ -1,0 +1,39 @@
+{
+  "project_root": "../../../..",
+  "inputs": {
+    "qmap_dir": "data/raw/properties/qmap",
+    "current_mic_dir": "data/raw/properties/current_mic",
+    "hemopi2_dir": "data/raw/properties/hemopi2"
+  },
+  "outputs": {
+    "mic_csv": "data/processed/properties/mic.csv",
+    "hc50_csv": "data/processed/properties/hc50.csv",
+    "split_dir": "data/splits",
+    "report_json": "data/reports/property_data.json",
+    "conflicts_csv": "data/reports/label_conflicts.csv"
+  },
+  "filters": {
+    "minimum_length": 5,
+    "maximum_length": 60
+  },
+  "qmap": {
+    "revision": "cf5ff24fd963f293ff4bc24e5933b411bec1bf33",
+    "url_template": "https://huggingface.co/datasets/anthol42/qmap_benchmark_2025/resolve/{revision}/{filename}?download=true",
+    "sha256": {
+      "dbaasp.json": "1f68ca0228f8deb3899af992cc8ff4729aff636e3d1af10dba19ba34227f404f",
+      "benchmark_split_0.json": "a610267e987120a7f7395d7e4abcac1b263c0e39e39237cf3a9028809e3e1e4d",
+      "benchmark_split_1.json": "acb07e5f9723540f38de552c4aa03e2a052d5a9f4f89f5b5bfe07af0b0505d5b",
+      "benchmark_split_2.json": "0f39ffbe6801df72ea622aa7fc11fc0ede2cfc2f5db7869aa6682618dde31ed4",
+      "benchmark_split_3.json": "3ccc4cd7c4ed48450cdb67b4cc2f63a38552d7f1e320d3e2319420e5eb70e50e",
+      "benchmark_split_4.json": "1ac7cf4afe457fe666ec8a78f61f4c2cc8de3e2411e1153ac55164b21951f8a8"
+    },
+    "package_version": "0.1.1",
+    "split_index": 0,
+    "identity_threshold": 0.6,
+    "identity_num_threads": null
+  },
+  "download": {
+    "timeout_seconds": 60,
+    "max_bytes_per_file": 33554432
+  }
+}

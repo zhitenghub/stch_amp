@@ -1,0 +1,110 @@
+{
+  "project_root": "../../../..",
+  "data": {
+    "mic_csv": "data/processed/properties/mic.csv",
+    "hc50_csv": "data/processed/properties/hc50.csv",
+    "split_manifest": "data/splits/qmap_split_0.csv",
+    "species": [
+      "Acinetobacter baumannii",
+      "Enterococcus faecalis",
+      "Enterococcus faecium",
+      "Enterobacter cloacae",
+      "Escherichia coli",
+      "Klebsiella pneumoniae",
+      "Pseudomonas aeruginosa",
+      "Staphylococcus aureus",
+      "Staphylococcus epidermidis"
+    ]
+  },
+  "split": {
+    "mic": {
+      "train_fraction": 0.9,
+      "validation_fraction": 0.1,
+      "seed": 29,
+      "similarity_kmer_size": 3,
+      "similarity_jaccard_threshold": 0.5
+    },
+    "hc50": {
+      "train_fraction": 0.85,
+      "validation_fraction": 0.15,
+      "seed": 31,
+      "similarity_kmer_size": 3,
+      "similarity_jaccard_threshold": 0.5
+    }
+  },
+  "model": {
+    "max_length": 40,
+    "pretrained_encoder_path": "${AMP_OUTPUT_ROOT}/training/property_pretraining/property_encoder.keras",
+    "mic": {
+      "model_dim": 64,
+      "num_heads": 4,
+      "feed_forward_dim": 128,
+      "transformer_blocks": 2,
+      "species_embedding_dim": 16,
+      "dense_units": 128,
+      "dropout": 0.1
+    },
+    "hc50": {
+      "model_dim": 64,
+      "num_heads": 4,
+      "feed_forward_dim": 128,
+      "transformer_blocks": 2,
+      "dense_units": 128,
+      "dropout": 0.1
+    },
+    "audit_mic": {
+      "model_dim": 32,
+      "convolution_filters": 64,
+      "kernel_size": 5,
+      "species_embedding_dim": 12,
+      "dense_units": 64,
+      "dropout": 0.1
+    },
+    "audit_hc50": {
+      "model_dim": 32,
+      "convolution_filters": 64,
+      "kernel_size": 5,
+      "dense_units": 64,
+      "dropout": 0.1
+    }
+  },
+  "training": {
+    "seed": 29,
+    "mic_ensemble_seeds": [29, 47, 71],
+    "hc50_ensemble_seeds": [31, 53, 79],
+    "bootstrap_similarity_groups": true,
+    "support_reference_count": 1024,
+    "support_k": 5,
+    "support_distance_quantile": 0.95,
+    "support_seed": 131,
+    "audit_seed": 149,
+    "epochs": 100,
+    "batch_size": 128,
+    "learning_rate": 0.0003,
+    "huber_delta": 1.0,
+    "ranking_weight": 0.05,
+    "ranking_minimum_difference": 0.1,
+    "soft_input_consistency_weight": 0.05,
+    "soft_input_consistency_epsilon": 0.05,
+    "early_stopping_patience": 12,
+    "early_stopping_min_delta": 0.0001,
+    "gradient_clip_norm": 1.0,
+    "verbose": 1,
+    "output_dir": "${AMP_OUTPUT_ROOT}/training/properties"
+  },
+  "aggregation": {
+    "objective_species": [
+      "Acinetobacter baumannii",
+      "Enterococcus faecalis",
+      "Enterococcus faecium",
+      "Enterobacter cloacae",
+      "Escherichia coli",
+      "Klebsiella pneumoniae",
+      "Pseudomonas aeruginosa",
+      "Staphylococcus aureus",
+      "Staphylococcus epidermidis"
+    ],
+    "mean_weight": 0.7,
+    "weakest_weight": 0.3
+  }
+}

@@ -1,0 +1,104 @@
+diff --git a/main.py b/main.py
+--- a/main.py
++++ b/main.py
+@@ -1,2 +1,7 @@
+ import getopt
++import os
++import random
+ import sys
++
++import numpy as np
++import tensorflow as tf
+@@ -17 +22 @@ def set_gan(gan_name):
+-        gan.generate_num = 10000
++        gan.generate_num = int(os.environ.get('PEPGAN_TRAINING_GENERATE_NUM', '256'))
+@@ -72,3 +77,7 @@ def parse_cmd(argv):
+ if __name__ == '__main__':
++    seed = int(os.environ.get('PEPGAN_SEED', '42'))
++    random.seed(seed)
++    np.random.seed(seed)
++    tf.set_random_seed(seed)
+     gan = None
+     parse_cmd(sys.argv[1:])
+diff --git a/models/Pepgan/Pepgan.py b/models/Pepgan/Pepgan.py
+--- a/models/Pepgan/Pepgan.py
++++ b/models/Pepgan/Pepgan.py
+@@ -1 +1,3 @@
+ from time import time
++
++import os
+@@ -8 +10,0 @@
+-from utils.metrics.Bleu import Bleu
+@@ -31,2 +31,3 @@ def generate_samples_gen(sess, trainable_model, batch_size, generated_num, output_file=None, get_code=True, train=0):
+-    for _ in range(int(generated_num / batch_size)):
++    for _ in range(int(np.ceil(float(generated_num) / float(batch_size)))):
+         generated_samples.extend(trainable_model.generate(sess, 1.0, train))
++    generated_samples = generated_samples[:generated_num]
+@@ -190,2 +192,2 @@ class Pepgan(Gan):
+-        self.pre_epoch_num = 80
+-        self.adversarial_epoch_num = 200
++        self.pre_epoch_num = int(os.environ.get('PEPGAN_PRETRAIN_EPOCHS', '80'))
++        self.adversarial_epoch_num = int(os.environ.get('PEPGAN_ADVERSARIAL_EPOCHS', '200'))
+@@ -200 +202,6 @@ class Pepgan(Gan):
+         print(list(wi_dict))
++        print('generator pretraining:')
++        for epoch in range(self.pre_epoch_num):
++            loss = pre_train_epoch_gen(self.sess, self.generator, self.gen_data_loader)
++            print('pretrain epoch', str(epoch), 'loss', loss)
++
+@@ -235,2 +242,24 @@ class Pepgan(Gan):
+             for _ in range(5):
+                 self.train_discriminator()
++
++        self.generate_num = int(os.environ.get('PEPGAN_FINAL_GENERATE_NUM', '10000'))
++        generate_samples_gen(self.sess, self.generator, self.batch_size,
++                             self.generate_num, self.generator_file)
++        self.test_file = 'save/final_sequences.txt'
++        get_real_test_file()
++        all_variables = tf.global_variables()
++        initialization_flags = self.sess.run(
++            [tf.is_variable_initialized(variable) for variable in all_variables])
++        initialized_variables = [
++            variable for variable, initialized
++            in zip(all_variables, initialization_flags) if initialized]
++        skipped_variables = [
++            variable.op.name for variable, initialized
++            in zip(all_variables, initialization_flags) if not initialized]
++        if skipped_variables:
++            print('checkpoint skipped uninitialized variables:', skipped_variables)
++        if not initialized_variables:
++            raise RuntimeError('PepGAN has no initialized variables to save')
++        tf.train.Saver(var_list=initialized_variables).save(
++            self.sess, 'save/pepgan_model.ckpt')
++        self.log.close()
+diff --git a/models/Pepgan/PepganReward.py b/models/Pepgan/PepganReward.py
+--- a/models/Pepgan/PepganReward.py
++++ b/models/Pepgan/PepganReward.py
+@@ -15 +15,0 @@
+-from mpi4py import MPI
+@@ -82 +81,2 @@ class Reward(object):
+-        criticmod=loadRNN("/Users/andrejstucs/Documents/Results/16/PepGAN/AMP_predictor","AMPcls-GRU256-64")
++        predictor_dir = os.environ['PEPGAN_AMP_PREDICTOR_DIR']
++        criticmod=loadRNN(predictor_dir,"AMPcls-GRU256-64")
+diff --git a/utils/text_process.py b/utils/text_process.py
+--- a/utils/text_process.py
++++ b/utils/text_process.py
+@@ -2 +2,0 @@
+-import nltk
+@@ -10 +9 @@ def chinese_process(filein, fileout):
+-                line = nltk.word_tokenize(line)[0]
++                line = line.split()[0]
+@@ -50 +49 @@ def get_tokenlized(file):
+-            text = nltk.word_tokenize(text.lower())
++            text = text.lower().split()
+diff --git a/utils/metrics/DocEmbSim.py b/utils/metrics/DocEmbSim.py
+--- a/utils/metrics/DocEmbSim.py
++++ b/utils/metrics/DocEmbSim.py
+@@ -5 +5,0 @@
+-import nltk
+@@ -43 +42 @@ class DocEmbSim(Metrics):
+-                text = nltk.word_tokenize(line)
++                text = line.split()
+@@ -60 +59 @@ class DocEmbSim(Metrics):
+-                text = nltk.word_tokenize(line)
++                text = line.split()

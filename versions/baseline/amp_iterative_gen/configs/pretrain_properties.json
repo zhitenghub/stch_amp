@@ -1,0 +1,32 @@
+{
+  "project_root": "../../../..",
+  "data": {
+    "pretrain_csv": "data/processed/pretraining/ampsphere_short.csv",
+    "sequence_column": "sequence",
+    "minimum_length": 1,
+    "maximum_length": 40,
+    "max_sequences": null
+  },
+  "model": {
+    "max_length": 40,
+    "model_dim": 64,
+    "num_heads": 4,
+    "feed_forward_dim": 128,
+    "transformer_blocks": 2,
+    "dropout": 0.1
+  },
+  "training": {
+    "epochs": 30,
+    "batch_size": 512,
+    "learning_rate": 0.0003,
+    "mask_fraction": 0.15,
+    "validation_fraction": 0.05,
+    "early_stopping_patience": 5,
+    "early_stopping_min_delta": 0.001,
+    "gradient_clip_norm": 1.0,
+    "seed": 23,
+    "verbose": 1,
+    "overwrite": false,
+    "output_dir": "${AMP_OUTPUT_ROOT}/training/property_pretraining"
+  }
+}
