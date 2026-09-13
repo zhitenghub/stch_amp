@@ -1,0 +1,58 @@
+{
+  "historical_config_matches_current": true,
+  "historical_checks": [
+    {
+      "path": "amp_iterative_gen/generation/candidate_evaluator.py",
+      "historical_sha256": "b35376cea5560a6115e19b67d93cb2f8c61ba586bd1c2aeecd3b89ef126eaa6e",
+      "matched": true
+    },
+    {
+      "path": "amp_iterative_gen/sequence/sequence_constraints.py",
+      "historical_sha256": "45affce76b209119a1b8c2d311b544c34147a0b27a65622a86e7a9ee1f6a5674",
+      "matched": true
+    },
+    {
+      "path": "amp_iterative_gen/sequence/fasta_utils.py",
+      "historical_sha256": "bad90d04d982c8ea4a65826b42083c5e3b67adb9ec0b56bc855d91633928892d",
+      "matched": true
+    },
+    {
+      "path": "amp_iterative_gen/predictors/property_model.py",
+      "historical_sha256": "289c83fcc02fa93774b0531a30b371e203a389784427542c29c2b2f001169cdf",
+      "matched": true
+    },
+    {
+      "path": "<redacted-local-path>",
+      "historical_sha256": "e7dbb61253fe7c5e2a9fcb2ca6ce1058c857a18dc1409362eebb923d05265569",
+      "matched": true
+    },
+    {
+      "path": "<redacted-local-path>",
+      "historical_sha256": "f57f32c475f46afc5ad27993ec04bf40bb781066d9c423cfd7b23251b8f03dad",
+      "matched": true
+    },
+    {
+      "path": "<redacted-local-path>",
+      "historical_sha256": "e8af2bcb15fed322836fd2f2e0f7ab5ed319303c9e442842c1f44a41cb01fc97",
+      "matched": true
+    },
+    {
+      "path": "<redacted-local-path>",
+      "historical_sha256": "8fd98a04eb1dc54fd9c1bd58899961b48c11152d2c7322cdb5546ae93edc782e",
+      "matched": true
+    },
+    {
+      "path": "<redacted-local-path>",
+      "historical_sha256": "2eb1d0784139fa18ff049fe4a2d437e8667922c189e4fc0d27281921892ecc1f",
+      "matched": true
+    },
+    {
+      "path": "<redacted-local-path>",
+      "historical_sha256": "fa12239c563a16ca118e7ba3e05049399a1e9aedd4471050b050fe169d41af6f",
+      "matched": true
+    }
+  ],
+  "predictor_metadata_and_support_match": true,
+  "source_commit": "5a9cc4699632750bc1f540dc159f939c88e1f9ab",
+  "limitation": "Only historically fingerprinted files can be verified as identical to the experiment. Other source files are restored from the recorded Git commit. Environment freeze records the current environment."
+}

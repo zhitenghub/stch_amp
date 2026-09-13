@@ -1,0 +1,2 @@
+"""HMAMP comparison adapter."""
+
