@@ -1,6 +1,6 @@
 # APEX 1.1 预测适配器
 
-本目录供 [当前筛选流程](../versions/baseline/ec_sa_selection/README.md) 复用，不负责选择 VAE 的反馈训练序列。APEX 参与外循环更新的方案尚未实现。
+本目录供 [原方案生成后筛选](../versions/baseline/ec_sa_selection/README.md) 和 [APEX 外循环反馈版本](../versions/apex_feedback/README.md) 共用。本适配器只预测 MIC；反馈排序和 VAE 微调由新版本负责。
 
 | 文件或目录 | 用途 |
 | --- | --- |

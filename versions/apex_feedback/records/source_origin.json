@@ -1,0 +1,23 @@
+{
+  "source": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/versions/baseline/amp_iterative_gen",
+  "sha256_before_changes": {
+    "__init__.py": "5621f52839682de183876e70ff6af6d393660ef320effa58ba7ec7bc6c57cbe4",
+    "config_io.py": "44bb1e9f9efa9f1e12782531a3fee1094e56d140715da564fd4c93078d32773d",
+    "reproducibility.py": "667fb8ab7b1b8cfaf8595f20f64c0a11ff4749e5a50e49ca366aa6f64ded3b99",
+    "generation/__init__.py": "3f14e43594321338c4f6972f23baa191261d761595fc2d00be6cd87fc2e99bc4",
+    "generation/parallel_guidance.py": "9611d00edff830136f68802246afd1d126c7fd052550e5c93a4e7fcfbbc7e5ef",
+    "predictors/__init__.py": "07a4fc068c820acc648cdb8ad0b5bfa50d8d0fce5dd7f56adb0754be2b4ee162",
+    "predictors/property_model.py": "289c83fcc02fa93774b0531a30b371e203a389784427542c29c2b2f001169cdf",
+    "vae/__init__.py": "6db451fad05c7d11032b230aa87b325fa666b5ac32bb6781e89d5f01845d763e",
+    "vae/decoder_utils.py": "9d286b56c997df60eb4a65eae12d6e75a365e8adfba53c96ab75a1f2b452ead7",
+    "vae/vae_update.py": "8f749fc23a2ebc0916f0a295dea16dcd365fad76c2cc61d6afdf72924c9b5a98",
+    "vae/seq_vae.py": "e9c19557bd9d6c2cf72a5a904572c495129e2d4f64776d66941978ec5173e4e3",
+    "vae/tchebycheff.py": "2e853b01346554d7d520842f88047ad283359f6a30a993c94f7d41e14972e369",
+    "sequence/__init__.py": "2f5c3d2566eca5afd665202a2ed6c05fb9de987748bda15c996c388091f06842",
+    "sequence/similarity_groups.py": "5faa35d0987df19dceacaebab6b4a8c0d48a10767be1bbdb9259e04b81105c8c",
+    "sequence/fasta_utils.py": "bad90d04d982c8ea4a65826b42083c5e3b67adb9ec0b56bc855d91633928892d",
+    "sequence/sequence_constraints.py": "45affce76b209119a1b8c2d311b544c34147a0b27a65622a86e7a9ee1f6a5674",
+    "sequence/peptide_features.py": "ab2b6e77aee65c9befa009cb042d7728abe29e0c6be95594383644d86453142b",
+    "gen_iter.py (selected definitions)": "cef4dd18c2adb4e03422e70568b95b1978149c152fc2c53aefa75d6217367bf4"
+  }
+}

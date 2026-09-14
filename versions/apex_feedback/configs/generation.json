@@ -1,0 +1,134 @@
+{
+  "project_root": "/data/zzt/t233/0-amp_clad/amp_iterative_gen",
+  "stopping": {
+    "max_cycles": 20,
+    "monitor_sample_count": 1024,
+    "monitor_seed": 31
+  },
+  "vae": {
+    "encoder_path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/versions/baseline/outputs/experiment_16/training/vae/encoder.keras",
+    "decoder_path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/versions/baseline/outputs/experiment_16/training/vae/decoder.keras",
+    "replay_csv": "data/processed/pretraining/ampsphere_short.csv",
+    "sequence_column": "sequence",
+    "latent_dim": 64,
+    "temperature": 0.85,
+    "replay_pool_size": 4096,
+    "latent_center_count": 256,
+    "local_fraction": 0.5,
+    "local_scale": 0.35
+  },
+  "predictor": {
+    "mic_model_paths": [
+      "/data/zzt/t233/0-amp_clad/amp_iterative_gen/versions/baseline/outputs/experiment_16/training/properties/mic_model_seed_29.keras",
+      "/data/zzt/t233/0-amp_clad/amp_iterative_gen/versions/baseline/outputs/experiment_16/training/properties/mic_model_seed_47.keras",
+      "/data/zzt/t233/0-amp_clad/amp_iterative_gen/versions/baseline/outputs/experiment_16/training/properties/mic_model_seed_71.keras"
+    ],
+    "mic_metadata_path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/versions/baseline/outputs/experiment_16/training/properties/mic_metadata.json",
+    "hc50_model_paths": [
+      "/data/zzt/t233/0-amp_clad/amp_iterative_gen/versions/baseline/outputs/experiment_16/training/properties/hc50_model_seed_31.keras",
+      "/data/zzt/t233/0-amp_clad/amp_iterative_gen/versions/baseline/outputs/experiment_16/training/properties/hc50_model_seed_53.keras",
+      "/data/zzt/t233/0-amp_clad/amp_iterative_gen/versions/baseline/outputs/experiment_16/training/properties/hc50_model_seed_79.keras"
+    ],
+    "hc50_metadata_path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/versions/baseline/outputs/experiment_16/training/properties/hc50_metadata.json",
+    "support_path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/versions/baseline/outputs/experiment_16/training/properties/property_support.npz",
+    "robust_objectives": {
+      "mic_target_um": 10.0,
+      "hc50_target_um": 100.0,
+      "uncertainty_weight": 1.0,
+      "ood_penalty_weight": 0.25,
+      "support_k": 5
+    }
+  },
+  "generation": {
+    "proposal_batch_size": 2048,
+    "guidance_batch_size": 320,
+    "max_proposals": 20000,
+    "seed": 2025
+  },
+  "tchebycheff": {
+    "enabled": true,
+    "steps": 20,
+    "learning_rate": 0.03,
+    "smooth_temperature": 0.1,
+    "preference_vectors": [
+      [
+        0.2,
+        0.8
+      ],
+      [
+        0.35,
+        0.65
+      ],
+      [
+        0.5,
+        0.5
+      ],
+      [
+        0.65,
+        0.35
+      ],
+      [
+        0.8,
+        0.2
+      ]
+    ],
+    "ideal_point": [
+      0.0,
+      0.0
+    ],
+    "distance_weight": 0.1,
+    "max_rms_displacement": 0.5,
+    "decoder_temperature": 0.85,
+    "seed": 53,
+    "show_progress": true
+  },
+  "vae_update": {
+    "max_length": 40,
+    "feedback_max_length": 40,
+    "feedback_cluster_cap_fraction": 1.0,
+    "feedback_length_bands": [
+      [
+        1,
+        40,
+        1.0
+      ]
+    ],
+    "beta": 0.05,
+    "property_loss_weight": 0.1,
+    "learning_rate": 3e-05,
+    "epochs": 3,
+    "batch_size": 128,
+    "current_candidate_fraction": 0.25,
+    "historical_candidate_fraction": 0.25,
+    "no_history_current_candidate_fraction": 0.5,
+    "min_training_size": 4000,
+    "validation_fraction": 0.1,
+    "seed": 23,
+    "temperature": 0.85,
+    "diagnostic_samples": 256,
+    "min_kl_per_dimension": 0.0001,
+    "gradient_clip_norm": 1.0,
+    "show_progress": true
+  },
+  "apex_feedback": {
+    "python": "/data/zzt/app/miniconda3/envs/apex11/bin/python",
+    "script": "apex_prediction/run.py",
+    "batch_size": 128,
+    "timeout_seconds": 43200,
+    "feedback_count": 1000,
+    "weights": [
+      0.4,
+      0.4,
+      0.2
+    ],
+    "smooth_temperature": 0.1,
+    "quantiles": [
+      0.1,
+      0.9
+    ],
+    "minimum_log_scale": 0.1
+  },
+  "runtime": {
+    "stage_timeout_seconds": 43200
+  }
+}
