@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from stch_amp.predictors.property_model import (
+    DEFAULT_SPECIES,
     DifferentiablePropertyPredictor,
     RobustObjectiveConfig,
     build_hc50_audit_model,
@@ -72,6 +74,35 @@ def test_mic_loader_rejects_duplicate_training_keys(tmp_path):
         load_mic_rows(path, species=("EC",), max_length=6)
 
 
+def test_training_config_filters_mic_data_to_three_target_species(tmp_path: Path) -> None:
+    config_path = Path(__file__).resolve().parents[1] / "configs/property_model.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    expected = (
+        "Escherichia coli",
+        "Staphylococcus aureus",
+        "Pseudomonas aeruginosa",
+    )
+    assert tuple(config["data"]["species"]) == DEFAULT_SPECIES == expected
+    assert tuple(config["aggregation"]["objective_species"]) == expected
+
+    path = tmp_path / "mic.csv"
+    pd.DataFrame(
+        {
+            "Sequence": ["ACDE"] * 4,
+            "Species": [*expected, "Klebsiella pneumoniae"],
+            "MIC_uM": [1.0, 10.0, 100.0, 0.1],
+        }
+    ).to_csv(path, index=False)
+    rows = load_mic_rows(path, species=config["data"]["species"], max_length=40)
+    assert set(rows["Species"]) == set(expected)
+    assert len(rows) == 3
+    np.testing.assert_allclose(
+        rows.set_index("Species").loc[list(expected), "Log10MIC_uM"],
+        [0.0, 1.0, 2.0],
+    )
+    pd.testing.assert_frame_equal(rows, load_mic_rows(path, max_length=40))
+
+
 def test_property_loaders_exclude_rows_above_model_length(tmp_path):
     mic_path = tmp_path / "mic.csv"
     pd.DataFrame(
@@ -120,11 +151,13 @@ def test_ranking_loss_can_compare_only_matching_species():
     assert float(ungrouped.numpy()) > 0.0
 
 
-def test_both_soft_input_models_pass_gradient_and_reload(tmp_path):
+@pytest.mark.parametrize("species_count", [2, 3, 9])
+def test_both_soft_input_models_pass_gradient_and_reload(tmp_path, species_count):
     tf = pytest.importorskip("tensorflow")
+    species = ["EC", "PA", *[f"species_{i}" for i in range(2, species_count)]]
     mic = build_mic_model(
         max_length=6,
-        species_count=2,
+        species_count=species_count,
         species_embedding_dim=4,
         **_model_parameters(),
     )
@@ -134,7 +167,7 @@ def test_both_soft_input_models_pass_gradient_and_reload(tmp_path):
     with tf.GradientTape() as tape:
         probabilities = tf.nn.softmax(logits)
         values = mic(
-            [probabilities, lengths, tf.constant([0, 1], dtype=tf.int32)]
+            [probabilities, lengths, tf.constant([0, species_count - 1], dtype=tf.int32)]
         )
         values += hc50([probabilities, lengths])
         loss = tf.reduce_sum(values)
@@ -152,12 +185,12 @@ def test_both_soft_input_models_pass_gradient_and_reload(tmp_path):
     mic_metadata_path.write_text(
         json.dumps(
             {
-                "species_order": ["EC", "PA"],
+                "species_order": species,
                 "objective_species": ["PA"],
                 "max_length": 6,
                 "normalization": {
-                    "mean_by_species": [1.0, 1.5],
-                    "std_by_species": [0.5, 0.5],
+                    "mean_by_species": [1.0 + i * 0.5 for i in range(species_count)],
+                    "std_by_species": [0.5] * species_count,
                 },
                 "broad_spectrum_aggregation": {
                     "mean_weight": 0.7,
@@ -186,8 +219,9 @@ def test_both_soft_input_models_pass_gradient_and_reload(tmp_path):
 
     assert result.objectives.shape == (1, 2)
     assert predictor.objective_species == ("PA",)
-    assert result.mic_um_by_species.shape == (1, 2)
-    assert result.log10_mic_uncertainty_by_species.shape == (1, 2)
+    assert predictor.species == tuple(species)
+    assert result.mic_um_by_species.shape == (1, species_count)
+    assert result.log10_mic_uncertainty_by_species.shape == (1, species_count)
     assert np.isfinite(result.hc50_um[0])
     assert result.robust_broad_log10_mic.shape == (1,)
     assert result.log10_hc50_uncertainty.shape == (1,)

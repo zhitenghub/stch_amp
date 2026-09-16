@@ -5,15 +5,9 @@
     "hc50_csv": "data/processed/properties/hc50.csv",
     "split_manifest": "data/splits/qmap_split_0.csv",
     "species": [
-      "Acinetobacter baumannii",
-      "Enterococcus faecalis",
-      "Enterococcus faecium",
-      "Enterobacter cloacae",
       "Escherichia coli",
-      "Klebsiella pneumoniae",
-      "Pseudomonas aeruginosa",
       "Staphylococcus aureus",
-      "Staphylococcus epidermidis"
+      "Pseudomonas aeruginosa"
     ]
   },
   "split": {
@@ -94,15 +88,9 @@
   },
   "aggregation": {
     "objective_species": [
-      "Acinetobacter baumannii",
-      "Enterococcus faecalis",
-      "Enterococcus faecium",
-      "Enterobacter cloacae",
       "Escherichia coli",
-      "Klebsiella pneumoniae",
-      "Pseudomonas aeruginosa",
       "Staphylococcus aureus",
-      "Staphylococcus epidermidis"
+      "Pseudomonas aeruginosa"
     ],
     "mean_weight": 0.7,
     "weakest_weight": 0.3

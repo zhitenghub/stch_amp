@@ -377,7 +377,6 @@ def test_vae_update_config_rejects_invalid_feedback_cluster_cap(fraction):
 @pytest.mark.parametrize(
     "length_bands",
     [
-        (),
         ((11, 20, 0.7), (21, 40, 0.2)),
         ((11, 20, 0.5), (20, 40, 0.5)),
         ((11, 41, 1.0),),
@@ -490,3 +489,92 @@ def test_vae_update_uses_current_history_and_replay(tmp_path):
     assert historical_by_preference[0] == 0
     assert historical_by_preference[4] == 0
     assert result.metrics["history_fallback_applied"] is False
+
+
+def test_vae_update_defaults_disable_feedback_length_quotas():
+    assert VAEUpdateConfig().feedback_length_bands == ()
+
+
+def test_fixed_feedback_uses_equal_distinct_sources_without_history(tmp_path):
+    tf = pytest.importorskip("tensorflow")
+
+    class FakePredictor:
+        max_length = 8
+
+        def guidance_objectives(self, probabilities, lengths):
+            del lengths
+            residue_score = tf.reduce_mean(probabilities[:, :, 1], axis=1)
+            return tf.stack([-residue_score, -residue_score], axis=1)
+
+    _, encoder, decoder = build_sequence_vae(
+        max_length=8,
+        latent_dim=2,
+        model_dim=8,
+        num_heads=2,
+        feed_forward_dim=12,
+        num_encoder_blocks=1,
+        num_decoder_blocks=1,
+        dropout=0.0,
+    )
+    encoder_path = tmp_path / "encoder.keras"
+    decoder_path = tmp_path / "decoder.keras"
+    encoder.save(encoder_path)
+    decoder.save(decoder_path)
+    replay = [
+        "ACDEFG",
+        "HIKLMN",
+        "PQRSTV",
+        "WYACDE",
+        "FGHIKL",
+        "MNPQRS",
+        "TVWYAC",
+        "DEFGHI",
+    ]
+    output_dir = tmp_path / "candidate"
+    result = update_vae(
+        encoder_path,
+        decoder_path,
+        ["RRKLLA", "KWLFAA"],
+        replay,
+        FakePredictor(),
+        output_dir,
+        current_preference_indices=np.asarray([0, 4]),
+        historical_sequences=["ILKAFR", "TIKLAR", "WRLKKI"],
+        historical_preference_indices=np.asarray([1, 2, 3]),
+        config=VAEUpdateConfig(
+            fixed_feedback_count=2,
+            max_length=8,
+            feedback_max_length=8,
+            feedback_length_bands=((1, 8, 1.0),),
+            epochs=1,
+            batch_size=4,
+            min_training_size=10,
+            validation_fraction=0.20,
+            diagnostic_samples=4,
+            min_kl_per_dimension=0.0,
+            show_progress=False,
+        ),
+        guidance_config=TchebycheffConfig(
+            steps=1,
+            show_progress=False,
+        ),
+    )
+
+    assert result.metrics["training_examples"] == 4
+    assert result.metrics["current_candidate_training_examples"] == 2
+    assert result.metrics["unique_current_candidates_used"] == 2
+    assert result.metrics["historical_candidate_training_examples"] == 0
+    assert result.metrics["short_peptide_replay_training_examples"] == 2
+    assert result.metrics["unique_replay_sequences_used"] == 2
+    assert result.metrics["validation_examples"] == 1
+
+
+@pytest.mark.parametrize("history", [0, 1000])
+def test_fixed_feedback_counts_are_exact(history):
+    config = VAEUpdateConfig(fixed_feedback_count=1000)
+    counts = _training_source_counts(1000, history, config)
+    assert (counts.total, counts.current, counts.historical, counts.replay) == (
+        2000, 1000, 0, 1000,
+    )
+    with pytest.raises(ValueError, match="exactly 1000"):
+        _training_source_counts(999, history, config)

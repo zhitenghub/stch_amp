@@ -29,7 +29,7 @@ class ConstraintConfig:
     alphabet: str = CANONICAL_AMINO_ACIDS
     min_unique_residues: int = 6
     max_dominant_fraction: float = 0.40
-    max_run_length: int = 4
+    max_run_length: int = 3
     min_normalized_entropy: float = 0.55
     max_dipeptide_fraction: float = 0.35
     min_hydrophobic_fraction: float = 0.15

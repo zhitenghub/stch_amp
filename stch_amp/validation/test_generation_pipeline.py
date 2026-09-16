@@ -351,3 +351,13 @@ def test_monitor_rejects_misaligned_or_empty_feasible_mask():
             np.asarray([False, False]),
             config,
         )
+
+
+def test_cycle_stops_as_soon_as_feedback_target_is_met():
+    config = CandidateGenerationConfig(
+        proposal_batch_size=256, min_proposals_before_stop=0, target_selected=1000,
+    )
+    assert _next_proposal_batch_size(0, config) == 256
+    assert _should_generate_more(1024, 999, config)
+    assert not _should_generate_more(1024, 1000, config)
+    assert not _should_generate_more(config.max_proposals, 999, config)
