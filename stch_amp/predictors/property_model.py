@@ -34,15 +34,9 @@ from ..vae.seq_vae import MaskedMeanPooling, TransformerBlock
 
 
 DEFAULT_SPECIES = (
-    "Acinetobacter baumannii",
-    "Enterococcus faecalis",
-    "Enterococcus faecium",
-    "Enterobacter cloacae",
     "Escherichia coli",
-    "Klebsiella pneumoniae",
-    "Pseudomonas aeruginosa",
     "Staphylococcus aureus",
-    "Staphylococcus epidermidis",
+    "Pseudomonas aeruginosa",
 )
 
 

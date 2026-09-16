@@ -67,7 +67,7 @@ def _fit_reference(
     [
         {"proposal_batch_size": 0},
         {"guidance_batch_size": 0},
-        {"min_proposals_before_stop": 0},
+        {"min_proposals_before_stop": -1},
         {
             "min_proposals_before_stop": 20_001,
             "max_proposals": 20_000,
@@ -506,7 +506,8 @@ def test_feedback_selection_covers_clusters_across_quality_tiers():
     assert selection.metrics["feedback_near_threshold_count"] == 1
 
 
-def test_feedback_cluster_cap_drops_excess_without_backfill():
+@pytest.mark.parametrize("length_bands", [(), ((11, 20, 1.0),)])
+def test_feedback_cluster_cap_drops_excess_without_backfill(length_bands):
     dominant_cluster = (
         "RRRRYYYYAAA",
         "RRRRYYYYAAC",
@@ -541,7 +542,7 @@ def test_feedback_cluster_cap_drops_excess_without_backfill():
             composition_cluster_count=2,
         ),
         preference_count=1,
-        length_bands=((11, 20, 1.0),),
+        length_bands=length_bands,
         constraint_config=constraints,
         composition_cluster_centroids=centroids,
         cluster_cap_fraction=0.5,
@@ -991,3 +992,110 @@ def test_archive_keeps_each_selected_sequence_once():
     assert len(records) == 1
     assert preferences.tolist() == [2]
     assert scores.shape == (1,)
+
+
+def test_feedback_without_length_quotas_matches_global_selection():
+    sequences = (
+        "ACDEFGHI",
+        "CDEFGHIK",
+        "DEFGHIKL",
+        "EFGHIKLM",
+        "FGHIKLMN",
+        "GHIKLMNP",
+        "ACDEFGHIKLMNPQRSTVWYA",
+        "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNP",
+        "ACDEFGHIK",
+        "A" * 41,
+    )
+    records = [_quality_record(sequence) for sequence in sequences]
+    records[-2]["robust_broad_log10_mic"] = 2.0
+    pool = CandidatePool()
+    pool.add(
+        sequences,
+        np.asarray([[0.01, 0.01]] * len(sequences)),
+        records,
+        np.asarray([index % 5 for index in range(len(sequences))]),
+        _tchebycheff(),
+    )
+    config = CandidateGenerationConfig(
+        target_selected=6,
+        diversity_identity_threshold=1.0,
+    )
+    selection = select_feedback_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=config,
+        preference_count=5,
+    )
+    expected = select_candidates(
+        pool.length_subset(1, 40),
+        quality_config=CandidateQualityConfig(),
+        generation_config=config,
+        preference_count=5,
+        cluster_coverage_across_quality_tiers=True,
+    )
+    assert selection.sequences == expected.sequences
+    assert any(len(sequence) < 11 for sequence in selection.sequences)
+    assert sequences[-2] not in selection.sequences
+    assert sequences[-1] not in selection.sequences
+    assert selection.metrics["feedback_length_quotas_enabled"] is False
+    assert selection.metrics["feedback_length_target"] == {}
+    assert selection.metrics["feedback_cluster_cap_count_by_length_band"] == {}
+    assert sum(selection.metrics["feedback_length_distribution"].values()) == 6
+    assert selection.metrics["feedback_eligible_length_distribution"]["8"] == 6
+
+
+def test_stch_feedback_ignores_property_gates_but_keeps_sequence_rules():
+    sequences = (
+        "ACDEFGHIKLMNPQR", "CDEFGHIKLMNPQRS", "DEFGHIKLMNPQRST",
+        "EFGHIKLMNPQRSTV", "FGHIKLMNPQRSTVW", "AAAACDEFGHIKLMN",
+    )
+    records = [_quality_record(sequence) for sequence in sequences]
+    for record in records:
+        record.update(robust_broad_log10_mic=3.0, robust_log10_hc50=0.0,
+                      broad_log10_mic_uncertainty=2.0, mic_ood_penalty=2.0,
+                      hc50_ood_penalty=2.0)
+    pool = CandidatePool()
+    pool.add(sequences, np.asarray([[1.0, 1.0]] * 5 + [[0.0, 0.0]]),
+             records, np.asarray([0, 1, 2, 3, 4, 0]), _tchebycheff())
+    kwargs = dict(
+        quality_config=CandidateQualityConfig(max_broad_log10_mic_uncertainty=0.35),
+        generation_config=CandidateGenerationConfig(target_selected=5,
+                                                   diversity_identity_threshold=1.0),
+        preference_count=5,
+    )
+    final_selection = select_candidates(pool, **kwargs)
+    feedback = select_feedback_candidates(
+        pool, **kwargs, rank_by_stch=True,
+        constraint_config=ConstraintConfig(max_run_length=3),
+    )
+    assert final_selection.sequences == ()
+    assert set(feedback.sequences) == set(sequences[:5])
+    assert feedback.metrics["selected_by_preference"] == [1] * 5
+
+
+def test_stch_feedback_skips_full_clusters_and_continues_ranking():
+    sequences = ("ACDEFGHI", "CDEFGHIA", "DEFGHIAC", "EFGHIACD",
+                 "KLMNPQRS", "LMNPQRSK")
+    pool = CandidatePool()
+    pool.add(sequences, np.asarray([[index, index] for index in range(6)]),
+             tuple(_quality_record(sequence) for sequence in sequences),
+             np.zeros(6, dtype=np.int32), _tchebycheff())
+    constraints = ConstraintConfig(max_run_length=3)
+    centroids = fit_composition_cluster_reference(
+        (sequences[0], sequences[4]), cluster_count=2,
+        constraints=constraints, seed=41,
+    )
+    selection = select_feedback_candidates(
+        pool, quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=4, diversity_identity_threshold=1.0,
+            composition_cluster_count=2,
+        ),
+        preference_count=1, rank_by_stch=True,
+        constraint_config=constraints, composition_cluster_centroids=centroids,
+        cluster_cap_fraction=0.5,
+    )
+    assert selection.sequences == (sequences[0], sequences[1], sequences[4], sequences[5])
+    assert selection.metrics["selected_cluster_counts"] == [2, 2]
+    assert selection.metrics["target_reached"]

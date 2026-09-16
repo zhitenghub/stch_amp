@@ -14,6 +14,7 @@ from ..sequence.fasta_utils import AMINO_ACIDS
 from ..sequence.sequence_constraints import (
     HYDROPHOBIC_AMINO_ACIDS,
     ConstraintConfig,
+    evaluate_sequence,
     net_charge,
 )
 from ..vae.tchebycheff import TchebycheffConfig
@@ -55,11 +56,16 @@ class CandidateGenerationConfig:
         for name in (
             "proposal_batch_size",
             "guidance_batch_size",
-            "min_proposals_before_stop",
             "target_selected",
             "max_proposals",
         ):
             _positive_integer(name, getattr(self, name))
+        if (
+            isinstance(self.min_proposals_before_stop, bool)
+            or not isinstance(self.min_proposals_before_stop, Integral)
+            or self.min_proposals_before_stop < 0
+        ):
+            raise ValueError("min_proposals_before_stop must be a non-negative integer.")
         if self.max_proposals < self.target_selected:
             raise ValueError("max_proposals must be at least target_selected.")
         if self.min_proposals_before_stop > self.max_proposals:
@@ -843,8 +849,14 @@ def select_candidates(
     constraint_config: ConstraintConfig | None = None,
     composition_cluster_centroids: np.ndarray | None = None,
     cluster_coverage_across_quality_tiers: bool = False,
+    feedback_ranking: bool = False,
+    cluster_cap_fraction: float = 1.0,
 ) -> CandidateSelection:
-    """Select quality candidates evenly across configured preference vectors."""
+    """Select across preferences; feedback uses hard rules and STCH order.
+
+    Final selection retains property gates and composition coverage. Feedback
+    applies the cluster cap while selecting, so skipped entries can be replaced.
+    """
 
     _positive_integer("preference_count", preference_count)
     cluster_centroids = _validated_composition_cluster_reference(
@@ -908,6 +920,12 @@ def select_candidates(
         records,
         quality_config,
     )
+    if feedback_ranking:
+        feasible &= np.asarray([
+            evaluate_sequence(sequence, constraint_config).feasible
+            for sequence in sequences
+        ], dtype=bool)
+        quality = feasible.copy()
     eligible = np.flatnonzero(quality)
     cluster_labels = _composition_cluster_labels(
         sequences,
@@ -932,8 +950,14 @@ def select_candidates(
     for sequence in reference_sequences:
         diversity.add(sequence)
 
+    cluster_counts = [0] * len(cluster_centroids)
+    cluster_cap = math.ceil(generation_config.target_selected * cluster_cap_fraction)
+
     def try_add(index: int) -> bool:
         if index in selected_set:
+            return False
+        cluster = int(cluster_labels[index])
+        if feedback_ranking and cluster >= 0 and cluster_counts[cluster] >= cluster_cap:
             return False
         sequence = sequences[index]
         if not diversity.accepts(sequence):
@@ -942,11 +966,23 @@ def select_candidates(
         selected_sequences.append(sequence)
         selected_set.add(index)
         diversity.add(sequence)
+        if cluster >= 0:
+            cluster_counts[cluster] += 1
         return True
 
     ordered_by_preference: list[np.ndarray] = []
     for preference in range(preference_count):
         candidates = eligible[preferences[eligible] == preference]
+        if feedback_ranking:
+            ordered = candidates[np.argsort(scores[candidates], kind="stable")]
+            accepted = 0
+            for index in ordered:
+                if try_add(int(index)):
+                    accepted += 1
+                    if accepted >= quota:
+                        break
+            ordered_by_preference.append(ordered)
+            continue
         if cluster_reference_active and cluster_coverage_across_quality_tiers:
             ordered = _quality_diversity_cluster_order(
                 candidates,
@@ -1198,15 +1234,26 @@ def select_feedback_candidates(
     quality_config: CandidateQualityConfig,
     generation_config: CandidateGenerationConfig,
     preference_count: int,
-    length_bands: Sequence[Sequence[int | float]],
+    length_bands: Sequence[Sequence[int | float]] = (),
     diversity_reference_sequences: Sequence[str] = (),
     constraint_config: ConstraintConfig | None = None,
     composition_cluster_centroids: np.ndarray | None = None,
     cluster_cap_fraction: float = 1.0,
+    rank_by_stch: bool = False,
 ) -> CandidateSelection:
-    """Select quality candidates with soft length and capped cluster coverage."""
+    """Select feedback candidates with a global cluster cap.
 
-    bands = _normalized_feedback_length_bands(length_bands)
+    STCH mode ranks all hard-feasible candidates without property gates.
+    Empty length_bands impose no length quotas. Explicit bands in legacy mode
+    are supported for reproducing older experiments.
+    """
+
+    constraints = constraint_config or ConstraintConfig()
+    bands = (
+        _normalized_feedback_length_bands(length_bands)
+        if length_bands
+        else ((constraints.min_length, constraints.max_length, 1.0),)
+    )
     cluster_cap_fraction = float(cluster_cap_fraction)
     if (
         not math.isfinite(cluster_cap_fraction)
@@ -1221,6 +1268,46 @@ def select_feedback_candidates(
         raise ValueError(
             "A feedback cluster cap requires fixed composition centroids."
         )
+    if rank_by_stch:
+        if length_bands:
+            raise ValueError("STCH feedback ranking does not use length quotas.")
+        selection = select_candidates(
+            pool,
+            quality_config=quality_config,
+            generation_config=generation_config,
+            preference_count=preference_count,
+            diversity_reference_sequences=diversity_reference_sequences,
+            constraint_config=constraints,
+            composition_cluster_centroids=centroids,
+            feedback_ranking=True,
+            cluster_cap_fraction=cluster_cap_fraction,
+        )
+        sequences, _, records, _, _ = pool.arrays()
+        eligible_sequences = [
+            sequence for sequence, record in zip(sequences, records)
+            if _basic_feasible_mask((record,))[0]
+            and evaluate_sequence(sequence, constraints).feasible
+        ]
+        metrics = {
+            **selection.metrics,
+            "feedback_ranking": "stch",
+            "feedback_length_quotas_enabled": False,
+            "feedback_length_target": {},
+            "feedback_cluster_cap_fraction": cluster_cap_fraction,
+            "feedback_cluster_cap_count": math.ceil(
+                generation_config.target_selected * cluster_cap_fraction
+            ),
+            "feedback_count_after_cap": len(selection.sequences),
+            "feedback_length_distribution": {
+                str(length): sum(len(sequence) == length for sequence in selection.sequences)
+                for length in sorted({len(sequence) for sequence in selection.sequences})
+            },
+            "feedback_eligible_length_distribution": {
+                str(length): sum(len(sequence) == length for sequence in eligible_sequences)
+                for length in sorted({len(sequence) for sequence in eligible_sequences})
+            },
+        }
+        return replace(selection, metrics=metrics)
     targets = _feedback_band_targets(
         generation_config.target_selected,
         bands,
@@ -1436,9 +1523,18 @@ def select_feedback_candidates(
         ),
         "selected_by_preference": selected_by_preference,
         "selected_strict_quality_count": selected_strict_count,
-        "feedback_length_target": target_by_band,
+        "feedback_length_quotas_enabled": bool(length_bands),
+        "feedback_length_distribution": {
+            str(length): sum(len(sequence) == length for sequence in selected_sequences)
+            for length in sorted({len(sequence) for sequence in selected_sequences})
+        },
+        "feedback_eligible_length_distribution": {
+            str(length): sum(len(sequences[index]) == length for index in eligible)
+            for length in sorted({len(sequences[index]) for index in eligible})
+        },
+        "feedback_length_target": target_by_band if length_bands else {},
         "feedback_length_actual": actual_by_band,
-        "feedback_missing_length_bands": missing_by_band,
+        "feedback_missing_length_bands": missing_by_band if length_bands else {},
         "feedback_outside_length_bands_quality_count": int(
             np.count_nonzero(quality & ~within_bands)
         ),
@@ -1448,7 +1544,7 @@ def select_feedback_candidates(
         "feedback_cluster_cap_fraction": cluster_cap_fraction,
         "feedback_cluster_cap_count": cluster_cap_count,
         "feedback_cluster_cap_count_by_length_band": (
-            cluster_cap_count_by_band
+            cluster_cap_count_by_band if length_bands else {}
         ),
         "feedback_cluster_cap_removed_count": removed_by_cluster_cap,
         "feedback_count_after_cap": len(selected_sequences),

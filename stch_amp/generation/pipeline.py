@@ -519,6 +519,33 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     update_config = VAEUpdateConfig(
         **_known_kwargs(VAEUpdateConfig, config.get("vae_update", {}))
     )
+    feedback_constraints = replace(
+        constraints,
+        max_run_length=update_config.feedback_max_run_length,
+        max_length=update_config.feedback_max_length,
+    )
+    if (
+        update_config.fixed_feedback_count is not None
+        and update_config.fixed_feedback_count != generation_config.target_selected
+    ):
+        raise ValueError("fixed_feedback_count must match generation.target_selected.")
+
+    def select_cycle_feedback(
+        pool: CandidatePool, reference_sequences: Sequence[str] = (),
+    ) -> CandidateSelection:
+        return select_feedback_candidates(
+            pool,
+            quality_config=quality_config,
+            generation_config=generation_config,
+            preference_count=len(guidance_config.preference_vectors),
+            length_bands=update_config.feedback_length_bands,
+            diversity_reference_sequences=reference_sequences,
+            constraint_config=feedback_constraints,
+            composition_cluster_centroids=composition_cluster_centroids,
+            cluster_cap_fraction=update_config.feedback_cluster_cap_fraction,
+            rank_by_stch=update_config.feedback_rank_by_stch,
+        )
+
     guidance_config = TchebycheffConfig(
         **_known_kwargs(TchebycheffConfig, config.get("tchebycheff", {}))
     )
@@ -753,10 +780,11 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     composition_cluster_centroids
                 ),
             )
+            feedback_selection = select_cycle_feedback(pool)
             while True:
                 should_generate = _should_generate_more(
                     raw_count,
-                    len(selection.sequences),
+                    len(feedback_selection.sequences),
                     generation_config,
                 )
                 if not should_generate:
@@ -842,6 +870,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                         composition_cluster_centroids
                     ),
                 )
+                feedback_selection = select_cycle_feedback(pool)
                 batch_index += 1
 
             selection = _annotate_selection(
@@ -851,40 +880,14 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 selected_for_vae_update=False,
             )
             feedback_selection = _annotate_selection(
-                select_feedback_candidates(
-                    pool,
-                    quality_config=quality_config,
-                    generation_config=generation_config,
-                    preference_count=len(
-                        guidance_config.preference_vectors
-                    ),
-                    length_bands=update_config.feedback_length_bands,
-                    constraint_config=constraints,
-                    composition_cluster_centroids=(
-                        composition_cluster_centroids
-                    ),
-                    cluster_cap_fraction=(
-                        update_config.feedback_cluster_cap_fraction
-                    ),
-                ),
+                feedback_selection,
                 cycle=cycle,
                 preferences=guidance_config.preference_vectors,
                 selected_for_vae_update=True,
             )
-            historical_selection = select_feedback_candidates(
-                feedback_archive,
-                quality_config=quality_config,
-                generation_config=generation_config,
-                preference_count=len(guidance_config.preference_vectors),
-                length_bands=update_config.feedback_length_bands,
-                diversity_reference_sequences=feedback_selection.sequences,
-                constraint_config=constraints,
-                composition_cluster_centroids=(
-                    composition_cluster_centroids
-                ),
-                cluster_cap_fraction=(
-                    update_config.feedback_cluster_cap_fraction
-                ),
+            historical_selection = select_cycle_feedback(
+                feedback_archive if update_config.fixed_feedback_count is None else CandidatePool(),
+                feedback_selection.sequences,
             )
             historical_source_cycles = sorted(
                 {
@@ -936,8 +939,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 "guidance_devices": guidance_devices,
                 "maximum_proposals": generation_config.max_proposals,
                 "stopped_after_target_reached": bool(
-                    selection.metrics["target_reached"]
+                    feedback_selection.metrics["target_reached"]
                 ),
+                "collection_target": "feedback_candidates",
                 "standards_relaxed": False,
                 "duplicate_fill_used": False,
                 "historical_update_candidates": historical_selection.metrics,

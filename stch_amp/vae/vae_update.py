@@ -33,11 +33,10 @@ class VAEUpdateConfig:
     max_length: int = 40
     feedback_max_length: int = 40
     feedback_cluster_cap_fraction: float = 1.0
-    feedback_length_bands: tuple[tuple[int, int, float], ...] = (
-        (11, 20, 0.60),
-        (21, 30, 0.30),
-        (31, 40, 0.10),
-    )
+    feedback_rank_by_stch: bool = False
+    feedback_max_run_length: int = 3
+    # Empty bands select across the full legal range without length quotas.
+    feedback_length_bands: tuple[tuple[int, int, float], ...] = ()
     beta: float = 0.05
     property_loss_weight: float = 0.10
     learning_rate: float = 3e-5
@@ -46,6 +45,8 @@ class VAEUpdateConfig:
     current_candidate_fraction: float = 0.25
     historical_candidate_fraction: float = 0.25
     no_history_current_candidate_fraction: float = 0.50
+    # When set, use this many distinct current and replay sequences, no history.
+    fixed_feedback_count: int | None = None
     min_training_size: int = 1024
     validation_fraction: float = 0.10
     seed: int = 23
@@ -56,9 +57,16 @@ class VAEUpdateConfig:
     show_progress: bool = True
 
     def __post_init__(self) -> None:
+        if self.fixed_feedback_count is not None and (
+            isinstance(self.fixed_feedback_count, bool)
+            or not isinstance(self.fixed_feedback_count, Integral)
+            or self.fixed_feedback_count < 1
+        ):
+            raise ValueError("fixed_feedback_count must be a positive integer.")
         for name in (
             "max_length",
             "feedback_max_length",
+            "feedback_max_run_length",
             "epochs",
             "batch_size",
             "min_training_size",
@@ -113,9 +121,9 @@ class VAEUpdateConfig:
             normalized_bands.append((minimum, maximum, fraction))
             previous_maximum = maximum
             total_fraction += fraction
-        if not normalized_bands:
-            raise ValueError("At least one feedback length band is required.")
-        if not math.isclose(total_fraction, 1.0, rel_tol=0.0, abs_tol=1e-9):
+        if normalized_bands and not math.isclose(
+            total_fraction, 1.0, rel_tol=0.0, abs_tol=1e-9
+        ):
             raise ValueError("Feedback length-band fractions must sum to one.")
         object.__setattr__(self, "feedback_length_bands", tuple(normalized_bands))
         if self.diagnostic_samples < 1:
@@ -505,6 +513,21 @@ def _training_source_counts(
         raise ValueError("current_unique_count must be positive.")
     if historical_unique_count < 0:
         raise ValueError("historical_unique_count must be non-negative.")
+    if config.fixed_feedback_count is not None:
+        count = config.fixed_feedback_count
+        if current_unique_count != count:
+            raise ValueError(
+                f"Fixed feedback requires exactly {count} distinct current "
+                f"candidates; received {current_unique_count}."
+            )
+        return _TrainingSourceCounts(
+            total=2 * count,
+            current=count,
+            historical_target=0,
+            historical=0,
+            replay=count,
+            history_fallback_applied=False,
+        )
     use_history = bool(
         historical_unique_count > 0
         and config.historical_candidate_fraction > 0.0
@@ -586,8 +609,8 @@ def update_vae(
         source_name="Current candidate",
     )
     historical, historical_preferences = _prepare_candidate_pool(
-        historical_sequences,
-        historical_preference_indices,
+        historical_sequences if config.fixed_feedback_count is None else (),
+        historical_preference_indices if config.fixed_feedback_count is None else None,
         max_length=config.feedback_max_length,
         preference_count=preference_count,
         source_name="Historical candidate",
@@ -635,6 +658,14 @@ def update_vae(
     validation_count = max(1, int(round(total * config.validation_fraction)))
     if len(independent_replay) <= validation_count:
         raise ValueError("The short-peptide replay pool is too small for validation.")
+    if (
+        config.fixed_feedback_count is not None
+        and len(independent_replay) < validation_count + source_counts.replay
+    ):
+        raise ValueError(
+            "Fixed feedback requires enough distinct replay sequences for "
+            "both training and separate validation."
+        )
     order = rng.permutation(len(independent_replay))
     validation_sequences = [
         independent_replay[int(index)] for index in order[:validation_count]
@@ -662,7 +693,7 @@ def update_vae(
         *rng.choice(
             replay_pool,
             size=source_counts.replay,
-            replace=True,
+            replace=config.fixed_feedback_count is None,
         ).tolist(),
     ]
     training_preferences = np.concatenate(
@@ -823,6 +854,10 @@ def update_vae(
             source_counts.historical_target - source_counts.historical
         ),
         "short_peptide_replay_training_examples": source_counts.replay,
+        "unique_replay_sequences_used": len(set(
+            training_sequences[index] for index, preference in enumerate(training_preferences)
+            if preference == -1
+        )),
         "current_candidate_training_fraction": source_counts.current / total,
         "historical_candidate_training_fraction": (
             source_counts.historical / total
