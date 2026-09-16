@@ -22,11 +22,11 @@ data/
 
 核心处理脚本：
 
-- 预训练数据构建：[prepare_data.py](/data/zzt/t233/0-amp_clad/amp_iterative_gen/prepare_data.py)
-- 性质标签整合与划分：[prepare_property_data.py](/data/zzt/t233/0-amp_clad/amp_iterative_gen/prepare_property_data.py)
-- VAE 预训练配置：[pretrain_vae.json](/data/zzt/t233/0-amp_clad/amp_iterative_gen/configs/pretrain_vae.json)
-- 性质 Encoder 预训练配置：[pretrain_properties.json](/data/zzt/t233/0-amp_clad/amp_iterative_gen/configs/pretrain_properties.json)
-- 外周期生成与 VAE 更新配置：[iterative_generation.json](/data/zzt/t233/0-amp_clad/amp_iterative_gen/configs/iterative_generation.json)
+- 预训练数据构建：[prepare_data.py](/data/zzt/t233/0-amp_clad/stch_amp/prepare_data.py)
+- 性质标签整合与划分：[prepare_property_data.py](/data/zzt/t233/0-amp_clad/stch_amp/prepare_property_data.py)
+- VAE 预训练配置：[pretrain_vae.json](/data/zzt/t233/0-amp_clad/stch_amp/configs/pretrain_vae.json)
+- 性质 Encoder 预训练配置：[pretrain_properties.json](/data/zzt/t233/0-amp_clad/stch_amp/configs/pretrain_properties.json)
+- 外周期生成与 VAE 更新配置：[iterative_generation.json](/data/zzt/t233/0-amp_clad/stch_amp/configs/iterative_generation.json)
 
 ## 数据集总表
 
@@ -48,7 +48,7 @@ data/
 VAE 预训练集由本地裁剪 UniRef 序列和固定版本 AMPSphere 序列合并而成：
 
 - `raw/pretraining/uniref-cropped.csv`：本地提供的 UniRef 裁剪序列。当前处理元数据记录其文件哈希，但**没有记录原始 UniRef 发布版本或检索日期**；论文中不得将其描述为某个未经核实的 UniRef release。
-- `raw/pretraining/AMPSphere_v.2021-03.faa.gz`：AMPSphere v2021-03 固定发布版。下载地址与 MD5 固定在 [prepare_data.py](/data/zzt/t233/0-amp_clad/amp_iterative_gen/prepare_data.py) 中。
+- `raw/pretraining/AMPSphere_v.2021-03.faa.gz`：AMPSphere v2021-03 固定发布版。下载地址与 MD5 固定在 [prepare_data.py](/data/zzt/t233/0-amp_clad/stch_amp/prepare_data.py) 中。
 
 构建规则如下：
 
@@ -73,7 +73,7 @@ VAE 预训练集由本地裁剪 UniRef 序列和固定版本 AMPSphere 序列合
 
 ### 上游来源
 
-性质标签通过 [prepare_property_data.py](/data/zzt/t233/0-amp_clad/amp_iterative_gen/prepare_property_data.py) 整合，原始来源为：
+性质标签通过 [prepare_property_data.py](/data/zzt/t233/0-amp_clad/stch_amp/prepare_property_data.py) 整合，原始来源为：
 
 - `raw/properties/qmap/`：固定 revision `cf5ff24fd963f293ff4bc24e5933b411bec1bf33` 的 QMAP Benchmark 2025 文件，包括 `dbaasp.json` 与 5 个 `benchmark_split_*.json`；构建过程对文件 SHA256 进行验证。
 - `raw/properties/current_mic/`：本地 MIC 扩展数据，覆盖 *E. faecium*、*E. coli*、*K. pneumoniae*、*P. aeruginosa*、*S. aureus* 和 *S. epidermidis*。其扩展报告记录了 DRAMP 3.0 与当前 DBAASP 记录的补充情况。
