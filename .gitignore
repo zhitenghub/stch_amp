@@ -28,8 +28,8 @@ Thumbs.db
 !.env.example
 
 # Generated outputs and logs
-# Analysis source code is stored under versions/*/analysis/.
 outputs/
+runs/
 backup/
 logs/
 .cache/
@@ -88,20 +88,14 @@ compare/mic_hc50/cache/
 <redacted-local-path>/*.fasta
 <redacted-local-path>/*.fa
 
-# Versioned analysis: retain scripts/configs, exclude generated and vendor assets
-/versions/*/runs/
-/versions/*/analysis/compare/assets/
-/versions/*/analysis/compare/runs/
-/versions/*/analysis/compare/methods/*/work/
-/versions/*/analysis/**/output/
-/versions/*/analysis/**/figures/
-/versions/*/analysis/**/cache/
-/versions/*/analysis/picture/**/*.png
-/versions/*/analysis/picture/**/*.tif
-/versions/*/analysis/picture/**/*.tiff
-/versions/*/analysis/picture/**/*.pdf
-
-# Screening results: retain the per-step README files
-/versions/*/ec_sa_selection/results_*/**/*
-!/versions/*/ec_sa_selection/results_*/**/
-!/versions/*/ec_sa_selection/results_*/**/README.md
+# Analysis: retain scripts and configuration, exclude generated figures and caches
+/analysis/compare/assets/
+/analysis/compare/runs/
+/analysis/compare/methods/*/work/
+/analysis/**/output/
+/analysis/**/figures/
+/analysis/**/cache/
+/analysis/picture/**/*.png
+/analysis/picture/**/*.tif
+/analysis/picture/**/*.tiff
+/analysis/picture/**/*.pdf
