@@ -1,9 +1,9 @@
 {
   "project_root": "../..",
   "data": {
-    "mic_csv": "data/processed/properties/mic.csv",
-    "hc50_csv": "data/processed/properties/hc50.csv",
-    "split_manifest": "data/splits/qmap_split_0.csv",
+    "mic_csv": "data/property_predictor/labels/mic.csv",
+    "hc50_csv": "data/property_predictor/labels/hc50.csv",
+    "split_manifest": "data/property_predictor/splits/qmap_split_0.csv",
     "species": [
       "Escherichia coli",
       "Staphylococcus aureus",
@@ -28,7 +28,7 @@
   },
   "model": {
     "max_length": 40,
-    "pretrained_encoder_path": "${AMP_OUTPUT_ROOT}/training/property_pretraining/property_encoder.keras",
+    "pretrained_encoder_path": null,
     "mic": {
       "model_dim": 64,
       "num_heads": 4,

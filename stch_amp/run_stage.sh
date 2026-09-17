@@ -7,7 +7,7 @@ REPOSITORY_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 
 usage() {
   printf '%s\n' \
-    "Usage: $0 {data|property-data|vae|property-pretrain|properties|generate} experiment_NN" \
+    "Usage: $0 {data|property-data|vae|properties|generate} experiment_NN" \
     "" \
     "Run one stage after activating the iter environment."
 }
@@ -33,15 +33,6 @@ export AMP_OUTPUT_ROOT="${OUTPUT_ROOT}"
 
 case "$1" in
   data)
-    MODULE_NAME="stch_amp.prepare_data"
-    MODULE_ARGS=(
-      build
-      --uniref "${PROJECT_DIR}/data/raw/pretraining/uniref-cropped.csv"
-      --ampsphere "${PROJECT_DIR}/data/raw/pretraining/AMPSphere_v.2021-03.faa.gz"
-      --output-dir "${PROJECT_DIR}/data/processed/pretraining"
-      --min-length 1
-      --max-length 40
-    )
     STAGE_OUTPUT=""
     ;;
   property-data)
@@ -55,12 +46,6 @@ case "$1" in
     CONFIG_PATH="${SCRIPT_DIR}/configs/pretrain_vae.json"
     MODULE_ARGS=(--config "${CONFIG_PATH}")
     STAGE_OUTPUT="${OUTPUT_ROOT}/training/vae"
-    ;;
-  property-pretrain)
-    MODULE_NAME="stch_amp.predictors.pretrain_encoder"
-    CONFIG_PATH="${SCRIPT_DIR}/configs/pretrain_properties.json"
-    MODULE_ARGS=(--config "${CONFIG_PATH}")
-    STAGE_OUTPUT="${OUTPUT_ROOT}/training/property_pretraining"
     ;;
   properties)
     MODULE_NAME="stch_amp.train_properties"
@@ -103,58 +88,32 @@ if [[ -n "${CONFIG_PATH:-}" ]] && [[ ! -f "${CONFIG_PATH}" ]]; then
 fi
 
 if [[ "$1" == "data" ]]; then
-  prepared_count=0
-  for path in \
-    "${PROJECT_DIR}/data/processed/pretraining/ampsphere_short.csv" \
-    "${PROJECT_DIR}/data/processed/pretraining/short_peptides.csv" \
-    "${PROJECT_DIR}/data/processed/pretraining/short_peptides.json"; do
-    if [[ -f "${path}" ]]; then
-      prepared_count=$((prepared_count + 1))
-    fi
-  done
-  if ((prepared_count == 3)); then
-    if ! python -c \
-      'import json,sys; p=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if p.get("filters", {}).get("maximum_length") == 40 else 1)' \
-      "${PROJECT_DIR}/data/processed/pretraining/short_peptides.json"; then
-      printf '%s\n' \
-        'Prepared peptide data does not use the required 1-40 aa domain.' \
-        'Move the three derived files to backup, then rerun the data stage.' >&2
-      exit 1
-    fi
-    printf 'Prepared short-peptide data already exists: %s\n' \
-      "${PROJECT_DIR}/data/processed/pretraining"
-    exit 0
-  fi
-  if ((prepared_count != 0)); then
-    printf '%s\n' \
-      'Short-peptide preparation is incomplete; do not overwrite partial data.' >&2
-    exit 1
-  fi
   for source in \
-    "${PROJECT_DIR}/data/raw/pretraining/uniref-cropped.csv" \
-    "${PROJECT_DIR}/data/raw/pretraining/AMPSphere_v.2021-03.faa.gz"; do
+    "${PROJECT_DIR}/data/pretraining/uniref-cropped.csv"; do
     if [[ ! -f "${source}" ]]; then
-      printf 'Required data-preparation input is missing: %s\n' "${source}" >&2
+      printf 'Required training input is missing: %s\n' "${source}" >&2
       exit 1
     fi
   done
+  printf 'UniRef pretraining and replay input verified.\n'
+  exit 0
 elif [[ "$1" == "property-data" ]]; then
   property_count=0
   for path in \
-    "${PROJECT_DIR}/data/processed/properties/mic.csv" \
-    "${PROJECT_DIR}/data/processed/properties/hc50.csv" \
-    "${PROJECT_DIR}/data/reports/property_data.json" \
-    "${PROJECT_DIR}/data/reports/label_conflicts.csv" \
-    "${PROJECT_DIR}/data/splits/qmap_split_0.csv" \
-    "${PROJECT_DIR}/data/splits/qmap_split_1.csv" \
-    "${PROJECT_DIR}/data/splits/qmap_split_2.csv" \
-    "${PROJECT_DIR}/data/splits/qmap_split_3.csv" \
-    "${PROJECT_DIR}/data/splits/qmap_split_4.csv"; do
+    "${PROJECT_DIR}/data/property_predictor/labels/mic.csv" \
+    "${PROJECT_DIR}/data/property_predictor/labels/hc50.csv" \
+    "${PROJECT_DIR}/data/property_predictor/reports/property_data.json" \
+    "${PROJECT_DIR}/data/property_predictor/reports/label_conflicts.csv" \
+    "${PROJECT_DIR}/data/property_predictor/splits/qmap_split_0.csv" \
+    "${PROJECT_DIR}/data/property_predictor/splits/qmap_split_1.csv" \
+    "${PROJECT_DIR}/data/property_predictor/splits/qmap_split_2.csv" \
+    "${PROJECT_DIR}/data/property_predictor/splits/qmap_split_3.csv" \
+    "${PROJECT_DIR}/data/property_predictor/splits/qmap_split_4.csv"; do
     [[ -f "${path}" ]] && property_count=$((property_count + 1))
   done
   if ((property_count == 9)); then
     printf 'Prepared property data already exists: %s\n' \
-      "${PROJECT_DIR}/data/processed/properties"
+      "${PROJECT_DIR}/data/property_predictor/labels"
     exit 0
   fi
   if ((property_count != 0)); then
@@ -175,12 +134,12 @@ cd "${REPOSITORY_DIR}"
 if [[ "$1" == "property-data" ]]; then
   qmap_count=0
   for path in \
-    "${PROJECT_DIR}/data/raw/properties/qmap/dbaasp.json" \
-    "${PROJECT_DIR}/data/raw/properties/qmap/benchmark_split_0.json" \
-    "${PROJECT_DIR}/data/raw/properties/qmap/benchmark_split_1.json" \
-    "${PROJECT_DIR}/data/raw/properties/qmap/benchmark_split_2.json" \
-    "${PROJECT_DIR}/data/raw/properties/qmap/benchmark_split_3.json" \
-    "${PROJECT_DIR}/data/raw/properties/qmap/benchmark_split_4.json"; do
+    "${PROJECT_DIR}/data/property_predictor/qmap/dbaasp.json" \
+    "${PROJECT_DIR}/data/property_predictor/qmap/benchmark_split_0.json" \
+    "${PROJECT_DIR}/data/property_predictor/qmap/benchmark_split_1.json" \
+    "${PROJECT_DIR}/data/property_predictor/qmap/benchmark_split_2.json" \
+    "${PROJECT_DIR}/data/property_predictor/qmap/benchmark_split_3.json" \
+    "${PROJECT_DIR}/data/property_predictor/qmap/benchmark_split_4.json"; do
     [[ -f "${path}" ]] && qmap_count=$((qmap_count + 1))
   done
   if ((qmap_count == 0)); then

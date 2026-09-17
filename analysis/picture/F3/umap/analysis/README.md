@@ -6,7 +6,7 @@
 
 输入包括：
 
-- `data/raw/properties/qmap/dbaasp.json` 中的 DBAASP 已知肽序列；该文件是项目固定的
+- `data/property_predictor/qmap/dbaasp.json` 中的 DBAASP 已知肽序列；该文件是项目固定的
   QMAP/DBAASP 快照（revision `cf5ff24fd963f293ff4bc24e5933b411bec1bf33`），
   不是联网实时更新的 DBAASP 全库；
 - `outputs/<experiment>/generation/final_candidates.csv`中按`tchebycheff_score`

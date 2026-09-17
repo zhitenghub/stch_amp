@@ -1433,7 +1433,7 @@ def plot_three_group_panels(*, overwrite: bool = False, separate_only: bool = Fa
     if values.groupby("source").size().to_dict() != {"OurMethod": 14670, "real-AMP": 14670}:
         raise ValueError("Unexpected saved matched cohort sizes.")
     sequences, _ = load_dbaasp_sequences(
-        root / "data/raw/properties/qmap/dbaasp.json", sequence_field="sequence",
+        root / "data/property_predictor/qmap/dbaasp.json", sequence_field="sequence",
         minimum_length=11, maximum_length=40,
     )
     reference = values.loc[values.source == "real-AMP"]

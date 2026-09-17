@@ -1,3 +1,5 @@
+> 当前配置：性质预测器不再进行 AMPSphere 无监督预训练，MIC／HC50 从随机初始化直接进行监督训练；生成器回放已切换为 UniRef 原始 CSV（按标准氨基酸、1–40 aa 筛选）。旧 AMPSphere CSV 和预训练配置已归档到 `backup/ampsphere_property_pretraining_20260917/`。下文涉及旧来源的描述仅供历史参考。
+
 # STCH-AMP
 
 本项目以 Transformer-VAE 生成短抗菌肽，并通过 MIC 与 HC50 的平滑 Tchebycheff（STCH）目标在潜空间中定向优化。根目录即为原 `baseline` 方案；历史的 APEX 代码和生成后筛选流程已移入 `backup/`，不再作为当前入口。
@@ -41,14 +43,14 @@ bash run_generation.sh --check
 
 ```bash
 conda activate iter
-CUDA_VISIBLE_DEVICES=0 bash run_generation.sh experiment_17
+CUDA_VISIBLE_DEVICES=0 bash run_generation.sh experiment_01
 ```
 
 不训练、仅查看将运行的阶段：
 
 ```bash
 conda activate iter
-bash stch_amp/run.sh --experiment experiment_17 --dry-run
+bash stch_amp/run.sh --experiment experiment_01 --dry-run
 ```
 
 去掉 `--dry-run` 会实际训练与生成。已有实验目录不会被覆盖。
@@ -56,3 +58,7 @@ bash stch_amp/run.sh --experiment experiment_17 --dry-run
 当前反馈微调设置 `vae_update.fixed_feedback_count=1000`：每轮使用恰好 1,000 条不同的当前生成候选和 1,000 条不放回抽取的回放序列，不加入历史候选。回放仍来自 AMPSphere 池，排除与当前候选重叠的序列；另外留出 200 条验证序列，不占用 2,000 条训练名额。候选不足或回放不足时明确报错，不重复凑数。固定数量模式优先于比例与最小训练量设置；未设置时保留旧比例模式。
 
 当前每批生成 256 条，按五组偏好的 STCH 分数组内排序，优先各选 200 条，缺额从其他组补充；实际反馈候选达到 1,000 条后停止生成，不再要求至少生成 4,096 条。反馈不使用 MIC、HC50、不确定性或 OOD 的硬阈值，稳健目标中的惩罚保留。生成候选、反馈和最终产物统一要求同一氨基酸连续重复不超过 3 个，达到 4 个及以上即淘汰，性质判定不变；15–30 aa 不作硬筛选，也尚未加入长度软惩罚。组成簇上限在选取过程中执行，超限后继续向后选；20,000 条生成预算耗尽仍不足时，不通过重复或放宽条件凑数。
+
+生成器 VAE 当前仅使用 `data/pretraining/uniref-cropped.csv` 预训练，训练加载时筛选 1–40 aa、20 种标准氨基酸并精确去重，共 3,542,649 条序列。旧 `short_peptides.csv` 混合数据保留供历史追溯，不再作为生成器预训练输入。性质编码器预训练及迭代回放仍使用 `ampsphere_short.csv`。更换数据后需重新预训练生成器，历史权重不会自动更新。
+
+旧混合预训练数据、构建代码及切换前入口快照归档于 `backup/pretraining_uniref_ampsphere_20260917/`。当前 data 阶段仅校验已有 UniRef 输入和 AMPSphere 编码器／回放数据，不再构建混合预训练库。

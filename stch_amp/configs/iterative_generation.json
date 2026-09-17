@@ -20,7 +20,7 @@
   "vae": {
     "encoder_path": "${AMP_OUTPUT_ROOT}/training/vae/encoder.keras",
     "decoder_path": "${AMP_OUTPUT_ROOT}/training/vae/decoder.keras",
-    "replay_csv": "data/processed/pretraining/ampsphere_short.csv",
+    "replay_csv": "data/pretraining/uniref-cropped.csv",
     "sequence_column": "sequence",
     "latent_dim": 64,
     "temperature": 0.85,
@@ -79,7 +79,7 @@
     "composition_signature_size": 2,
     "composition_pool_factor": 4,
     "composition_cluster_count": 8,
-    "composition_reference_path": "data/raw/properties/qmap/dbaasp.json",
+    "composition_reference_path": "data/property_predictor/qmap/dbaasp.json",
     "seed": 2025
   },
   "candidate_selection": {
