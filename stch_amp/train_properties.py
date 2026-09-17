@@ -18,6 +18,7 @@ from tensorflow import keras
 from .config_io import load_config, resolve_path
 from .predictors.property_model import (
     DEFAULT_SPECIES,
+    SoftPhysicochemicalFeatures,
     build_hc50_audit_model,
     build_hc50_model,
     build_mic_audit_model,
@@ -620,6 +621,33 @@ def _prepare_mic_splits(
     return splits
 
 
+def _mic_physicochemical_statistics(
+    training_rows: pd.DataFrame, *, max_length: int,
+) -> dict[str, object]:
+    """Fit descriptor statistics on unique training peptides only."""
+    sequences = tuple(training_rows["Sequence"].drop_duplicates())
+    if not sequences:
+        raise ValueError("MIC descriptor normalization requires training sequences.")
+    probabilities, lengths = one_hot_inputs(sequences, max_length)
+    values = np.asarray(
+        SoftPhysicochemicalFeatures(max_length)((probabilities, lengths)),
+        dtype=np.float64,
+    )
+    return {
+        "fit_split": "unique training sequences only",
+        "sequence_count": len(sequences),
+        "mean": values.mean(axis=0).tolist(),
+        "variance": np.maximum(values.var(axis=0), 1e-6).tolist(),
+        "variance_floor": 1e-6,
+        "feature_order": [
+            *list("ACDEFGHIKLMNPQRSTVWY"),
+            "mean_hydrophobicity", "approximate_net_charge",
+            "hydrophobic_fraction", "aromatic_fraction", "positive_fraction",
+            "hydrophobic_moment_100_degrees", "normalized_length",
+        ],
+    }
+
+
 def _prepare_hc50_splits(
     rows: pd.DataFrame,
     *,
@@ -638,6 +666,38 @@ def _prepare_hc50_splits(
         ) / scale
     splits["train"].attrs["normalization"] = (mean, scale)
     return splits
+
+
+def _select_hc50_source_targets(
+    rows: pd.DataFrame,
+    *,
+    benchmark_manifest: pd.DataFrame,
+) -> pd.DataFrame:
+    """Use HemoPI2 outside QMAP test roles and QMAP labels within them."""
+    assigned = rows.merge(
+        benchmark_manifest.loc[:, ["Sequence", "Role"]],
+        on="Sequence",
+        how="left",
+        validate="one_to_one",
+    )
+    if bool(assigned["Role"].isna().any()):
+        raise ValueError("QMAP split manifest is missing HC50 sequences.")
+    if "QMAP_HC50_uM" not in assigned:
+        raise ValueError(
+            "HC50 data must retain QMAP_HC50_uM for source-aware selection."
+        )
+    qmap_available = assigned["QMAP_HC50_uM"].notna()
+    use_qmap = (assigned["Role"] == "test") & qmap_available
+    assigned.loc[use_qmap, "HC50_uM"] = assigned.loc[
+        use_qmap, "QMAP_HC50_uM"
+    ]
+    assigned.loc[use_qmap, "Source"] = "QMAP"
+    assigned["SelectedSource"] = np.where(use_qmap, "QMAP", assigned["Source"])
+    assigned = assigned.drop(columns="Role")
+    assigned["Log10HC50_uM"] = np.log10(
+        assigned["HC50_uM"].to_numpy(dtype=np.float64)
+    )
+    return assigned
 
 
 def _benchmark_aware_splits(
@@ -1092,6 +1152,13 @@ def main() -> None:
         split_config=split_config["mic"],
     )
     mic_means, mic_scales = mic_splits["train"].attrs["normalization"]
+    mic_descriptor_statistics = _mic_physicochemical_statistics(
+        mic_splits["train"], max_length=max_length,
+    )
+    mic_descriptor_arguments = {
+        "physicochemical_mean": mic_descriptor_statistics["mean"],
+        "physicochemical_variance": mic_descriptor_statistics["variance"],
+    }
     mic_species_weights = mic_splits["train"].attrs["species_weights"]
     species_to_index = {name: index for index, name in enumerate(species)}
     mic_seeds = tuple(
@@ -1119,6 +1186,7 @@ def main() -> None:
             species_count=len(species),
             pretrained_encoder=property_encoder,
             **model_config["mic"],
+            **mic_descriptor_arguments,
         )
         member_train_rows = (
             _bootstrap_similarity_groups(
@@ -1181,6 +1249,7 @@ def main() -> None:
     )
     mic_benchmark = dict(mic_splits["train"].attrs.get("benchmark", {}))
     mic_metadata = {
+        "physicochemical_features": mic_descriptor_statistics,
         "model_type": (
             "species_conditioned_differentiable_transformer_ensemble"
         ),
@@ -1278,6 +1347,10 @@ def main() -> None:
     )
     hc50_excluded_over_max_length = int(
         hc50_rows.attrs.get("excluded_over_max_length", 0)
+    )
+    hc50_rows = _select_hc50_source_targets(
+        hc50_rows,
+        benchmark_manifest=benchmark_manifest,
     )
     hc50_splits = _prepare_hc50_splits(
         hc50_rows,
@@ -1402,6 +1475,10 @@ def main() -> None:
             "source_csv": str(resolve_path(base_dir, data_config["hc50_csv"])),
             "rows": int(len(hc50_rows)),
             "excluded_over_max_length": hc50_excluded_over_max_length,
+            "source_selection": (
+                "HemoPI2 outside QMAP test roles; QMAP for test rows when "
+                "QMAP_HC50_uM is available"
+            ),
         },
         "split": {
             "method": (
@@ -1415,7 +1492,7 @@ def main() -> None:
             "rows": {
                 name: int(len(frame)) for name, frame in hc50_splits.items()
             },
-            "test": "QMAP fixed benchmark split",
+            "test": "QMAP fixed benchmark split with QMAP HC50 labels when available",
         },
         "training": {
             "epochs_requested": int(training_config["epochs"]),

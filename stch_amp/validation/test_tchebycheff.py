@@ -100,7 +100,7 @@ def test_latent_guidance_updates_z_with_bounded_displacement():
             return tf.stack([score, score], axis=1)
 
     config = TchebycheffConfig(
-        steps=3,
+        steps=3, min_steps=3,
         learning_rate=0.05,
         max_rms_displacement=0.2,
         decoder_temperature=1.0,
@@ -130,3 +130,106 @@ def test_latent_guidance_rejects_invalid_gradient_scale():
             TchebycheffConfig(show_progress=False),
             gradient_scale=0.0,
         )
+
+
+@pytest.mark.parametrize(
+    "flat,minimum,maximum,expected_steps",
+    [(True, 10, 50, 10), (False, 10, 12, 12)],
+)
+def test_adaptive_steps_and_best_state(
+    monkeypatch, flat, minimum, maximum, expected_steps,
+):
+    import tensorflow as tf
+    import stch_amp.vae.tchebycheff as module
+
+    def loss_from_latents(logits, lengths, predictor, preferences, config):
+        del lengths, predictor, preferences, config
+        per_row = tf.reduce_sum(tf.square(logits - 2.0), axis=1)
+        if flat:
+            per_row = per_row * 0.0 + 1.0
+        return tf.reduce_mean(per_row), tf.stack([per_row, per_row], axis=1)
+
+    monkeypatch.setattr(module, "property_loss_from_logits", loss_from_latents)
+    result = optimize_latents(
+        lambda z, training=False: z,
+        object(),
+        np.zeros((2, 2), dtype=np.float32),
+        np.ones(2, dtype=np.int32),
+        TchebycheffConfig(
+            steps=maximum, min_steps=minimum, patience=5,
+            distance_weight=0.0, max_rms_displacement=10.0,
+            show_progress=False,
+        ),
+    )
+    assert result.actual_steps == expected_steps
+    assert len(result.history) == expected_steps
+    assert result.stop_reason == ("converged" if flat else "max_steps")
+    expected_loss = 1.0 if flat else np.square(result.latents - 2.0).sum(axis=1).mean()
+    assert result.best_loss == pytest.approx(expected_loss)
+    assert result.best_loss <= result.initial_loss
+    assert result.best_step == (0 if flat else expected_steps)
+
+
+def test_rollback_preserves_small_improvements_and_final_step(monkeypatch):
+    import tensorflow as tf
+    import stch_amp.vae.tchebycheff as module
+
+    def quadratic(logits, lengths, predictor, preferences, config):
+        del lengths, predictor, preferences, config
+        values = tf.reduce_sum(tf.square(logits - 0.1), axis=1)
+        return tf.reduce_mean(values), tf.stack([values, values], axis=1)
+
+    monkeypatch.setattr(module, "property_loss_from_logits", quadratic)
+    result = optimize_latents(
+        lambda z, training=False: z, object(),
+        np.zeros((1, 1), dtype=np.float32), np.ones(1, dtype=np.int32),
+        TchebycheffConfig(
+            steps=10, min_steps=10, learning_rate=0.1,
+            distance_weight=0.0, max_rms_displacement=1.0,
+            show_progress=False,
+        ),
+    )
+    losses = [result.initial_loss, *(row.loss for row in result.history)]
+    assert result.best_loss == min(losses)
+    assert result.best_step == int(np.argmin(losses))
+    assert result.best_loss == pytest.approx(float(np.square(result.latents - 0.1).mean()))
+    assert result.best_loss < result.final_loss
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"steps": 0}, {"min_steps": 51}, {"patience": 0},
+    {"min_relative_improvement": float("nan")},
+])
+def test_adaptive_configuration_rejects_invalid_values(kwargs):
+    with pytest.raises(ValueError):
+        TchebycheffConfig(**kwargs)
+
+
+@pytest.mark.parametrize("failure", ["gradient", "loss"])
+def test_numerical_failure_returns_original_latents(monkeypatch, failure):
+    import tensorflow as tf
+    import stch_amp.vae.tchebycheff as module
+
+    calls = 0
+
+    def unstable_loss(logits, lengths, predictor, preferences, config):
+        nonlocal calls
+        del lengths, predictor, preferences, config
+        calls += 1
+        value = tf.reduce_mean(tf.square(logits - 1.0))
+        if failure == "loss" and calls == 3:
+            value = value * float("nan")
+        elif failure == "gradient" and calls == 4:
+            value = tf.sqrt(tf.reduce_sum(tf.square(logits - tf.stop_gradient(logits))))
+        return value, tf.ones((1, 2)) * value
+
+    monkeypatch.setattr(module, "property_loss_from_logits", unstable_loss)
+    initial = np.zeros((1, 2), dtype=np.float32)
+    result = optimize_latents(
+        lambda z, training=False: z, object(), initial,
+        np.ones(1, dtype=np.int32), TchebycheffConfig(show_progress=False),
+    )
+    assert not result.applied
+    assert result.reason in ("nonfinite_loss", "nonfinite_or_missing_gradient")
+    np.testing.assert_array_equal(result.latents, initial)
+    assert result.max_rms_displacement == 0.0

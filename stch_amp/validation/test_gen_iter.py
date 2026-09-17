@@ -211,7 +211,7 @@ def test_directional_generation_optimizes_each_latent_batch(monkeypatch):
         "decoder.keras",
         property_predictor=object(),
         tchebycheff_config=TchebycheffConfig(
-            steps=1,
+            steps=1, min_steps=1,
             show_progress=False,
         ),
         latent_dim=4,

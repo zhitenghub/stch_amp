@@ -163,8 +163,10 @@ def test_build_uses_only_qmap_mic_and_creates_split_manifests(tmp_path):
 
     hc50_rows = _read_csv(output_dir / "hc50.csv")
     hc50_by_sequence = {row["Sequence"]: row for row in hc50_rows}
-    assert float(hc50_by_sequence["AAAAA"]["HC50_uM"]) == pytest.approx(150.0)
-    assert hc50_by_sequence["AAAAA"]["Source"] == "QMAP"
+    assert float(hc50_by_sequence["AAAAA"]["HC50_uM"]) == pytest.approx(10.0)
+    assert hc50_by_sequence["AAAAA"]["Source"] == "HemoPI2"
+    assert float(hc50_by_sequence["AAAAA"]["QMAP_HC50_uM"]) == pytest.approx(150.0)
+    assert float(hc50_by_sequence["AAAAA"]["HemoPI2_HC50_uM"]) == pytest.approx(10.0)
     assert float(hc50_by_sequence["KKKKK"]["HC50_uM"]) == pytest.approx(50.0)
     assert float(hc50_by_sequence["LLLLL"]["HC50_uM"]) == pytest.approx(200.0)
     assert len(hc50_by_sequence) == len(hc50_rows)

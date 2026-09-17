@@ -9,9 +9,9 @@
     "show_progress": true
   },
   "stopping": {
-    "min_cycles": 3,
-    "max_cycles": 20,
-    "patience": 3,
+    "min_cycles": 11,
+    "max_cycles": 41,
+    "patience": 5,
     "monitor_sample_count": 1024,
     "monitor_seed": 31,
     "min_tchebycheff_loss_decrease": 0.002,
@@ -93,7 +93,10 @@
   },
   "tchebycheff": {
     "enabled": true,
-    "steps": 20,
+    "steps": 50,
+    "min_steps": 10,
+    "patience": 5,
+    "min_relative_improvement": 0.001,
     "learning_rate": 0.03,
     "smooth_temperature": 0.1,
     "preference_vectors": [

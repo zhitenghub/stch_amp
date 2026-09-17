@@ -446,7 +446,7 @@ def test_vae_update_uses_current_history_and_replay(tmp_path):
             show_progress=False,
         ),
         guidance_config=TchebycheffConfig(
-            steps=1,
+            steps=1, min_steps=1,
             show_progress=False,
         ),
     )
@@ -555,7 +555,7 @@ def test_fixed_feedback_uses_equal_distinct_sources_without_history(tmp_path):
             show_progress=False,
         ),
         guidance_config=TchebycheffConfig(
-            steps=1,
+            steps=1, min_steps=1,
             show_progress=False,
         ),
     )

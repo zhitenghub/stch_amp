@@ -53,6 +53,12 @@ class GuidanceShardSummary:
     final_mean_objectives: tuple[float, float]
     mean_rms_displacement: float
     max_rms_displacement: float
+    actual_steps: int
+    best_step: int
+    stop_reason: str | None
+    initial_loss: float | None
+    final_loss: float | None
+    best_loss: float | None
 
 
 @dataclass(frozen=True)
@@ -180,6 +186,12 @@ def _merge_results(
             final_mean_objectives=result.final_mean_objectives,
             mean_rms_displacement=result.mean_rms_displacement,
             max_rms_displacement=result.max_rms_displacement,
+            actual_steps=result.actual_steps,
+            best_step=result.best_step,
+            stop_reason=result.stop_reason,
+            initial_loss=result.initial_loss,
+            final_loss=result.final_loss,
+            best_loss=result.best_loss,
         )
         for shard, worker, result in ordered
     )
@@ -246,6 +258,8 @@ def _merge_results(
         float(mean_displacement),
         float(max_displacement),
         (),
+        actual_steps=max(result.actual_steps for _, result in weighted_results),
+        stop_reason="see_shards",
     )
     return ShardedGuidanceResult(
         guidance,

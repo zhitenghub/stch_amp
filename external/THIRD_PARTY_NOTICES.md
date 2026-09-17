@@ -71,8 +71,9 @@ are produced with the pinned `Rostlab/prot_t5_xl_half_uniref50-enc` encoder.
 The property-data command downloads a fixed QMAP dataset revision and uses
 `qmap-benchmark==0.1.1` to construct homology-aware development and test roles.
 MIC labels are built only from the fixed QMAP/DBAASP revision. QMAP and HemoPI2
-labels are combined only for the HC50 task; any exact-sequence disagreements
-are retained in a separate audit report.
+labels are combined only for the HC50 task. For overlapping sequences, HemoPI2
+is used in development while a QMAP fixed-test sequence uses its QMAP HC50
+label when available; disagreements remain in a separate audit report.
 
 - Dataset: <https://huggingface.co/datasets/anthol42/qmap_benchmark_2025>
 - Pinned revision: `cf5ff24fd963f293ff4bc24e5933b411bec1bf33`

@@ -97,7 +97,7 @@ def test_sharded_guidance_merges_by_input_order(monkeypatch):
         _workers(2),
         latents,
         np.full(8, 12, dtype=np.int32),
-        TchebycheffConfig(steps=1, show_progress=False),
+        TchebycheffConfig(steps=1, min_steps=1, show_progress=False),
         guidance_batch_size=2,
         preference_offset=10,
     )
@@ -130,7 +130,7 @@ def test_worker_count_does_not_change_logical_shards(monkeypatch):
     monkeypatch.setattr(parallel, "optimize_latents", fake_optimize)
     latents = np.arange(24, dtype=np.float32).reshape(12, 2)
     lengths = np.full(12, 15, dtype=np.int32)
-    config = TchebycheffConfig(steps=1, show_progress=False)
+    config = TchebycheffConfig(steps=1, min_steps=1, show_progress=False)
 
     single = optimize_latents_sharded(
         _workers(1),
@@ -180,7 +180,7 @@ def test_not_applied_shard_rolls_back_the_whole_batch(monkeypatch):
         _workers(2),
         latents,
         np.full(6, 12, dtype=np.int32),
-        TchebycheffConfig(steps=1, show_progress=False),
+        TchebycheffConfig(steps=1, min_steps=1, show_progress=False),
         guidance_batch_size=2,
     )
 
@@ -214,6 +214,6 @@ def test_worker_exception_identifies_shard_and_device(monkeypatch):
             _workers(2),
             latents,
             np.full(6, 12, dtype=np.int32),
-            TchebycheffConfig(steps=1, show_progress=False),
+            TchebycheffConfig(steps=1, min_steps=1, show_progress=False),
             guidance_batch_size=2,
         )
