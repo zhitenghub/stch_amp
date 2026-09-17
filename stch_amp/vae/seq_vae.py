@@ -246,6 +246,12 @@ class SequenceVAE(keras.Model):
         )
         self.kl_loss_tracker = keras.metrics.Mean(name="kl_loss")
 
+    def call(self, tokens: tf.Tensor, training: bool = False) -> tf.Tensor:
+        """Build and evaluate reconstruction logits, including under distribution."""
+
+        z_mean, _, z = self.encoder(tokens, training=training)
+        return self.decoder(z if training else z_mean, training=training)
+
     @property
     def metrics(self) -> list[keras.metrics.Metric]:
         return [
@@ -276,15 +282,26 @@ class SequenceVAE(keras.Model):
                 data,
                 training=True,
             )
-        gradients = tape.gradient(total_loss, self.trainable_weights)
+            local_count = tf.cast(tf.shape(data)[0], tf.float32)
+            replica = tf.distribute.get_replica_context()
+            global_count = (
+                replica.all_reduce("sum", local_count)
+                if replica is not None else local_count
+            )
+            gradient_loss = total_loss * tf.math.divide_no_nan(
+                local_count, global_count,
+            )
+        gradients = tape.gradient(gradient_loss, self.trainable_weights)
         self.optimizer.apply_gradients(
             (gradient, weight)
             for gradient, weight in zip(gradients, self.trainable_weights)
             if gradient is not None
         )
-        self.total_loss_tracker.update_state(total_loss)
-        self.reconstruction_loss_tracker.update_state(reconstruction_loss)
-        self.kl_loss_tracker.update_state(kl_loss)
+        self.total_loss_tracker.update_state(total_loss, sample_weight=local_count)
+        self.reconstruction_loss_tracker.update_state(
+            reconstruction_loss, sample_weight=local_count,
+        )
+        self.kl_loss_tracker.update_state(kl_loss, sample_weight=local_count)
         return {metric.name: metric.result() for metric in self.metrics}
 
     def test_step(self, data: tf.Tensor) -> dict[str, tf.Tensor]:
@@ -294,9 +311,12 @@ class SequenceVAE(keras.Model):
             data,
             training=False,
         )
-        self.total_loss_tracker.update_state(total_loss)
-        self.reconstruction_loss_tracker.update_state(reconstruction_loss)
-        self.kl_loss_tracker.update_state(kl_loss)
+        count = tf.cast(tf.shape(data)[0], tf.float32)
+        self.total_loss_tracker.update_state(total_loss, sample_weight=count)
+        self.reconstruction_loss_tracker.update_state(
+            reconstruction_loss, sample_weight=count,
+        )
+        self.kl_loss_tracker.update_state(kl_loss, sample_weight=count)
         return {metric.name: metric.result() for metric in self.metrics}
 
 
@@ -330,17 +350,19 @@ def masked_sparse_ce(tokens: tf.Tensor, logits: tf.Tensor) -> tf.Tensor:
         0.5 * (residue_loss + terminal_loss),
         residue_loss,
     )
-    return tf.reduce_mean(per_sequence)
+    return tf.math.divide_no_nan(
+        tf.reduce_sum(per_sequence), tf.cast(tf.shape(tokens)[0], tf.float32),
+    )
 
 
 def kl_divergence(z_mean: tf.Tensor, z_log_var: tf.Tensor) -> tf.Tensor:
     """Mean KL divergence between q(z|x) and the N(0, I) prior."""
 
-    return -0.5 * tf.reduce_mean(
-        tf.reduce_sum(
-            1.0 + z_log_var - tf.square(z_mean) - tf.exp(z_log_var),
-            axis=1,
-        )
+    per_sequence = -0.5 * tf.reduce_sum(
+        1.0 + z_log_var - tf.square(z_mean) - tf.exp(z_log_var), axis=1,
+    )
+    return tf.math.divide_no_nan(
+        tf.reduce_sum(per_sequence), tf.cast(tf.shape(z_mean)[0], tf.float32),
     )
 
 

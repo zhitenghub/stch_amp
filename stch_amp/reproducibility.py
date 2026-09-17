@@ -56,4 +56,19 @@ def set_global_determinism(seed: int, tensorflow_module: Any) -> None:
     enable_determinism()
 
 
-__all__ = ["configure_visible_gpus", "set_global_determinism"]
+def training_strategy(tensorflow_module: Any) -> Any:
+    """Use all visible GPUs while retaining global batch-size semantics."""
+
+    devices = tuple(
+        device.name for device in tensorflow_module.config.list_logical_devices("GPU")
+    )
+    strategy = (
+        tensorflow_module.distribute.MirroredStrategy(devices=devices)
+        if len(devices) > 1
+        else tensorflow_module.distribute.get_strategy()
+    )
+    print(f"Training devices: {devices or ('/CPU:0',)}; replicas={strategy.num_replicas_in_sync}")
+    return strategy
+
+
+__all__ = ["configure_visible_gpus", "set_global_determinism", "training_strategy"]

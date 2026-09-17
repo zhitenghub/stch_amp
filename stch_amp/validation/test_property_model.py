@@ -724,3 +724,39 @@ def test_scalar_regressor_training_runs():
     assert all(np.isfinite(row["val_loss"]) for row in history)
     assert all(np.isfinite(row["consistency_loss"]) for row in history)
     assert all(np.isfinite(row["val_consistency_loss"]) for row in history)
+
+
+def test_parallel_property_failure_stops_other_workers(tmp_path, monkeypatch):
+    import stch_amp.train_properties as training
+
+    processes = []
+
+    class Process:
+        def __init__(self, command, *, env, stdout, stderr):
+            self.device = env["CUDA_VISIBLE_DEVICES"]
+            self.command = command
+            self.result = 1 if not processes else None
+            self.terminated = False
+            self.waited = False
+            processes.append(self)
+
+        def poll(self):
+            return self.result
+
+        def terminate(self):
+            self.terminated = True
+            self.result = -15
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return self.result
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setattr(training.subprocess, "Popen", Process)
+    config = {"training": {"seed": 1, "mic_ensemble_seeds": [1, 2, 3],
+                           "hc50_ensemble_seeds": [4, 5, 6], "output_dir": str(tmp_path)}}
+    with pytest.raises(RuntimeError, match="exited 1"):
+        training._run_member_jobs(str(tmp_path / "config.json"), config, tmp_path)
+    assert [process.device for process in processes] == ["0", "1", "2", "3"]
+    assert all(process.terminated for process in processes[1:])
+    assert all(process.waited for process in processes)

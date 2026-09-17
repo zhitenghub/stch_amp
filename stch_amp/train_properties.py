@@ -6,6 +6,11 @@ import argparse
 import csv
 import json
 import math
+import os
+import subprocess
+import sys
+import time
+from collections import deque
 from hashlib import sha256
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -19,9 +24,7 @@ from .config_io import load_config, resolve_path
 from .predictors.property_model import (
     DEFAULT_SPECIES,
     SoftPhysicochemicalFeatures,
-    build_hc50_audit_model,
     build_hc50_model,
-    build_mic_audit_model,
     build_mic_model,
     load_hc50_rows,
     load_mic_rows,
@@ -33,7 +36,7 @@ from .predictors.property_model import (
     scalar_statistics,
     similarity_group_split,
 )
-from .reproducibility import set_global_determinism
+from .reproducibility import configure_visible_gpus, set_global_determinism
 from .sequence.sequence_constraints import net_charge
 
 
@@ -57,6 +60,8 @@ def parse_args() -> argparse.Namespace:
         default=str(PROJECT_DIR / "configs" / "property_model.json"),
         help="Path to config JSON.",
     )
+    parser.add_argument("--member", choices=("mic", "hc50"), help=argparse.SUPPRESS)
+    parser.add_argument("--member-seed", type=int, help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
@@ -1046,9 +1051,150 @@ def _training_arguments(config: Mapping[str, object]) -> dict[str, object]:
     }
 
 
+def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed: int) -> None:
+    """Train one ensemble member in a process restricted to one GPU."""
+
+    devices = configure_visible_gpus(tf)
+    set_global_determinism(seed, tf)
+    print(
+        f"Training {kind} seed={seed}; "
+        f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}; devices={devices}",
+        flush=True,
+    )
+    data = config["data"]
+    model_config = config["model"]
+    training = config["training"]
+    max_length = int(model_config["max_length"])
+    species = tuple(data.get("species", DEFAULT_SPECIES))
+    manifest = pd.read_csv(resolve_path(base_dir, data["split_manifest"]))
+    pretrained = model_config.get("pretrained_encoder_path")
+    encoder = (
+        load_pretrained_property_encoder(resolve_path(base_dir, pretrained), max_length=max_length)
+        if pretrained else None
+    )
+    if kind == "mic":
+        rows = load_mic_rows(
+            resolve_path(base_dir, data["mic_csv"]), species, max_length=max_length,
+        )
+        splits = _prepare_mic_splits(
+            rows, species=species, benchmark_manifest=manifest,
+            split_config=config["split"]["mic"],
+        )
+        statistics = _mic_physicochemical_statistics(splits["train"], max_length=max_length)
+        model = build_mic_model(
+            max_length=max_length,
+            species_count=len(species),
+            pretrained_encoder=encoder,
+            physicochemical_mean=statistics["mean"],
+            physicochemical_variance=statistics["variance"],
+            **model_config["mic"],
+        )
+        species_to_index = {name: index for index, name in enumerate(species)}
+    else:
+        rows = load_hc50_rows(resolve_path(base_dir, data["hc50_csv"]), max_length=max_length)
+        rows = _select_hc50_source_targets(rows, benchmark_manifest=manifest)
+        splits = _prepare_hc50_splits(
+            rows, benchmark_manifest=manifest, split_config=config["split"]["hc50"],
+        )
+        model = build_hc50_model(
+            max_length=max_length, pretrained_encoder=encoder, **model_config["hc50"],
+        )
+        species_to_index = None
+    train_rows = splits["train"]
+    if training.get("bootstrap_similarity_groups", True):
+        train_rows = _bootstrap_similarity_groups(
+            train_rows, seed=seed, required_column="Species" if kind == "mic" else None,
+        )
+    arguments = _training_arguments(training)
+    arguments["seed"] = seed
+    history = train_regressor(
+        model, train_rows, splits["validation"], max_length=max_length,
+        species_to_index=species_to_index, **arguments,
+    )
+    output = resolve_path(base_dir, training["output_dir"])
+    output.mkdir(parents=True, exist_ok=True)
+    model.save(output / f"{kind}_model_seed_{seed}.keras")
+    _write_history(output / f"{kind}_training_log_seed_{seed}.csv", history)
+
+
+def _run_member_jobs(
+    config_path: str, config: Mapping[str, object], base_dir: Path,
+) -> None:
+    """Schedule isolated model jobs, at most one per visible GPU; reap on failure."""
+
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    devices = (
+        [value.strip() for value in visible.split(",") if value.strip() and value.strip() != "-1"]
+        if visible is not None
+        else [str(index) for index, _ in enumerate(tf.config.list_physical_devices("GPU"))]
+    )
+    devices = devices or ["-1"]
+    if len(devices) != len(set(devices)):
+        raise ValueError("CUDA_VISIBLE_DEVICES must not repeat a GPU.")
+    training = config["training"]
+    jobs = deque()
+    for kind in ("mic", "hc50"):
+        seeds = tuple(int(value) for value in training.get(f"{kind}_ensemble_seeds", [training["seed"]]))
+        if not seeds or len(seeds) != len(set(seeds)):
+            raise ValueError(f"{kind}_ensemble_seeds must contain unique integer seeds.")
+        jobs.extend((kind, seed) for seed in seeds)
+    output = resolve_path(base_dir, training["output_dir"])
+    output.mkdir(parents=True, exist_ok=True)
+    active: dict[str, tuple[subprocess.Popen, Path]] = {}
+    try:
+        while jobs or active:
+            for device in devices:
+                if device in active or not jobs:
+                    continue
+                kind, seed = jobs.popleft()
+                log_path = output / f"{kind}_worker_seed_{seed}.log"
+                environment = dict(os.environ, CUDA_VISIBLE_DEVICES=device)
+                # Bound CPU pools as well: four TF processes must not each claim every core.
+                environment.setdefault("TF_NUM_INTRAOP_THREADS", "2")
+                environment.setdefault("TF_NUM_INTEROP_THREADS", "2")
+                with log_path.open("w", encoding="utf-8") as log:
+                    process = subprocess.Popen(
+                        [
+                            sys.executable, "-m", "stch_amp.train_properties",
+                            "--config", str(Path(config_path).resolve()),
+                            "--member", kind, "--member-seed", str(seed),
+                        ],
+                        env=environment, stdout=log, stderr=subprocess.STDOUT,
+                    )
+                active[device] = (process, log_path)
+                print(f"Started {kind} seed={seed} on GPU {device}; log={log_path}", flush=True)
+            for device, (process, log_path) in list(active.items()):
+                result = process.poll()
+                if result is None:
+                    continue
+                if result != 0:
+                    raise RuntimeError(f"Property worker on GPU {device} exited {result}; see {log_path}")
+                print(f"Completed GPU {device}: {log_path.name}", flush=True)
+                del active[device]
+            if active:
+                time.sleep(0.2)
+    finally:
+        for process, _ in active.values():
+            if process.poll() is None:
+                process.terminate()
+        for process, _ in active.values():
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
 def main() -> None:
     args = parse_args()
     config, base_dir = load_config(args.config)
+    if args.member is not None:
+        if args.member_seed is None:
+            raise ValueError("--member requires --member-seed.")
+        _train_member(config, base_dir, args.member, args.member_seed)
+        return
+    _run_member_jobs(args.config, config, base_dir)
+    configure_visible_gpus(tf)
     data_config = config["data"]
     split_config = config["split"]
     model_config = config["model"]
@@ -1155,10 +1301,6 @@ def main() -> None:
     mic_descriptor_statistics = _mic_physicochemical_statistics(
         mic_splits["train"], max_length=max_length,
     )
-    mic_descriptor_arguments = {
-        "physicochemical_mean": mic_descriptor_statistics["mean"],
-        "physicochemical_variance": mic_descriptor_statistics["variance"],
-    }
     mic_species_weights = mic_splits["train"].attrs["species_weights"]
     species_to_index = {name: index for index, name in enumerate(species)}
     mic_seeds = tuple(
@@ -1173,21 +1315,11 @@ def main() -> None:
     mic_bootstrap: list[dict[str, object]] = []
     for member_index, member_seed in enumerate(mic_seeds, start=1):
         print(
-            f"Training MIC ensemble member {member_index}/{len(mic_seeds)} "
+            f"Loading trained MIC ensemble member {member_index}/{len(mic_seeds)} "
             f"with seed {member_seed}"
         )
-        set_global_determinism(member_seed, tf)
-        property_encoder = (
-            load_pretrained_property_encoder(pretrained_encoder_path, max_length=max_length)
-            if pretrained_encoder_path is not None else None
-        )
-        mic_model = build_mic_model(
-            max_length=max_length,
-            species_count=len(species),
-            pretrained_encoder=property_encoder,
-            **model_config["mic"],
-            **mic_descriptor_arguments,
-        )
+        model_path = output_dir / f"mic_model_seed_{member_seed}.keras"
+        mic_model = keras.models.load_model(model_path, compile=False)
         member_train_rows = (
             _bootstrap_similarity_groups(
                 mic_splits["train"],
@@ -1197,22 +1329,7 @@ def main() -> None:
             if bootstrap_groups
             else mic_splits["train"]
         )
-        training_arguments = _training_arguments(training_config)
-        training_arguments["seed"] = member_seed
-        history = train_regressor(
-            mic_model,
-            member_train_rows,
-            mic_splits["validation"],
-            max_length=max_length,
-            species_to_index=species_to_index,
-            **training_arguments,
-        )
-        model_path = output_dir / f"mic_model_seed_{member_seed}.keras"
-        mic_model.save(model_path)
-        _write_history(
-            output_dir / f"mic_training_log_seed_{member_seed}.csv",
-            history,
-        )
+        history = pd.read_csv(output_dir / f"mic_training_log_seed_{member_seed}.csv").to_dict("records")
         mic_models.append(mic_model)
         mic_histories.append(history)
         mic_model_paths.append(model_path)
@@ -1370,19 +1487,11 @@ def main() -> None:
     hc50_bootstrap: list[dict[str, object]] = []
     for member_index, member_seed in enumerate(hc50_seeds, start=1):
         print(
-            f"Training HC50 ensemble member {member_index}/{len(hc50_seeds)} "
+            f"Loading trained HC50 ensemble member {member_index}/{len(hc50_seeds)} "
             f"with seed {member_seed}"
         )
-        set_global_determinism(member_seed, tf)
-        property_encoder = (
-            load_pretrained_property_encoder(pretrained_encoder_path, max_length=max_length)
-            if pretrained_encoder_path is not None else None
-        )
-        hc50_model = build_hc50_model(
-            max_length=max_length,
-            pretrained_encoder=property_encoder,
-            **model_config["hc50"],
-        )
+        model_path = output_dir / f"hc50_model_seed_{member_seed}.keras"
+        hc50_model = keras.models.load_model(model_path, compile=False)
         member_train_rows = (
             _bootstrap_similarity_groups(
                 hc50_splits["train"],
@@ -1391,22 +1500,7 @@ def main() -> None:
             if bootstrap_groups
             else hc50_splits["train"]
         )
-        hc50_training_arguments = _training_arguments(training_config)
-        hc50_training_arguments["seed"] = member_seed
-        history = train_regressor(
-            hc50_model,
-            member_train_rows,
-            hc50_splits["validation"],
-            max_length=max_length,
-            species_to_index=None,
-            **hc50_training_arguments,
-        )
-        model_path = output_dir / f"hc50_model_seed_{member_seed}.keras"
-        hc50_model.save(model_path)
-        _write_history(
-            output_dir / f"hc50_training_log_seed_{member_seed}.csv",
-            history,
-        )
+        history = pd.read_csv(output_dir / f"hc50_training_log_seed_{member_seed}.csv").to_dict("records")
         hc50_models.append(hc50_model)
         hc50_histories.append(history)
         hc50_model_paths.append(model_path)
@@ -1549,97 +1643,6 @@ def main() -> None:
     _write_json(output_dir / "mic_metadata.json", mic_metadata)
     _write_json(output_dir / "hc50_metadata.json", hc50_metadata)
 
-    audit_seed = int(training_config.get("audit_seed", seed + 211))
-    print("Training independent CNN audit predictors")
-    set_global_determinism(audit_seed, tf)
-    audit_mic_model = build_mic_audit_model(
-        max_length=max_length,
-        species_count=len(species),
-        **model_config["audit_mic"],
-    )
-    audit_mic_arguments = _training_arguments(training_config)
-    audit_mic_arguments["seed"] = audit_seed
-    audit_mic_history = train_regressor(
-        audit_mic_model,
-        mic_splits["train"],
-        mic_splits["validation"],
-        max_length=max_length,
-        species_to_index=species_to_index,
-        **audit_mic_arguments,
-    )
-    audit_mic_path = output_dir / "audit_mic_cnn.keras"
-    audit_mic_model.save(audit_mic_path)
-    _write_history(
-        output_dir / "audit_mic_training_log.csv",
-        audit_mic_history,
-    )
-
-    set_global_determinism(audit_seed + 1, tf)
-    audit_hc50_model = build_hc50_audit_model(
-        max_length=max_length,
-        **model_config["audit_hc50"],
-    )
-    audit_hc50_arguments = _training_arguments(training_config)
-    audit_hc50_arguments["seed"] = audit_seed + 1
-    audit_hc50_history = train_regressor(
-        audit_hc50_model,
-        hc50_splits["train"],
-        hc50_splits["validation"],
-        max_length=max_length,
-        species_to_index=None,
-        **audit_hc50_arguments,
-    )
-    audit_hc50_path = output_dir / "audit_hc50_cnn.keras"
-    audit_hc50_model.save(audit_hc50_path)
-    _write_history(
-        output_dir / "audit_hc50_training_log.csv",
-        audit_hc50_history,
-    )
-    audit_metadata = {
-        "role": (
-            "independent architecture audit only; excluded from Tchebycheff, "
-            "latent guidance and VAE updates"
-        ),
-        "mic": {
-            "model_type": "species-conditioned sequence CNN",
-            "model_file": audit_mic_path.name,
-            "seed": audit_seed,
-            "epochs_completed": len(audit_mic_history),
-            "metrics": {
-                name: _mic_metrics(
-                    [audit_mic_model],
-                    frame,
-                    species=species,
-                    means=mic_means,
-                    scales=mic_scales,
-                    max_length=max_length,
-                    batch_size=int(training_config["batch_size"]),
-                    include_stratified=name == "test",
-                )
-                for name, frame in mic_splits.items()
-            },
-        },
-        "hc50": {
-            "model_type": "sequence CNN without explicit physicochemical features",
-            "model_file": audit_hc50_path.name,
-            "seed": audit_seed + 1,
-            "epochs_completed": len(audit_hc50_history),
-            "metrics": {
-                name: _hc50_metrics(
-                    [audit_hc50_model],
-                    frame,
-                    mean=hc50_mean,
-                    scale=hc50_scale,
-                    max_length=max_length,
-                    batch_size=int(training_config["batch_size"]),
-                    include_stratified=name == "test",
-                )
-                for name, frame in hc50_splits.items()
-            },
-        },
-    }
-    _write_json(output_dir / "audit_metadata.json", audit_metadata)
-
     summary = {
         "objective_count": 2,
         "objectives": [
@@ -1652,14 +1655,12 @@ def main() -> None:
         "hc50_metadata": str(output_dir / "hc50_metadata.json"),
         "support_artifact": str(support_path),
         "pretrained_property_encoder": pretrained_encoder_record,
-        "audit_mic_model": str(audit_mic_path),
-        "audit_hc50_model": str(audit_hc50_path),
-        "audit_metadata": str(output_dir / "audit_metadata.json"),
+        "cnn_audit_enabled": False,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
     }
     _write_json(output_dir / "training_summary.json", summary)
     print(f"Saved {len(mic_model_paths)} MIC predictors to {output_dir}")
     print(f"Saved {len(hc50_model_paths)} HC50 predictors to {output_dir}")
-    print(f"Saved independent CNN audit predictors to {output_dir}")
 
 
 if __name__ == "__main__":

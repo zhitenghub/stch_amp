@@ -31,7 +31,7 @@ from ..predictors.property_model import (
     DifferentiablePropertyPredictor,
     RobustObjectiveConfig,
 )
-from ..reproducibility import configure_visible_gpus, set_global_determinism
+from ..reproducibility import configure_visible_gpus, set_global_determinism, training_strategy
 from ..sequence.fasta_utils import (
     is_standard_sequence,
     normalize_sequence,
@@ -107,6 +107,24 @@ def _next_proposal_batch_size(
     return min(
         config.proposal_batch_size,
         config.max_proposals - generated_count,
+    )
+
+
+def _feedback_selection_due(
+    feasible_count: int,
+    batch_count: int,
+    last_selection_batch: int,
+    generated_count: int,
+    config: CandidateGenerationConfig,
+) -> bool:
+    """Rank after enough unique feasible candidates, then periodically or at budget."""
+    return bool(
+        feasible_count >= config.min_feasible_before_selection
+        and (
+            last_selection_batch == 0
+            or batch_count - last_selection_batch >= config.feedback_selection_interval_batches
+            or generated_count >= config.max_proposals
+        )
     )
 
 
@@ -598,6 +616,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         raise ModuleNotFoundError("TensorFlow is required for generation.") from exc
     logical_gpus = configure_visible_gpus(tf)
     guidance_devices = logical_gpus or ("/CPU:0",)
+    update_strategy = training_strategy(tf)
     set_global_determinism(generation_config.seed, tf)
     print(
         "Latent-guidance devices: "
@@ -628,7 +647,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             base_dir,
             predictor_config,
             objective_config,
-            audit_device="/CPU:0",
+            include_audit=False,
         )
     guidance_predictors = [property_predictor]
     for device in guidance_devices[1:]:
@@ -772,6 +791,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             guidance_summaries: list[dict[str, object]] = []
             guidance_history: list[dict[str, object]] = []
             feedback_selection = select_cycle_feedback(pool)
+            last_selection_batch = 0
+            feasible_sequences: set[str] = set()
+            feedback_selection_batches: list[int] = []
             while True:
                 should_generate = _should_generate_more(
                     raw_count,
@@ -851,8 +873,18 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     generation.preference_indices,
                     guidance_config,
                 )
-                feedback_selection = select_cycle_feedback(pool)
+                feasible_sequences.update(
+                    sequence for sequence, record in zip(batch.sequences, batch.records)
+                    if record.get("basic_feasible", False)
+                )
                 batch_index += 1
+                if _feedback_selection_due(
+                    len(feasible_sequences), batch_index, last_selection_batch,
+                    raw_count, generation_config,
+                ):
+                    feedback_selection = select_cycle_feedback(pool)
+                    last_selection_batch = batch_index
+                    feedback_selection_batches.append(batch_index)
 
             # Keep every basic-feasible proposal, independently of feedback quotas.
             sequences, objectives, records, preferences, scores = pool.arrays()
@@ -922,6 +954,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 ),
                 "evaluated_unique_count": len(pool),
                 "batch_count": batch_index,
+                "min_feasible_before_selection": generation_config.min_feasible_before_selection,
+                "feedback_selection_interval_batches": generation_config.feedback_selection_interval_batches,
+                "feedback_selection_batches": feedback_selection_batches,
                 "proposal_batch_size": generation_config.proposal_batch_size,
                 "minimum_proposals_before_stop": (
                     generation_config.min_proposals_before_stop
@@ -1003,6 +1038,8 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     replay_pool,
                     property_predictor,
                     cycle_dir / "vae_update",
+                    strategy=update_strategy,
+                    property_predictors=guidance_predictors,
                     current_preference_indices=(
                         feedback_selection.preference_indices
                     ),
@@ -1135,6 +1172,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         "stop_reason": stop_reason,
         "all_candidate_count": len(archive),
         "global_selection": final_selection.metrics,
+        "selected_candidate_count": len(sequences),
+        "selected_candidates_csv": str(output_dir / "selected_candidates.csv"),
+        "cnn_audit_enabled": False,
         "final_candidate_count": (
             None
             if final_audit is None

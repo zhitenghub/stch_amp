@@ -361,3 +361,26 @@ def test_cycle_stops_as_soon_as_feedback_target_is_met():
     assert _should_generate_more(1024, 999, config)
     assert not _should_generate_more(1024, 1000, config)
     assert not _should_generate_more(config.max_proposals, 999, config)
+
+
+@pytest.mark.parametrize(
+    'feasible,batches,last,generated,expected',
+    [
+        (1999, 4, 0, 2048, False),
+        (2100, 5, 0, 2560, True),
+        (2500, 8, 5, 4096, False),
+        (2900, 9, 5, 4608, True),
+        (3000, 40, 39, 20000, True),
+        (1999, 40, 0, 20000, False),
+    ],
+)
+def test_feedback_selection_waits_for_feasible_pool_and_rerank_interval(
+    feasible, batches, last, generated, expected,
+):
+    from stch_amp.generation.pipeline import _feedback_selection_due
+
+    config = CandidateGenerationConfig(
+        min_feasible_before_selection=2000,
+        feedback_selection_interval_batches=4,
+    )
+    assert _feedback_selection_due(feasible, batches, last, generated, config) is expected

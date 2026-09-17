@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 
 from .config_io import load_config, resolve_path
-from .reproducibility import set_global_determinism
+from .reproducibility import configure_visible_gpus, set_global_determinism, training_strategy
 from .sequence.fasta_utils import (
     encode_sequences,
     filter_by_length,
@@ -88,6 +88,8 @@ def main() -> None:
     from .vae.decoder_utils import DECODER_LENGTH_MODE
     from .vae.seq_vae import build_sequence_vae
 
+    configure_visible_gpus(tf)
+    strategy = training_strategy(tf)
     set_global_determinism(seed, tf)
 
     pretrain_path = resolve_path(base_dir, data_config["pretrain_csv"])
@@ -133,19 +135,32 @@ def main() -> None:
     )
     train_tokens = encode_sequences(train_sequences, max_length=max_length)
     val_tokens = encode_sequences(validation_sequences, max_length=max_length)
+    batch_size = int(train_config["batch_size"])
+    replicas = strategy.num_replicas_in_sync
+    if batch_size % replicas:
+        raise ValueError("training.batch_size must be divisible by the GPU replica count.")
+    if min(len(train_tokens), len(val_tokens)) < replicas:
+        raise ValueError("Training and validation must each contain at least one sequence per GPU.")
+    # Keras 3.15 symbolically builds from the first distributed validation batch.
+    # Equal first-shard shapes are required; later partial batches remain intact.
+    validation_batch_size = min(batch_size, (len(val_tokens) // replicas) * replicas)
+    validation_data = tf.data.Dataset.from_tensor_slices(val_tokens).batch(validation_batch_size)
 
-    vae, encoder, decoder = build_sequence_vae(
-        max_length=max_length,
-        latent_dim=int(model_config["latent_dim"]),
-        model_dim=int(model_config["model_dim"]),
-        num_heads=int(model_config["num_heads"]),
-        feed_forward_dim=int(model_config["feed_forward_dim"]),
-        num_encoder_blocks=int(model_config["num_encoder_blocks"]),
-        num_decoder_blocks=int(model_config["num_decoder_blocks"]),
-        beta=float(model_config["beta"]),
-        dropout=float(model_config.get("dropout", 0.1)),
-    )
-    vae.compile(optimizer=keras.optimizers.Adam(float(train_config["learning_rate"])))
+    with strategy.scope():
+        vae, encoder, decoder = build_sequence_vae(
+            max_length=max_length,
+            latent_dim=int(model_config["latent_dim"]),
+            model_dim=int(model_config["model_dim"]),
+            num_heads=int(model_config["num_heads"]),
+            feed_forward_dim=int(model_config["feed_forward_dim"]),
+            num_encoder_blocks=int(model_config["num_encoder_blocks"]),
+            num_decoder_blocks=int(model_config["num_decoder_blocks"]),
+            beta=float(model_config["beta"]),
+            dropout=float(model_config.get("dropout", 0.1)),
+        )
+        vae.compile(optimizer=keras.optimizers.Adam(float(train_config["learning_rate"])))
+        vae(tf.zeros((1, max_length), dtype=tf.int32))
+        vae.optimizer.build(vae.trainable_weights)
 
     output_dir = resolve_path(base_dir, train_config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -168,9 +183,9 @@ def main() -> None:
 
     history = vae.fit(
         train_tokens,
-        validation_data=val_tokens,
+        validation_data=validation_data,
         epochs=int(train_config["epochs"]),
-        batch_size=int(train_config["batch_size"]),
+        batch_size=batch_size,
         shuffle=True,
         callbacks=callbacks,
         verbose=1,
@@ -191,8 +206,7 @@ def main() -> None:
     restored_validation_metrics = {
         str(name): float(value)
         for name, value in vae.evaluate(
-            val_tokens,
-            batch_size=int(train_config["batch_size"]),
+            validation_data,
             verbose=0,
             return_dict=True,
         ).items()
@@ -209,6 +223,7 @@ def main() -> None:
     decoder.save(output_dir / "decoder.keras")
 
     metadata = {
+        "training_replicas": strategy.num_replicas_in_sync,
         "pretrain_csv": str(pretrain_path),
         "sequence_column": sequence_column,
         "strict_standard_amino_acids": strict_standard,
