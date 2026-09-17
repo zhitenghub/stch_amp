@@ -37,7 +37,7 @@ def test_repository_generation_config_matches_candidate_schema():
 
     assert generation_config.composition_cluster_count == 8
     assert generation_config.composition_reference_path == (
-        "data/raw/properties/qmap/dbaasp.json"
+        "data/property_predictor/qmap/dbaasp.json"
     )
     assert config["vae"]["local_fraction"] == pytest.approx(0.5)
     assert update_config.feedback_cluster_cap_fraction == pytest.approx(0.3)

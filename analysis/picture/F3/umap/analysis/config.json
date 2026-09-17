@@ -9,7 +9,7 @@
   },
   "reference": {
     "label": "DBAASP",
-    "path": "data/raw/properties/qmap/dbaasp.json",
+    "path": "data/property_predictor/qmap/dbaasp.json",
     "sequence_field": "sequence",
     "minimum_length": 5,
     "maximum_length": 40

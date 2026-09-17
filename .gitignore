@@ -49,7 +49,11 @@ wandb/
 *.joblib
 *.sav
 
-# Large downloaded and derived datasets
+# Local datasets and derived property labels
+/data/pretraining/
+/data/property_predictor/
+
+# Legacy local datasets retained outside version control
 data/raw/pretraining/
 data/raw/properties/qmap/
 data/processed/pretraining/ampsphere_short.csv

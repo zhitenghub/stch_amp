@@ -1,5 +1,4 @@
-8fab5ce235704d087c7d8990ef77c7bc276e3ad6a2df83b00340be29cca933f6  /data/zzt/t233/0-amp_clad/amp_iterative_gen/data/processed/pretraining/ampsphere_short.csv
-1f68ca0228f8deb3899af992cc8ff4729aff636e3d1af10dba19ba34227f404f  /data/zzt/t233/0-amp_clad/amp_iterative_gen/data/raw/properties/qmap/dbaasp.json
+1f68ca0228f8deb3899af992cc8ff4729aff636e3d1af10dba19ba34227f404f  /data/zzt/t233/0-amp_clad/amp_iterative_gen/data/property_predictor/qmap/dbaasp.json
 92aa1616789fa07a005ea3cd4acbea32020006c61eb83e2a985ef639e25a520e  /data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/audit_hc50_cnn.keras
 a3857e67e859b505d682b7939bc485fdc6d60b20d10d0dfbe73aaee98804e86b  /data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/audit_mic_cnn.keras
 2aa1bd266b23dae4a7a4c96d3c44a21e78bb5b6ab9705b722d0afc24e276da36  /data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_16/training/properties/hc50_metadata.json

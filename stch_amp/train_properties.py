@@ -1024,43 +1024,46 @@ def main() -> None:
         )
     max_length = int(model_config["max_length"])
     pretrained_encoder_value = model_config.get("pretrained_encoder_path")
-    if not isinstance(pretrained_encoder_value, str) or not (
-        pretrained_encoder_value.strip()
-    ):
-        raise ValueError(
-            "model.pretrained_encoder_path must name the pretrained "
-            "property_encoder.keras artifact."
+    pretrained_encoder_path = None
+    pretrained_encoder_record = None
+    if pretrained_encoder_value is not None:
+        if not isinstance(pretrained_encoder_value, str) or not (
+            pretrained_encoder_value.strip()
+        ):
+            raise ValueError(
+                "model.pretrained_encoder_path must name the pretrained "
+                "property_encoder.keras artifact."
+            )
+        pretrained_encoder_path = resolve_path(
+            base_dir,
+            pretrained_encoder_value,
         )
-    pretrained_encoder_path = resolve_path(
-        base_dir,
-        pretrained_encoder_value,
-    )
-    if not pretrained_encoder_path.is_file():
-        raise FileNotFoundError(
-            f"Pretrained property encoder was not found: "
-            f"{pretrained_encoder_path}. Run property-encoder pretraining first."
+        if not pretrained_encoder_path.is_file():
+            raise FileNotFoundError(
+                f"Pretrained property encoder was not found: "
+                f"{pretrained_encoder_path}. Run property-encoder pretraining first."
+            )
+        pretrained_encoder_metadata_path = (
+            pretrained_encoder_path.parent / "property_encoder_metadata.json"
         )
-    pretrained_encoder_metadata_path = (
-        pretrained_encoder_path.parent / "property_encoder_metadata.json"
-    )
-    pretrained_encoder_record = {
-        "model_file": str(pretrained_encoder_path),
-        "model_sha256": _sha256_file(pretrained_encoder_path),
-        "metadata_file": (
-            str(pretrained_encoder_metadata_path)
-            if pretrained_encoder_metadata_path.is_file()
-            else None
-        ),
-        "metadata_sha256": (
-            _sha256_file(pretrained_encoder_metadata_path)
-            if pretrained_encoder_metadata_path.is_file()
-            else None
-        ),
-        "ensemble_initialization": (
-            "fresh model load for every MIC and HC50 ensemble member"
-        ),
-        "supervised_training": "encoder and property-specific head are fine-tuned",
-    }
+        pretrained_encoder_record = {
+            "model_file": str(pretrained_encoder_path),
+            "model_sha256": _sha256_file(pretrained_encoder_path),
+            "metadata_file": (
+                str(pretrained_encoder_metadata_path)
+                if pretrained_encoder_metadata_path.is_file()
+                else None
+            ),
+            "metadata_sha256": (
+                _sha256_file(pretrained_encoder_metadata_path)
+                if pretrained_encoder_metadata_path.is_file()
+                else None
+            ),
+            "ensemble_initialization": (
+                "fresh model load for every MIC and HC50 ensemble member"
+            ),
+            "supervised_training": "encoder and property-specific head are fine-tuned",
+        }
     output_dir = resolve_path(base_dir, training_config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1107,9 +1110,9 @@ def main() -> None:
             f"with seed {member_seed}"
         )
         set_global_determinism(member_seed, tf)
-        property_encoder = load_pretrained_property_encoder(
-            pretrained_encoder_path,
-            max_length=max_length,
+        property_encoder = (
+            load_pretrained_property_encoder(pretrained_encoder_path, max_length=max_length)
+            if pretrained_encoder_path is not None else None
         )
         mic_model = build_mic_model(
             max_length=max_length,
@@ -1179,7 +1182,7 @@ def main() -> None:
     mic_benchmark = dict(mic_splits["train"].attrs.get("benchmark", {}))
     mic_metadata = {
         "model_type": (
-            "pretrained_species_conditioned_differentiable_transformer_ensemble"
+            "species_conditioned_differentiable_transformer_ensemble"
         ),
         "pretrained_encoder": pretrained_encoder_record,
         "target": "log10(MIC_uM)",
@@ -1298,9 +1301,9 @@ def main() -> None:
             f"with seed {member_seed}"
         )
         set_global_determinism(member_seed, tf)
-        property_encoder = load_pretrained_property_encoder(
-            pretrained_encoder_path,
-            max_length=max_length,
+        property_encoder = (
+            load_pretrained_property_encoder(pretrained_encoder_path, max_length=max_length)
+            if pretrained_encoder_path is not None else None
         )
         hc50_model = build_hc50_model(
             max_length=max_length,
@@ -1369,7 +1372,7 @@ def main() -> None:
     )
     hc50_metadata = {
         "model_type": (
-            "pretrained_differentiable_transformer_physicochemical_ensemble"
+            "differentiable_transformer_physicochemical_ensemble"
         ),
         "pretrained_encoder": pretrained_encoder_record,
         "target": "log10(HC50_uM)",
@@ -1382,8 +1385,7 @@ def main() -> None:
         },
         "features": {
             "sequence": (
-                "AMPSphere-pretrained soft-input Transformer, then "
-                "property-specific supervised fine-tuning"
+                "Soft-input Transformer with property-specific supervised training"
             ),
             "differentiable_physicochemical": [
                 "amino-acid composition",

@@ -3,7 +3,6 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -106,18 +105,9 @@ def _read_csv(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(handle))
 
 
-def test_build_prioritizes_qmap_and_creates_independent_split_manifests(tmp_path):
+def test_build_uses_only_qmap_mic_and_creates_split_manifests(tmp_path):
     qmap_dir = tmp_path / "raw" / "qmap"
     specs = _write_qmap_fixture(qmap_dir)
-
-    current_mic_dir = tmp_path / "raw" / "current_mic"
-    current_mic_dir.mkdir(parents=True)
-    (current_mic_dir / "EC.csv").write_text(
-        "ID,Sequence,Activity,Database_ID\n"
-        f"EC_1,AAAAA,{-math.log10(64.0)},DBAASP_1\n"
-        "EC_2,IIIII,-2.0,LOCAL_2\n",
-        encoding="utf-8",
-    )
 
     hemopi2_dir = tmp_path / "raw" / "hemopi2"
     hemopi2_dir.mkdir(parents=True)
@@ -144,11 +134,10 @@ def test_build_prioritizes_qmap_and_creates_independent_split_manifests(tmp_path
         assert test_records
         assert threshold == pytest.approx(0.60)
         assert num_threads is None
-        return [sequence != "IIIII" for sequence in sequences]
+        return [True] * len(sequences)
 
     report = build_property_data(
         qmap_dir=qmap_dir,
-        current_mic_dir=current_mic_dir,
         hemopi2_dir=hemopi2_dir,
         mic_output=output_dir / "mic.csv",
         hc50_output=output_dir / "hc50.csv",
@@ -166,10 +155,8 @@ def test_build_prioritizes_qmap_and_creates_independent_split_manifests(tmp_path
     qmap_mic = mic_by_key[("AAAAA", "Escherichia coli")]
     assert float(qmap_mic["MIC_uM"]) == pytest.approx(8.0)
     assert qmap_mic["Source"] == "QMAP"
-    assert float(
-        mic_by_key[("IIIII", "Escherichia coli")]["MIC_uM"]
-    ) == pytest.approx(100.0)
     assert len(mic_by_key) == len(mic_rows)
+    assert {row["Source"] for row in mic_rows} == {"QMAP"}
     assert not {"ddddd", "EEEEE", "FFFFF", "GGGG"} & {
         row["Sequence"] for row in mic_rows
     }
@@ -184,7 +171,6 @@ def test_build_prioritizes_qmap_and_creates_independent_split_manifests(tmp_path
 
     conflicts = _read_csv(conflicts_path)
     assert {(row["Property"], row["Sequence"]) for row in conflicts} == {
-        ("MIC", "AAAAA"),
         ("HC50", "AAAAA"),
     }
 
@@ -194,14 +180,14 @@ def test_build_prioritizes_qmap_and_creates_independent_split_manifests(tmp_path
     }
     assert split_zero["AAAAA"] == "test"
     assert split_zero["HHHHH"] == "test"
-    assert split_zero["IIIII"] == "excluded_similar"
     assert split_zero["CCCCC"] == "development"
     assert all((split_dir / f"qmap_split_{index}.csv").is_file() for index in range(5))
 
     saved_report = json.loads(report_path.read_text(encoding="utf-8"))
     assert saved_report == report
     assert "not five cross-validation folds" in report["qmap"]["split_semantics"]
-    assert report["mic"]["local_keys_added"] == 1
+    assert report["mic"]["source"] == "QMAP/DBAASP only"
+    assert report["mic"]["qmap_keys"] == 2
     assert report["hc50"]["local_sequences_added"] == 2
     assert set(report["outputs"]) == {
         "mic_csv",
@@ -214,7 +200,7 @@ def test_build_prioritizes_qmap_and_creates_independent_split_manifests(tmp_path
         "qmap_split_4_csv",
     }
     assert report["mic"]["output_rows_by_species"] == {
-        "Escherichia coli": 2,
+        "Escherichia coli": 1,
         "Staphylococcus aureus": 1,
     }
 
@@ -283,7 +269,6 @@ def test_build_refuses_to_overwrite_before_processing(tmp_path):
     with pytest.raises(FileExistsError, match="Refusing to overwrite"):
         build_property_data(
             qmap_dir=tmp_path / "missing-qmap",
-            current_mic_dir=tmp_path / "missing-mic",
             hemopi2_dir=tmp_path / "missing-hemo",
             mic_output=existing,
             hc50_output=tmp_path / "hc50.csv",
@@ -320,7 +305,6 @@ def test_repository_config_uses_pinned_qmap_and_split_zero():
         spec.filename: spec.sha256 for spec in property_data.QMAP_FILES
     }
     assert config["inputs"] == {
-        "qmap_dir": "data/raw/properties/qmap",
-        "current_mic_dir": "data/raw/properties/current_mic",
-        "hemopi2_dir": "data/raw/properties/hemopi2",
+        "qmap_dir": "data/property_predictor/qmap",
+        "hemopi2_dir": "data/property_predictor/hemopi2",
     }

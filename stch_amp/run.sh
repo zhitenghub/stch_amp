@@ -6,20 +6,15 @@ PROJECT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 REPOSITORY_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 OUTPUTS_DIR="${REPOSITORY_DIR}/outputs"
 VAE_CONFIG="${SCRIPT_DIR}/configs/pretrain_vae.json"
-PROPERTY_PRETRAIN_CONFIG="${SCRIPT_DIR}/configs/pretrain_properties.json"
 PROPERTY_DATA_CONFIG="${SCRIPT_DIR}/configs/property_data.json"
 PROPERTY_CONFIG="${SCRIPT_DIR}/configs/property_model.json"
 GENERATION_CONFIG="${SCRIPT_DIR}/configs/iterative_generation.json"
-RAW_UNIREF="${PROJECT_DIR}/data/raw/pretraining/uniref-cropped.csv"
-RAW_AMPSPHERE="${PROJECT_DIR}/data/raw/pretraining/AMPSphere_v.2021-03.faa.gz"
-AMPSPHERE_SHORT="${PROJECT_DIR}/data/processed/pretraining/ampsphere_short.csv"
-SHORT_PEPTIDES="${PROJECT_DIR}/data/processed/pretraining/short_peptides.csv"
-SHORT_PEPTIDES_METADATA="${PROJECT_DIR}/data/processed/pretraining/short_peptides.json"
-QMAP_DIR="${PROJECT_DIR}/data/raw/properties/qmap"
-PROPERTY_MIC="${PROJECT_DIR}/data/processed/properties/mic.csv"
-PROPERTY_HC50="${PROJECT_DIR}/data/processed/properties/hc50.csv"
-PROPERTY_REPORT="${PROJECT_DIR}/data/reports/property_data.json"
-PROPERTY_CONFLICTS="${PROJECT_DIR}/data/reports/label_conflicts.csv"
+RAW_UNIREF="${PROJECT_DIR}/data/pretraining/uniref-cropped.csv"
+QMAP_DIR="${PROJECT_DIR}/data/property_predictor/qmap"
+PROPERTY_MIC="${PROJECT_DIR}/data/property_predictor/labels/mic.csv"
+PROPERTY_HC50="${PROJECT_DIR}/data/property_predictor/labels/hc50.csv"
+PROPERTY_REPORT="${PROJECT_DIR}/data/property_predictor/reports/property_data.json"
+PROPERTY_CONFLICTS="${PROJECT_DIR}/data/property_predictor/reports/label_conflicts.csv"
 
 RUN_TESTS=0
 DRY_RUN=0
@@ -106,63 +101,15 @@ run_command() {
   fi
 }
 
-prepared_file_count() {
-  local path
-  local count=0
-  for path in \
-    "${AMPSPHERE_SHORT}" \
-    "${SHORT_PEPTIDES}" \
-    "${SHORT_PEPTIDES_METADATA}"; do
-    if [[ -f "${path}" ]]; then
-      count=$((count + 1))
-    fi
-  done
-  printf '%d' "${count}"
-}
-
 prepare_short_data() {
-  local count
-  count="$(prepared_file_count)"
-  if ((count == 3)); then
-    if ! python -c \
-      'import json,sys; p=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if p.get("filters", {}).get("maximum_length") == 40 else 1)' \
-      "${SHORT_PEPTIDES_METADATA}"; then
-      printf '%s\n' \
-        'Prepared peptide data does not use the required 1-40 aa domain.' \
-        'Move the three derived files to backup, then rerun the data stage.' >&2
+  local path
+  for path in "${RAW_UNIREF}"; do
+    if [[ ! -f "${path}" ]]; then
+      printf 'Required training input is missing: %s\n' "${path}" >&2
       exit 1
     fi
-    printf 'Prepared short-peptide data: %s\n' \
-      "${PROJECT_DIR}/data/processed/pretraining"
-    return
-  fi
-  if ((count != 0)); then
-    printf '%s\n' \
-      'Short-peptide preparation is incomplete. Keep all three derived files' \
-      'or remove each derived file explicitly before rebuilding:' >&2
-    printf '  %s\n' \
-      "${AMPSPHERE_SHORT}" \
-      "${SHORT_PEPTIDES}" \
-      "${SHORT_PEPTIDES_METADATA}" >&2
-    exit 1
-  fi
-  if [[ ! -f "${RAW_UNIREF}" ]]; then
-    printf 'Required UniRef input is missing: %s\n' "${RAW_UNIREF}" >&2
-    exit 1
-  fi
-  if [[ ! -f "${RAW_AMPSPHERE}" ]]; then
-    printf 'Required AMPSphere input is missing: %s\n' "${RAW_AMPSPHERE}" >&2
-    printf '%s\n' \
-      'Download it explicitly with:' \
-      '  python -m stch_amp.prepare_data download-ampsphere' >&2
-    exit 1
-  fi
-  run_command python -m stch_amp.prepare_data build \
-    --uniref "${RAW_UNIREF}" \
-    --ampsphere "${RAW_AMPSPHERE}" \
-    --output-dir "${PROJECT_DIR}/data/processed/pretraining" \
-    --min-length 1 \
-    --max-length 40
+  done
+  printf 'UniRef pretraining and replay input verified.\n'
 }
 
 property_file_count() {
@@ -173,11 +120,11 @@ property_file_count() {
     "${PROPERTY_HC50}" \
     "${PROPERTY_REPORT}" \
     "${PROPERTY_CONFLICTS}" \
-    "${PROJECT_DIR}/data/splits/qmap_split_0.csv" \
-    "${PROJECT_DIR}/data/splits/qmap_split_1.csv" \
-    "${PROJECT_DIR}/data/splits/qmap_split_2.csv" \
-    "${PROJECT_DIR}/data/splits/qmap_split_3.csv" \
-    "${PROJECT_DIR}/data/splits/qmap_split_4.csv"; do
+    "${PROJECT_DIR}/data/property_predictor/splits/qmap_split_0.csv" \
+    "${PROJECT_DIR}/data/property_predictor/splits/qmap_split_1.csv" \
+    "${PROJECT_DIR}/data/property_predictor/splits/qmap_split_2.csv" \
+    "${PROJECT_DIR}/data/property_predictor/splits/qmap_split_3.csv" \
+    "${PROJECT_DIR}/data/property_predictor/splits/qmap_split_4.csv"; do
     if [[ -f "${path}" ]]; then
       count=$((count + 1))
     fi
@@ -207,7 +154,7 @@ prepare_property_data() {
   count="$(property_file_count)"
   if ((count == 9)); then
     printf 'Prepared property data: %s\n' \
-      "${PROJECT_DIR}/data/processed/properties"
+      "${PROJECT_DIR}/data/property_predictor/labels"
     return
   fi
   if ((count != 0)); then
@@ -231,18 +178,11 @@ prepare_property_data() {
 
 for required in \
   "${VAE_CONFIG}" \
-  "${PROPERTY_PRETRAIN_CONFIG}" \
   "${PROPERTY_DATA_CONFIG}" \
   "${PROPERTY_CONFIG}" \
   "${GENERATION_CONFIG}" \
-  "${PROJECT_DIR}/data/raw/properties/current_mic/EC.csv" \
-  "${PROJECT_DIR}/data/raw/properties/current_mic/EF.csv" \
-  "${PROJECT_DIR}/data/raw/properties/current_mic/ES.csv" \
-  "${PROJECT_DIR}/data/raw/properties/current_mic/KP.csv" \
-  "${PROJECT_DIR}/data/raw/properties/current_mic/PA.csv" \
-  "${PROJECT_DIR}/data/raw/properties/current_mic/SA.csv" \
-  "${PROJECT_DIR}/data/raw/properties/hemopi2/cross_val_dataset.csv" \
-  "${PROJECT_DIR}/data/raw/properties/hemopi2/independent_dataset.csv"; do
+  "${PROJECT_DIR}/data/property_predictor/hemopi2/cross_val_dataset.csv" \
+  "${PROJECT_DIR}/data/property_predictor/hemopi2/independent_dataset.csv"; do
   if [[ ! -f "${required}" ]]; then
     printf 'Required input is missing: %s\n' "${required}" >&2
     exit 1
@@ -285,10 +225,7 @@ prepare_short_data
 prepare_property_data
 
 if ((DRY_RUN == 0)); then
-  if [[ "$(prepared_file_count)" != "3" ]]; then
-    printf '%s\n' 'Short-peptide data preparation did not produce all outputs.' >&2
-    exit 1
-  fi
+  prepare_short_data
   if [[ "$(property_file_count)" != "9" ]]; then
     printf '%s\n' 'Property-data preparation did not produce all outputs.' >&2
     exit 1
@@ -309,26 +246,21 @@ if ((DRY_RUN == 0)); then
     "${OUTPUT_ROOT}/intermediate/reproducibility/conda_packages.json"
   checksum_inputs=(
     stch_amp/configs/pretrain_vae.json
-    stch_amp/configs/pretrain_properties.json
     stch_amp/configs/property_data.json
     stch_amp/configs/property_model.json
     stch_amp/configs/iterative_generation.json
-    data/raw/properties/qmap/dbaasp.json
-    data/processed/pretraining/ampsphere_short.csv
-    data/processed/pretraining/short_peptides.csv
-    data/processed/pretraining/short_peptides.json
-    data/processed/properties/mic.csv
-    data/processed/properties/hc50.csv
-    data/splits/qmap_split_0.csv
-    data/reports/property_data.json
+    data/property_predictor/qmap/dbaasp.json
+    data/pretraining/uniref-cropped.csv
+    data/property_predictor/labels/mic.csv
+    data/property_predictor/labels/hc50.csv
+    data/property_predictor/splits/qmap_split_0.csv
+    data/property_predictor/reports/property_data.json
   )
   sha256sum "${checksum_inputs[@]}" > \
     "${OUTPUT_ROOT}/intermediate/reproducibility/input_checksums.sha256"
   config_snapshot_dir="${OUTPUT_ROOT}/intermediate/reproducibility/input_configs"
   mkdir -p "${config_snapshot_dir}"
   cp "${VAE_CONFIG}" "${config_snapshot_dir}/pretrain_vae.json"
-  cp "${PROPERTY_PRETRAIN_CONFIG}" \
-    "${config_snapshot_dir}/pretrain_properties.json"
   cp "${PROPERTY_DATA_CONFIG}" "${config_snapshot_dir}/property_data.json"
   cp "${PROPERTY_CONFIG}" "${config_snapshot_dir}/property_model.json"
   cp "${GENERATION_CONFIG}" \
@@ -338,9 +270,6 @@ fi
 
 run_command python -m stch_amp.train \
   --config "${VAE_CONFIG}"
-
-run_command python -m stch_amp.predictors.pretrain_encoder \
-  --config "${PROPERTY_PRETRAIN_CONFIG}"
 
 run_command python -m stch_amp.train_properties \
   --config "${PROPERTY_CONFIG}"

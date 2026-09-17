@@ -115,7 +115,6 @@ class LabelGroup:
 @dataclass(frozen=True)
 class BuildPaths:
     qmap_dir: Path
-    current_mic_dir: Path
     hemopi2_dir: Path
     mic_csv: Path
     hc50_csv: Path
@@ -487,77 +486,6 @@ def _plain_sequence_supported(
     )
 
 
-def _local_row_id(
-    row: Mapping[str, str],
-    columns: Mapping[str, str],
-    path: Path,
-    row_number: int,
-) -> str:
-    for name in ("database_id", "dbaasp_id", "id"):
-        column = columns.get(name)
-        if column is not None and row.get(column, "").strip():
-            return row[column].strip()
-    return f"{path.name}:{row_number}"
-
-
-def _collect_local_mic(
-    current_mic_dir: Path,
-    *,
-    minimum_length: int,
-    maximum_length: int,
-) -> tuple[dict[tuple[str, str], LabelGroup], dict[str, Any]]:
-    _require_directory(current_mic_dir, "Current MIC")
-    groups: dict[tuple[str, str], LabelGroup] = {}
-    excluded = 0
-    rows_read = 0
-    files_read: list[str] = []
-    missing_aliases: list[str] = []
-    for alias, species in SPECIES_BY_ALIAS.items():
-        path = current_mic_dir / f"{alias}.csv"
-        if not path.is_file():
-            missing_aliases.append(alias)
-            continue
-        files_read.append(path.name)
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            columns = _column_lookup(reader.fieldnames, path)
-            sequence_column = _required_column(columns, ("sequence",), path)
-            activity_column = _required_column(columns, ("activity",), path)
-            for row_number, row in enumerate(reader, start=2):
-                rows_read += 1
-                sequence = row.get(sequence_column, "").strip()
-                if not _plain_sequence_supported(
-                    sequence,
-                    minimum_length=minimum_length,
-                    maximum_length=maximum_length,
-                ):
-                    excluded += 1
-                    continue
-                try:
-                    activity = float(row.get(activity_column, ""))
-                except ValueError as error:
-                    raise ValueError(
-                        f"Invalid Activity at {path}:{row_number}."
-                    ) from error
-                mic_um = 10.0 ** (-activity)
-                if not math.isfinite(mic_um) or mic_um <= 0:
-                    raise ValueError(
-                        f"Activity produced an invalid MIC at {path}:{row_number}."
-                    )
-                key = (sequence, species)
-                groups.setdefault(key, LabelGroup()).add(
-                    mic_um,
-                    _local_row_id(row, columns, path, row_number),
-                )
-    return groups, {
-        "files_read": files_read,
-        "missing_aliases": missing_aliases,
-        "rows_read": rows_read,
-        "excluded_outside_model_support": excluded,
-        "unique_keys": len(groups),
-    }
-
-
 def _collect_local_hc50(
     hemopi2_dir: Path,
     *,
@@ -614,55 +542,28 @@ def _values_differ(first: float, second: float) -> bool:
     return not math.isclose(first, second, rel_tol=1e-9, abs_tol=1e-12)
 
 
-def _merge_mic(
+def _build_qmap_mic_rows(
     qmap: Mapping[tuple[str, str], LabelGroup],
-    local: Mapping[tuple[str, str], LabelGroup],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+) -> tuple[list[dict[str, Any]], dict[str, int | str]]:
+    """Build MIC rows solely from curated QMAP/DBAASP labels."""
+
     rows: list[dict[str, Any]] = []
-    conflicts: list[dict[str, Any]] = []
-    overlap_count = 0
-    for sequence, species in sorted(set(qmap) | set(local)):
-        key = (sequence, species)
-        if key in qmap:
-            preferred = qmap[key]
-            source = "QMAP"
-            if key in local:
-                overlap_count += 1
-                other_value = local[key].consensus
-                if _values_differ(preferred.consensus, other_value):
-                    conflicts.append(
-                        {
-                            "Property": "MIC",
-                            "Sequence": sequence,
-                            "Species": species,
-                            "PreferredSource": "QMAP",
-                            "PreferredValue_uM": preferred.consensus,
-                            "OtherSource": "CurrentMIC",
-                            "OtherValue_uM": other_value,
-                            "Log10Difference": math.log10(other_value)
-                            - math.log10(preferred.consensus),
-                        }
-                    )
-        else:
-            preferred = local[key]
-            source = "CurrentMIC"
+    for sequence, species in sorted(qmap):
+        preferred = qmap[(sequence, species)]
         rows.append(
             {
                 "Sequence": sequence,
                 "Species": species,
                 "MIC_uM": preferred.consensus,
-                "Source": source,
+                "Source": "QMAP",
                 "Source_IDs": preferred.joined_ids,
                 "SourceRows": preferred.source_rows,
             }
         )
-    return rows, conflicts, {
+    return rows, {
+        "source": "QMAP/DBAASP only",
         "qmap_keys": len(qmap),
-        "local_keys": len(local),
-        "overlap_keys": overlap_count,
-        "local_keys_added": len(set(local) - set(qmap)),
         "output_rows": len(rows),
-        "label_conflicts": len(conflicts),
     }
 
 
@@ -804,7 +705,6 @@ def _build_split_rows(
 def build_property_data(
     *,
     qmap_dir: str | Path,
-    current_mic_dir: str | Path,
     hemopi2_dir: str | Path,
     mic_output: str | Path,
     hc50_output: str | Path,
@@ -830,7 +730,6 @@ def build_property_data(
 
     paths = BuildPaths(
         qmap_dir=Path(qmap_dir).resolve(),
-        current_mic_dir=Path(current_mic_dir).resolve(),
         hemopi2_dir=Path(hemopi2_dir).resolve(),
         mic_csv=Path(mic_output).resolve(),
         hc50_csv=Path(hc50_output).resolve(),
@@ -866,21 +765,16 @@ def build_property_data(
         maximum_length=maximum_length,
     )
     qmap_mic, qmap_hc50 = _collect_qmap_labels(supported_qmap)
-    local_mic, local_mic_report = _collect_local_mic(
-        paths.current_mic_dir,
-        minimum_length=minimum_length,
-        maximum_length=maximum_length,
-    )
     local_hc50, local_hc50_report = _collect_local_hc50(
         paths.hemopi2_dir,
         minimum_length=minimum_length,
         maximum_length=maximum_length,
     )
 
-    mic_rows, mic_conflicts, mic_report = _merge_mic(qmap_mic, local_mic)
+    mic_rows, mic_report = _build_qmap_mic_rows(qmap_mic)
     hc50_rows, hc50_conflicts, hc50_report = _merge_hc50(qmap_hc50, local_hc50)
     conflicts = sorted(
-        [*mic_conflicts, *hc50_conflicts],
+        hc50_conflicts,
         key=lambda row: (
             str(row["Property"]),
             str(row["Sequence"]),
@@ -980,7 +874,6 @@ def build_property_data(
         },
         "mic": {
             **mic_report,
-            "local_input": local_mic_report,
             "output_rows_by_species": dict(
                 sorted(Counter(str(row["Species"]) for row in mic_rows).items())
             ),
@@ -1016,7 +909,6 @@ def _load_build_settings(config_path: str | Path) -> tuple[dict[str, Any], Build
     outputs = _require_mapping(config.get("outputs"), "outputs")
     paths = BuildPaths(
         qmap_dir=resolve_path(base_dir, str(inputs["qmap_dir"])),
-        current_mic_dir=resolve_path(base_dir, str(inputs["current_mic_dir"])),
         hemopi2_dir=resolve_path(base_dir, str(inputs["hemopi2_dir"])),
         mic_csv=resolve_path(base_dir, str(outputs["mic_csv"])),
         hc50_csv=resolve_path(base_dir, str(outputs["hc50_csv"])),
@@ -1065,7 +957,6 @@ def _run_build(config_path: str | Path) -> dict[str, Any]:
     qmap = _require_mapping(config.get("qmap"), "qmap")
     return build_property_data(
         qmap_dir=paths.qmap_dir,
-        current_mic_dir=paths.current_mic_dir,
         hemopi2_dir=paths.hemopi2_dir,
         mic_output=paths.mic_csv,
         hc50_output=paths.hc50_csv,

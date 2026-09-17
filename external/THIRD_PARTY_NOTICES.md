@@ -23,8 +23,8 @@ published HemoPI2 prediction model during generation.
 - Upstream: <https://github.com/raghavagps/HemoPI2>
 - Pinned commit: `2b67a5c85422b25ae847100ebaa81ad586950928`
 - License: GNU General Public License v3.0, retained at
-  `data/raw/properties/hemopi2/LICENSE.txt`.
-- Provenance: `data/raw/properties/hemopi2/SOURCE_INFO.json`.
+  `data/property_predictor/hemopi2/LICENSE.txt`.
+- Provenance: `data/property_predictor/hemopi2/SOURCE_INFO.json`.
 - Citation: Rathore et al., *Prediction of hemolytic peptides and their
   hemolytic concentration*, Communications Biology 8, 176 (2025),
   <https://doi.org/10.1038/s42003-025-07615-w>.
@@ -32,8 +32,8 @@ published HemoPI2 prediction model during generation.
 The retained input files are:
 
 ```text
-data/raw/properties/hemopi2/cross_val_dataset.csv
-data/raw/properties/hemopi2/independent_dataset.csv
+data/property_predictor/hemopi2/cross_val_dataset.csv
+data/property_predictor/hemopi2/independent_dataset.csv
 ```
 
 The post-generation comparison additionally invokes the authors' frozen
@@ -70,8 +70,9 @@ are produced with the pinned `Rostlab/prot_t5_xl_half_uniref50-enc` encoder.
 
 The property-data command downloads a fixed QMAP dataset revision and uses
 `qmap-benchmark==0.1.1` to construct homology-aware development and test roles.
-QMAP consensus labels take precedence over exact local overlaps; disagreements
-remain in a separate audit report.
+MIC labels are built only from the fixed QMAP/DBAASP revision. QMAP and HemoPI2
+labels are combined only for the HC50 task; any exact-sequence disagreements
+are retained in a separate audit report.
 
 - Dataset: <https://huggingface.co/datasets/anthol42/qmap_benchmark_2025>
 - Pinned revision: `cf5ff24fd963f293ff4bc24e5933b411bec1bf33`

@@ -120,6 +120,7 @@ def main() -> None:
         min_length=minimum_training_length,
         max_length=maximum_training_length,
     )
+    sequences = list(dict.fromkeys(sequences))
     if not sequences:
         raise RuntimeError("No training sequences were loaded.")
     training_length_distribution = Counter(len(sequence) for sequence in sequences)
