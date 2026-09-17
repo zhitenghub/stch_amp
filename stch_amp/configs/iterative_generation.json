@@ -49,10 +49,6 @@
       "uncertainty_weight": 1.0,
       "ood_penalty_weight": 0.25,
       "support_k": 5
-    },
-    "audit": {
-      "mic_model_path": "${AMP_OUTPUT_ROOT}/training/properties/audit_mic_cnn.keras",
-      "hc50_model_path": "${AMP_OUTPUT_ROOT}/training/properties/audit_hc50_cnn.keras"
     }
   },
   "constraints": {
@@ -70,12 +66,14 @@
     "repair_rounds": 12
   },
   "generation": {
-    "proposal_batch_size": 256,
-    "guidance_batch_size": 320,
+    "proposal_batch_size": 512,
+    "guidance_batch_size": 128,
     "min_proposals_before_stop": 0,
     "target_selected": 1000,
+    "min_feasible_before_selection": 2000,
+    "feedback_selection_interval_batches": 4,
     "max_proposals": 20000,
-    "diversity_identity_threshold": 0.8,
+    "diversity_identity_threshold": 0.75,
     "composition_signature_size": 2,
     "composition_pool_factor": 4,
     "composition_cluster_count": 8,

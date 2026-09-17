@@ -45,21 +45,6 @@
       "transformer_blocks": 2,
       "dense_units": 128,
       "dropout": 0.1
-    },
-    "audit_mic": {
-      "model_dim": 32,
-      "convolution_filters": 64,
-      "kernel_size": 5,
-      "species_embedding_dim": 12,
-      "dense_units": 64,
-      "dropout": 0.1
-    },
-    "audit_hc50": {
-      "model_dim": 32,
-      "convolution_filters": 64,
-      "kernel_size": 5,
-      "dense_units": 64,
-      "dropout": 0.1
     }
   },
   "training": {
@@ -71,7 +56,6 @@
     "support_k": 5,
     "support_distance_quantile": 0.95,
     "support_seed": 131,
-    "audit_seed": 149,
     "epochs": 100,
     "batch_size": 128,
     "learning_rate": 0.0003,

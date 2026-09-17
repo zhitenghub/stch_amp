@@ -44,6 +44,8 @@ class CandidateGenerationConfig:
     guidance_batch_size: int = 128
     min_proposals_before_stop: int = 4096
     target_selected: int = 1000
+    min_feasible_before_selection: int = 1
+    feedback_selection_interval_batches: int = 1
     max_proposals: int = 20_000
     diversity_identity_threshold: float = 0.80
     composition_signature_size: int = 2
@@ -57,6 +59,8 @@ class CandidateGenerationConfig:
             "proposal_batch_size",
             "guidance_batch_size",
             "target_selected",
+            "min_feasible_before_selection",
+            "feedback_selection_interval_batches",
             "max_proposals",
         ):
             _positive_integer(name, getattr(self, name))
@@ -66,6 +70,8 @@ class CandidateGenerationConfig:
             or self.min_proposals_before_stop < 0
         ):
             raise ValueError("min_proposals_before_stop must be a non-negative integer.")
+        if self.min_feasible_before_selection > self.max_proposals:
+            raise ValueError("min_feasible_before_selection exceeds max_proposals.")
         if self.max_proposals < self.target_selected:
             raise ValueError("max_proposals must be at least target_selected.")
         if self.min_proposals_before_stop > self.max_proposals:

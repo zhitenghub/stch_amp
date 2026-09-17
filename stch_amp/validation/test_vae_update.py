@@ -387,8 +387,17 @@ def test_vae_update_config_rejects_invalid_feedback_length_bands(length_bands):
         VAEUpdateConfig(feedback_length_bands=length_bands)
 
 
-def test_vae_update_uses_current_history_and_replay(tmp_path):
+@pytest.mark.parametrize("replica_count", [1, 4])
+def test_vae_update_uses_current_history_and_replay(tmp_path, replica_count, four_gpu_strategy):
     tf = pytest.importorskip("tensorflow")
+
+    devices = tf.config.list_logical_devices("GPU")
+    if replica_count == 4 and len(devices) < 4:
+        pytest.skip("Requires four visible GPUs.")
+    strategy = (
+        four_gpu_strategy
+        if replica_count == 4 else tf.distribute.get_strategy()
+    )
 
     class FakePredictor:
         max_length = 8
@@ -430,6 +439,8 @@ def test_vae_update_uses_current_history_and_replay(tmp_path):
         replay,
         FakePredictor(),
         output_dir,
+        strategy=strategy,
+        property_predictors=[FakePredictor() for _ in range(replica_count)],
         current_preference_indices=np.asarray([0, 4]),
         historical_sequences=["ILKAFR", "TIKLAR", "WRLKKI"],
         historical_preference_indices=np.asarray([1, 2, 3]),
@@ -451,6 +462,7 @@ def test_vae_update_uses_current_history_and_replay(tmp_path):
         ),
     )
 
+    assert result.metrics["training_replicas"] == replica_count
     assert result.accepted
     assert Path(result.encoder_path).is_file()
     assert Path(result.decoder_path).is_file()
