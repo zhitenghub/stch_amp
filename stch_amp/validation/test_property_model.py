@@ -11,6 +11,8 @@ from stch_amp.predictors.property_model import (
     DEFAULT_SPECIES,
     DifferentiablePropertyPredictor,
     RobustObjectiveConfig,
+    SoftPhysicochemicalFeatures,
+    one_hot_inputs,
     build_hc50_audit_model,
     build_hc50_model,
     build_mic_audit_model,
@@ -24,6 +26,8 @@ from stch_amp.predictors.property_model import (
 from stch_amp.predictors.pretrain_encoder import build_property_encoder
 from stch_amp.train_properties import (
     _benchmark_aware_splits,
+    _mic_physicochemical_statistics,
+    _select_hc50_source_targets,
     _bootstrap_similarity_groups,
     _build_support_artifact,
     _soften_model_inputs,
@@ -41,6 +45,64 @@ def _model_parameters() -> dict[str, int | float]:
         "dense_units": 8,
         "dropout": 0.0,
     }
+
+
+def test_hc50_source_selection_uses_qmap_only_for_qmap_test_roles():
+    rows = pd.DataFrame(
+        {
+            "Sequence": ["AAAAA", "CCCCC", "KKKKK"],
+            "HC50_uM": [10.0, 20.0, 30.0],
+            "Source": ["HemoPI2", "HemoPI2", "QMAP"],
+            "QMAP_HC50_uM": [100.0, 200.0, np.nan],
+            "HemoPI2_HC50_uM": [10.0, 20.0, np.nan],
+        }
+    )
+    manifest = pd.DataFrame(
+        {
+            "Sequence": ["AAAAA", "CCCCC", "KKKKK"],
+            "Role": ["test", "development", "test"],
+        }
+    )
+
+    selected = _select_hc50_source_targets(rows, benchmark_manifest=manifest)
+
+    by_sequence = selected.set_index("Sequence")
+    assert by_sequence.loc["AAAAA", "HC50_uM"] == pytest.approx(100.0)
+    assert by_sequence.loc["AAAAA", "SelectedSource"] == "QMAP"
+    assert by_sequence.loc["CCCCC", "HC50_uM"] == pytest.approx(20.0)
+    assert by_sequence.loc["CCCCC", "SelectedSource"] == "HemoPI2"
+    assert by_sequence.loc["KKKKK", "HC50_uM"] == pytest.approx(30.0)
+    assert by_sequence.loc["KKKKK", "SelectedSource"] == "QMAP"
+
+
+def test_mic_descriptor_normalization_and_serialization(tmp_path):
+    tf = pytest.importorskip("tensorflow")
+    rows = pd.DataFrame({"Sequence": ["KKLL", "ACDE", "KKLL", "WWAA"]})
+    stats = _mic_physicochemical_statistics(rows, max_length=6)
+    unique = _mic_physicochemical_statistics(rows.drop_duplicates(), max_length=6)
+    assert stats == unique
+    probabilities, lengths = one_hot_inputs(["KKLL", "ACDE", "WWAA"], 6)
+    raw = SoftPhysicochemicalFeatures(6)((probabilities, lengths)).numpy()
+    np.testing.assert_allclose(stats["mean"], raw.mean(axis=0), atol=1e-6)
+    model = build_mic_model(
+        max_length=6, species_count=3,
+        physicochemical_mean=stats["mean"],
+        physicochemical_variance=stats["variance"],
+        **_model_parameters(),
+    )
+    branch = tf.keras.Model(
+        model.inputs[:2], model.get_layer("mic_physicochemical_normalization").output
+    )
+    np.testing.assert_allclose(
+        branch([probabilities, lengths]).numpy(),
+        (raw - stats["mean"]) / np.sqrt(stats["variance"]), atol=1e-5,
+    )
+    inputs = [probabilities, lengths, np.arange(3, dtype=np.int32)]
+    expected = model(inputs, training=False).numpy()
+    path = tmp_path / "mic.keras"
+    model.save(path)
+    restored = tf.keras.models.load_model(path, compile=False)
+    np.testing.assert_allclose(restored(inputs, training=False), expected, atol=1e-6)
 
 
 def test_mic_loader_reads_unique_explicit_mic_table(tmp_path):
@@ -158,6 +220,8 @@ def test_both_soft_input_models_pass_gradient_and_reload(tmp_path, species_count
     mic = build_mic_model(
         max_length=6,
         species_count=species_count,
+        physicochemical_mean=np.zeros(27),
+        physicochemical_variance=np.ones(27),
         species_embedding_dim=4,
         **_model_parameters(),
     )
@@ -253,6 +317,8 @@ def test_pretrained_encoder_is_freshly_loaded_for_each_property_model(tmp_path):
         species_count=2,
         species_embedding_dim=4,
         pretrained_encoder=mic_encoder,
+        physicochemical_mean=np.zeros(27),
+        physicochemical_variance=np.ones(27),
         **_model_parameters(),
     )
     hc50 = build_hc50_model(
@@ -429,6 +495,8 @@ def test_qmap_manifest_keeps_fixed_test_and_drops_similar_rows():
 
 def test_support_artifact_uses_labeled_training_embeddings(tmp_path):
     mic = build_mic_model(
+        physicochemical_mean=np.zeros(27),
+        physicochemical_variance=np.ones(27),
         max_length=6,
         species_count=2,
         species_embedding_dim=4,
@@ -480,6 +548,8 @@ def test_robust_objectives_are_pessimistic_saturating_and_differentiable(
     hc50_paths = []
     for index, bias in enumerate((-1.0, 1.0)):
         mic = build_mic_model(
+            physicochemical_mean=np.zeros(27),
+            physicochemical_variance=np.ones(27),
             max_length=6,
             species_count=2,
             species_embedding_dim=4,

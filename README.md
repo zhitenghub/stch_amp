@@ -19,6 +19,11 @@
 
 ## 当前生成器
 
+当前 MIC 回归器融合 Transformer 序列表征、三菌种嵌入和 27 维可微理化特征。
+理化特征仅使用 MIC 训练集的唯一序列拟合均值与方差（方差下限 1e-6），
+标准化层随模型保存，统计量及特征顺序写入 `mic_metadata.json`。
+该分支固定启用，没有消融开关；旧模型权重不会自动获得新分支，需重新训练 MIC 模型。
+
 内层固定 Decoder 与内部性质预测器，只优化潜变量。MIC 与 HC50 两目标使用五套偏好权重：`(0.20,0.80)`、`(0.35,0.65)`、`(0.50,0.50)`、`(0.65,0.35)`、`(0.80,0.20)`；每次潜空间优化 20 步。外循环用当前候选和原始肽回放更新 VAE。
 
 反馈候选默认在 1–40 aa 范围内统一筛选，不再按 11–20、21–30、31–40 aa 分配 60%／30%／10% 名额；当前反馈候选保留序列硬条件、多样性及全局组成簇上限。日志记录合格候选和入选候选的逐长度分布，不用该分布分配名额。`vae_update.feedback_length_bands` 缺省或为空列表时禁用长度配额；显式指定旧分段仅用于复现旧配置。
@@ -62,3 +67,41 @@ bash stch_amp/run.sh --experiment experiment_01 --dry-run
 生成器 VAE 当前仅使用 `data/pretraining/uniref-cropped.csv` 预训练，训练加载时筛选 1–40 aa、20 种标准氨基酸并精确去重，共 3,542,649 条序列。旧 `short_peptides.csv` 混合数据保留供历史追溯，不再作为生成器预训练输入。性质编码器预训练及迭代回放仍使用 `ampsphere_short.csv`。更换数据后需重新预训练生成器，历史权重不会自动更新。
 
 旧混合预训练数据、构建代码及切换前入口快照归档于 `backup/pretraining_uniref_ampsphere_20260917/`。当前 data 阶段仅校验已有 UniRef 输入和 AMPSphere 编码器／回放数据，不再构建混合预训练库。
+
+### 内周期潜空间优化的停止规则
+
+每个计算分片以平均总损失（STCH 性质损失 + 位移惩罚）逐步检查收敛。
+配置中 `tchebycheff.steps=50` 表示最大更新步数，`min_steps=10`，
+`patience=5`，`min_relative_improvement=0.001`。
+每次 Adam 更新和位移投影后评估损失；相对前一步之前的历史最低损失
+改善至少 0.1% 才清零停滞计数。达到最少步数后，连续五步改善不足就停止。
+任何更低损失都会保存，包括未达到 0.1% 的小幅改善；返回包括初始点在内
+总损失最低的潜变量。模型参数保持冻结。
+
+各批的 latent_guidance.json 中记录实际步数、停止原因、最佳步数与损失；
+多卡分片的具体结果位于 shards 中。final_loss 是末次评估损失，
+best_loss 对应返回的潜变量。该规则属于分片级早停，不是逐条序列独立早停。
+
+内周期若遇到缺失/非有限梯度或非有限损失，会标记失败并返回原始潜变量；
+任一多卡分片失败时整批回退。正常早停仍返回历史最佳潜变量。
+
+外周期在能收集完整反馈集（满足现有序列、多样性和组成簇规则）的模型中，
+按固定监测 STCH 损失保存 `generation/best_checkpoint.json`。
+分数绑定本轮微调前的模型；最终 summary 的 final_encoder/final_decoder 指向
+最佳检查点，last_active_encoder/last_active_decoder 保留最后活跃模型路径。
+没有合格检查点时明确记录该状态，使用最后活跃模型；全部轮次候选仍保留。
+模型权重直接引用原路径，无需复制。CNN 审计和多样性趋势尚未设置额外淘汰阈值。
+
+### 每轮反馈与最终筛选
+
+每轮仅选择 `update_candidates.csv` 用于 VAE 微调，保持五组偏好配额和现有反馈规则。
+`basic_candidates.csv` 保存该轮全部基础合格、去重后的候选；不执行每轮严格性质筛选或 CNN 审计。
+全轮基础合格候选跨轮去重后写入 `generation/all_candidates.csv` 和 FASTA。
+外循环停止判断的候选数量条件现在基于基础合格档案，而非严格性质筛选结果。
+
+迭代结束后一次性执行现有性质阈值、STCH 偏好排序和全局多样性选择，
+结果为 `generation/selected_candidates.csv`（沿用 target_selected=1000 的选择上限）。
+随后仅对最终选择结果执行 CNN 审计，输出 `selected_candidates_audited.csv`，
+双模型达标子集仍为 `final_candidates.csv`；全部基础候选始终保留以供后续重筛。
+本次未改变最终 CNN 双模型达标条件，也未启动训练。
+旧版共享脚本快照保存在 `backup/deferred_candidate_selection_20260917/`。

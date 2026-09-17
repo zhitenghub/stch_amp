@@ -575,29 +575,29 @@ def _merge_hc50(
     conflicts: list[dict[str, Any]] = []
     overlap_count = 0
     for sequence in sorted(set(qmap) | set(local)):
-        if sequence in qmap:
-            preferred = qmap[sequence]
-            source = "QMAP"
-            if sequence in local:
-                overlap_count += 1
-                other_value = local[sequence].consensus
-                if _values_differ(preferred.consensus, other_value):
-                    conflicts.append(
-                        {
-                            "Property": "HC50",
-                            "Sequence": sequence,
-                            "Species": "",
-                            "PreferredSource": "QMAP",
-                            "PreferredValue_uM": preferred.consensus,
-                            "OtherSource": "HemoPI2",
-                            "OtherValue_uM": other_value,
-                            "Log10Difference": math.log10(other_value)
-                            - math.log10(preferred.consensus),
-                        }
-                    )
-        else:
-            preferred = local[sequence]
-            source = "HemoPI2"
+        qmap_group = qmap.get(sequence)
+        hemopi2_group = local.get(sequence)
+        if qmap_group is not None and hemopi2_group is not None:
+            overlap_count += 1
+            if _values_differ(qmap_group.consensus, hemopi2_group.consensus):
+                conflicts.append(
+                    {
+                        "Property": "HC50",
+                        "Sequence": sequence,
+                        "Species": "",
+                        "SelectionRule": (
+                            "HemoPI2 for development; QMAP for QMAP test"
+                        ),
+                        "QMAPValue_uM": qmap_group.consensus,
+                        "HemoPI2Value_uM": hemopi2_group.consensus,
+                        "Log10Difference": math.log10(hemopi2_group.consensus)
+                        - math.log10(qmap_group.consensus),
+                    }
+                )
+        preferred = hemopi2_group or qmap_group
+        if preferred is None:
+            raise RuntimeError("HC50 source merge produced an empty label group.")
+        source = "HemoPI2" if hemopi2_group is not None else "QMAP"
         rows.append(
             {
                 "Sequence": sequence,
@@ -605,6 +605,12 @@ def _merge_hc50(
                 "Source": source,
                 "Source_IDs": preferred.joined_ids,
                 "SourceRows": preferred.source_rows,
+                "QMAP_HC50_uM": (
+                    qmap_group.consensus if qmap_group is not None else None
+                ),
+                "HemoPI2_HC50_uM": (
+                    hemopi2_group.consensus if hemopi2_group is not None else None
+                ),
             }
         )
     return rows, conflicts, {
@@ -614,6 +620,9 @@ def _merge_hc50(
         "local_sequences_added": len(set(local) - set(qmap)),
         "output_rows": len(rows),
         "label_conflicts": len(conflicts),
+        "selection_rule": (
+            "HemoPI2 for development; QMAP for QMAP test when available"
+        ),
     }
 
 
@@ -818,7 +827,15 @@ def build_property_data(
         mic_rows,
     )
     hc50_payload = _csv_payload(
-        ("Sequence", "HC50_uM", "Source", "Source_IDs", "SourceRows"),
+        (
+            "Sequence",
+            "HC50_uM",
+            "Source",
+            "Source_IDs",
+            "SourceRows",
+            "QMAP_HC50_uM",
+            "HemoPI2_HC50_uM",
+        ),
         hc50_rows,
     )
     conflict_payload = _csv_payload(
@@ -826,10 +843,9 @@ def build_property_data(
             "Property",
             "Sequence",
             "Species",
-            "PreferredSource",
-            "PreferredValue_uM",
-            "OtherSource",
-            "OtherValue_uM",
+            "SelectionRule",
+            "QMAPValue_uM",
+            "HemoPI2Value_uM",
             "Log10Difference",
         ),
         conflicts,

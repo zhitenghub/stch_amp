@@ -17,7 +17,10 @@ class TchebycheffConfig:
     """Settings shared by latent guidance and the VAE property loss."""
 
     enabled: bool = True
-    steps: int = 20
+    steps: int = 50
+    min_steps: int = 10
+    patience: int = 5
+    min_relative_improvement: float = 0.001
     learning_rate: float = 0.03
     smooth_temperature: float = 0.10
     preference_vectors: tuple[tuple[float, float], ...] = field(
@@ -39,8 +42,14 @@ class TchebycheffConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool) or not isinstance(self.show_progress, bool):
             raise TypeError("enabled and show_progress must be Boolean values.")
-        if self.steps < 1:
-            raise ValueError("steps must be positive.")
+        for name in ("steps", "min_steps", "patience"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer.")
+        if self.min_steps > self.steps:
+            raise ValueError("min_steps must not exceed steps (the maximum).")
+        if not math.isfinite(self.min_relative_improvement) or not 0 <= self.min_relative_improvement < 1:
+            raise ValueError("min_relative_improvement must be in [0, 1).")
         for name in (
             "learning_rate",
             "smooth_temperature",
@@ -96,6 +105,12 @@ class LatentGuidanceResult:
     mean_rms_displacement: float
     max_rms_displacement: float
     history: tuple[TchebycheffStep, ...]
+    actual_steps: int = 0
+    best_step: int = 0
+    stop_reason: str | None = None
+    initial_loss: float | None = None
+    final_loss: float | None = None
+    best_loss: float | None = None
 
 
 def preference_tensor(
@@ -217,7 +232,7 @@ def optimize_latents(
     )
 
     initial_logits = decoder(initial, training=False)
-    _, initial_objectives = property_loss_from_logits(
+    initial_property_loss, initial_objectives = property_loss_from_logits(
         initial_logits,
         lengths_tensor,
         predictor,
@@ -241,6 +256,16 @@ def optimize_latents(
         )
 
     variable = tf.Variable(values)
+    initial_loss = float(initial_property_loss.numpy())
+    if not math.isfinite(initial_loss):
+        raise ValueError("Initial latent guidance loss must be finite.")
+    best_loss = initial_loss
+    best_values = values.copy()
+    best_step = 0
+    stagnant_count = 0
+    final_loss = initial_loss
+    stop_reason = "max_steps"
+    actual_steps = 0
     optimizer = tf.keras.optimizers.Adam(config.learning_rate)
     history: list[TchebycheffStep] = []
     steps: Sequence[int] = range(1, config.steps + 1)
@@ -273,18 +298,29 @@ def optimize_latents(
             gradient_loss = loss * tf.cast(gradient_scale, loss.dtype)
         gradient = tape.gradient(gradient_loss, variable)
         if gradient is None or not bool(tf.reduce_all(tf.math.is_finite(gradient))):
-            return LatentGuidanceResult(
-                values.copy(),
-                False,
-                "nonfinite_or_missing_gradient",
-                initial_mean,
-                initial_mean,
-                0.0,
-                0.0,
-                tuple(history),
-            )
+            stop_reason = "nonfinite_or_missing_gradient"
+            break
         optimizer.apply_gradients([(gradient, variable)])
+        actual_steps = step
         _limit_displacement(variable, initial, config.max_rms_displacement)
+        # Evaluate the projected, updated point so scores and saved z agree.
+        property_loss, objectives = property_loss_from_logits(
+            decoder(variable, training=False), lengths_tensor,
+            predictor, preferences, config,
+        )
+        distance_loss = tf.reduce_mean(tf.square(variable - initial))
+        loss = property_loss + config.distance_weight * distance_loss
+        final_loss = float(loss.numpy())
+        if not math.isfinite(final_loss):
+            stop_reason = "nonfinite_loss"
+            break
+        relative_improvement = (best_loss - final_loss) / max(abs(best_loss), 1e-8)
+        significant = final_loss < best_loss and relative_improvement >= config.min_relative_improvement
+        stagnant_count = 0 if significant else stagnant_count + 1
+        if final_loss < best_loss:
+            best_loss = final_loss
+            best_values = variable.numpy().copy()
+            best_step = step
         displacement = _displacement_values(variable, initial)
         history.append(
             TchebycheffStep(
@@ -299,6 +335,21 @@ def optimize_latents(
             )
         )
 
+        if step >= config.min_steps and stagnant_count >= config.patience:
+            stop_reason = "converged"
+            break
+
+    if stop_reason in ("nonfinite_or_missing_gradient", "nonfinite_loss"):
+        return LatentGuidanceResult(
+            values.copy(), False, stop_reason, initial_mean, initial_mean,
+            0.0, 0.0, tuple(history),
+            actual_steps=int(actual_steps), best_step=int(best_step),
+            stop_reason=stop_reason, initial_loss=initial_loss,
+            final_loss=final_loss if math.isfinite(final_loss) else None,
+            best_loss=best_loss,
+        )
+
+    variable.assign(best_values)
     final_logits = decoder(variable, training=False)
     _, final_objectives = property_loss_from_logits(
         final_logits,
@@ -332,6 +383,12 @@ def optimize_latents(
         float(displacement.mean()),
         float(displacement.max()),
         tuple(history),
+        actual_steps=int(actual_steps),
+        best_step=int(best_step),
+        stop_reason=stop_reason,
+        initial_loss=initial_loss,
+        final_loss=final_loss if math.isfinite(final_loss) else None,
+        best_loss=best_loss,
     )
 
 

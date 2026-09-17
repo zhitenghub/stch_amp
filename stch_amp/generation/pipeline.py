@@ -661,6 +661,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     cycle_summaries: list[dict[str, object]] = []
     latent_centres: tuple[str, ...] = ()
     latent_centre_origins: tuple[str, ...] = ()
+    best_checkpoint: dict[str, object] | None = None
     previous_tchebycheff_loss: float | None = None
     stagnant_count = 0
     stop_reason: str | None = None
@@ -770,16 +771,6 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             batch_metrics: list[dict[str, object]] = []
             guidance_summaries: list[dict[str, object]] = []
             guidance_history: list[dict[str, object]] = []
-            selection = select_candidates(
-                pool,
-                quality_config=quality_config,
-                generation_config=generation_config,
-                preference_count=len(guidance_config.preference_vectors),
-                constraint_config=constraints,
-                composition_cluster_centroids=(
-                    composition_cluster_centroids
-                ),
-            )
             feedback_selection = select_cycle_feedback(pool)
             while True:
                 should_generate = _should_generate_more(
@@ -860,21 +851,21 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     generation.preference_indices,
                     guidance_config,
                 )
-                selection = select_candidates(
-                    pool,
-                    quality_config=quality_config,
-                    generation_config=generation_config,
-                    preference_count=len(guidance_config.preference_vectors),
-                    constraint_config=constraints,
-                    composition_cluster_centroids=(
-                        composition_cluster_centroids
-                    ),
-                )
                 feedback_selection = select_cycle_feedback(pool)
                 batch_index += 1
 
+            # Keep every basic-feasible proposal, independently of feedback quotas.
+            sequences, objectives, records, preferences, scores = pool.arrays()
+            kept = np.asarray([
+                index for index, record in enumerate(records)
+                if record.get("basic_feasible", False)
+            ], dtype=np.int32)
             selection = _annotate_selection(
-                selection,
+                CandidateSelection(
+                    tuple(sequences[index] for index in kept), objectives[kept],
+                    tuple(records[index] for index in kept), preferences[kept],
+                    scores[kept], {"basic_feasible_count": len(kept)},
+                ),
                 cycle=cycle,
                 preferences=guidance_config.preference_vectors,
                 selected_for_vae_update=False,
@@ -905,8 +896,8 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             _write_candidate_selection(
                 cycle_dir,
                 selection,
-                stem="selected_candidates",
-                fasta_prefix="selected_candidate",
+                stem="basic_candidates",
+                fasta_prefix="basic_candidate",
             )
             _write_selected_candidates(cycle_dir, feedback_selection)
             _write_candidate_selection(
@@ -950,18 +941,6 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 "batches": batch_metrics,
             }
             _write_json(cycle_dir / "candidate_collection.json", collection_metrics)
-            if audit_predictor is None:
-                audit_summary: dict[str, object] | None = None
-            else:
-                with tf.device("/CPU:0"):
-                    audit_summary = _write_independent_audit(
-                        cycle_dir / "selected_candidates_audited.csv",
-                        selection.sequences,
-                        selection.objectives,
-                        selection.records,
-                        audit_predictor,
-                        objective_config,
-                    )
             archive.add_selection(selection)
             feedback_archive.add_selection(feedback_selection)
 
@@ -969,6 +948,27 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             monitor_loss = float(
                 monitor_metrics["monitor_tchebycheff_loss"]
             )
+            # The monitor belongs to the model loaded BEFORE this cycle's update.
+            if (
+                len(feedback_selection.sequences) >= generation_config.target_selected
+                and (
+                    best_checkpoint is None
+                    or monitor_loss < float(best_checkpoint["monitor_loss"])
+                )
+            ):
+                best_checkpoint = {
+                    "cycle": cycle,
+                    "encoder": str(current_encoder),
+                    "decoder": str(current_decoder),
+                    "monitor_loss": monitor_loss,
+                    "feedback_count": len(feedback_selection.sequences),
+                    "fixed_sample_metrics": fixed_metrics,
+                    "selection_rule": (
+                        "lowest fixed-sample STCH loss among models collecting a full "
+                        "feedback set under existing sequence, diversity and cluster rules"
+                    ),
+                }
+                _write_json(output_dir / "best_checkpoint.json", best_checkpoint)
             stop = assess_iteration_stop(
                 completed_cycles=completed_cycles,
                 previous_tchebycheff_loss=previous_tchebycheff_loss,
@@ -1062,9 +1062,8 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 "cycle": cycle,
                 "fixed_sample_metrics": fixed_metrics,
                 "candidate_collection": collection_metrics,
-                "selected_candidate_count": len(selection.sequences),
+                "basic_candidate_count": len(selection.sequences),
                 "feedback_candidate_count": len(feedback_selection.sequences),
-                "independent_audit": audit_summary,
                 "cross_cycle_candidate_count": len(archive),
                 "vae_updated": vae_updated,
                 "active_encoder_after_cycle": str(current_encoder),
@@ -1078,7 +1077,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             previous_tchebycheff_loss = monitor_loss
             print(
                 f"cycle={cycle:03d} decoded={raw_count} "
-                f"selected={len(selection.sequences)} "
+                f"basic_candidates={len(selection.sequences)} "
                 f"vae_updated={vae_updated} stagnant={stagnant_count}"
             )
             if stop.should_stop:
@@ -1087,14 +1086,32 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     finally:
         evaluator.close()
 
+    last_encoder, last_decoder = current_encoder, current_decoder
+    if best_checkpoint is not None:
+        current_encoder = Path(str(best_checkpoint["encoder"]))
+        current_decoder = Path(str(best_checkpoint["decoder"]))
     _write_all_candidates(output_dir, archive)
-    sequences, objectives, records, _, _ = archive.arrays()
+    final_selection = select_candidates(
+        archive,
+        quality_config=quality_config,
+        generation_config=generation_config,
+        preference_count=len(guidance_config.preference_vectors),
+        constraint_config=constraints,
+        composition_cluster_centroids=composition_cluster_centroids,
+    )
+    _write_candidate_selection(
+        output_dir, final_selection,
+        stem="selected_candidates", fasta_prefix="selected_candidate",
+    )
+    sequences = final_selection.sequences
+    objectives = final_selection.objectives
+    records = final_selection.records
     if audit_predictor is None:
         final_audit = None
         all_candidates_audited_path = None
         final_candidates_path = None
     else:
-        all_candidates_audited_path = output_dir / "all_candidates_audited.csv"
+        all_candidates_audited_path = output_dir / "selected_candidates_audited.csv"
         final_candidates_path = output_dir / "final_candidates.csv"
         with tf.device("/CPU:0"):
             final_audit = _write_independent_audit(
@@ -1117,6 +1134,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         "cycles_completed": len(cycle_summaries),
         "stop_reason": stop_reason,
         "all_candidate_count": len(archive),
+        "global_selection": final_selection.metrics,
         "final_candidate_count": (
             None
             if final_audit is None
@@ -1143,6 +1161,13 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         "cycles": cycle_summaries,
         "final_encoder": str(current_encoder),
         "final_decoder": str(current_decoder),
+        "best_checkpoint": best_checkpoint,
+        "checkpoint_selection_status": (
+            "best_qualified_checkpoint" if best_checkpoint is not None
+            else "no_qualified_checkpoint_using_last_active"
+        ),
+        "last_active_encoder": str(last_encoder),
+        "last_active_decoder": str(last_decoder),
         "composition_cluster_reference": composition_cluster_reference,
         "property_models": {
             "mic": [

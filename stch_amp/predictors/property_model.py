@@ -376,6 +376,8 @@ def build_mic_model(
     dense_units: int = 128,
     dropout: float = 0.10,
     pretrained_encoder: keras.Model | None = None,
+    physicochemical_mean: Sequence[float],
+    physicochemical_variance: Sequence[float],
 ) -> keras.Model:
     """Build a species-conditioned soft-sequence MIC regressor."""
 
@@ -405,8 +407,27 @@ def build_mic_model(
         species_embedding_dim,
         name="mic_species_embedding",
     )(species)
+    mean = np.asarray(physicochemical_mean, dtype=np.float32)
+    variance = np.asarray(physicochemical_variance, dtype=np.float32)
+    if (
+        mean.shape != (27,) or variance.shape != (27,)
+        or not np.all(np.isfinite(mean))
+        or not np.all(np.isfinite(variance))
+        or np.any(variance < 0)
+    ):
+        raise ValueError(
+            "MIC descriptors require 27 finite training means and "
+            "non-negative variances."
+        )
+    descriptors = SoftPhysicochemicalFeatures(
+        max_length, name="mic_physicochemical_features"
+    )((probabilities, lengths))
+    descriptors = layers.Normalization(
+        axis=-1, mean=mean, variance=np.maximum(variance, 1e-6),
+        name="mic_physicochemical_normalization",
+    )(descriptors)
     combined = layers.Concatenate(name="mic_conditioned_features")(
-        [sequence_features, species_features]
+        [sequence_features, species_features, descriptors]
     )
     combined = layers.Dense(
         dense_units,
@@ -696,12 +717,21 @@ def load_hc50_rows(
         raise ValueError(f"{source} is missing columns: {sorted(missing)}")
     optional = [
         name
-        for name in ("Source", "Source_IDs", "SourceRows")
+        for name in (
+            "Source",
+            "Source_IDs",
+            "SourceRows",
+            "QMAP_HC50_uM",
+            "HemoPI2_HC50_uM",
+        )
         if name in frame.columns
     ]
     rows = frame.loc[:, ["Sequence", "HC50_uM", *optional]].copy()
     rows["Sequence"] = rows["Sequence"].astype(str)
     rows["HC50_uM"] = pd.to_numeric(rows["HC50_uM"], errors="coerce")
+    for name in ("QMAP_HC50_uM", "HemoPI2_HC50_uM"):
+        if name in rows:
+            rows[name] = pd.to_numeric(rows[name], errors="coerce")
     hc50 = rows["HC50_uM"].to_numpy(dtype=np.float64)
     valid = (
         rows["Sequence"].map(is_standard_sequence)
