@@ -49,8 +49,16 @@
   },
   "training": {
     "seed": 29,
-    "mic_ensemble_seeds": [29, 47, 71],
-    "hc50_ensemble_seeds": [31, 53, 79],
+    "mic_ensemble_seeds": [
+      29,
+      47,
+      71
+    ],
+    "hc50_ensemble_seeds": [
+      31,
+      53,
+      79
+    ],
     "bootstrap_similarity_groups": true,
     "support_reference_count": 1024,
     "support_k": 5,

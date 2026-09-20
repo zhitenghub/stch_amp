@@ -84,7 +84,16 @@ def test_two_objectives_and_cache(monkeypatch, tmp_path):
         cache_path=tmp_path / "cache.sqlite",
     )
     first = evaluator.evaluate(["ACDEFG", "HIKLMN"])
+    assert evaluator.last_cache_stats == {
+        "input_count": 2, "unique_count": 2, "cache_hits": 0, "cache_misses": 2,
+    }
     second = evaluator.evaluate(["HIKLMN", "ACDEFG"])
+    assert evaluator.last_cache_stats == {
+        "input_count": 2, "unique_count": 2, "cache_hits": 2, "cache_misses": 0,
+    }
+    evaluator.evaluate([])
+    assert evaluator.last_cache_stats["input_count"] == 0
+    assert evaluator.last_cache_stats["cache_hits"] == 0
     evaluator.close()
 
     assert first.objectives.shape == (2, 2)

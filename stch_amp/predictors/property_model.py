@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from numbers import Integral
 from pathlib import Path
@@ -42,16 +42,22 @@ DEFAULT_SPECIES = (
 
 @dataclass(frozen=True)
 class RobustObjectiveConfig:
-    """Configuration for thresholded, uncertainty-aware property objectives."""
+    """Fixed-scale, smooth, uncertainty-aware property objectives."""
 
     mic_target_um: float = 10.0
     hc50_target_um: float = 100.0
     uncertainty_weight: float = 1.0
     ood_penalty_weight: float = 0.0
     support_k: int = 5
+    mic_scale: float = 1.0
+    hc50_scale: float = 1.0
+    target_softplus_temperature: float = 0.2
 
     def __post_init__(self) -> None:
-        for name in ("mic_target_um", "hc50_target_um"):
+        for name in (
+            "mic_target_um", "hc50_target_um", "mic_scale", "hc50_scale",
+            "target_softplus_temperature",
+        ):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be positive and finite.")
@@ -65,6 +71,13 @@ class RobustObjectiveConfig:
             or self.support_k < 1
         ):
             raise ValueError("support_k must be a positive integer.")
+
+
+def smooth_target_loss(log_gap: tf.Tensor, *, scale: float, temperature: float) -> tf.Tensor:
+    """Smooth positive deficit; log_gap is positive on the undesirable side."""
+    gap = tf.convert_to_tensor(log_gap)
+    tau = tf.cast(temperature, gap.dtype)
+    return tau * tf.nn.softplus(gap / tf.cast(scale, gap.dtype) / tau)
 
 
 def _sha256_file(path: Path) -> str:
@@ -721,6 +734,7 @@ def load_hc50_rows(
             "Source",
             "Source_IDs",
             "SourceRows",
+            "DatasetRole",
             "QMAP_HC50_uM",
             "HemoPI2_HC50_uM",
         )
@@ -1467,8 +1481,16 @@ class DifferentiablePropertyPredictor:
             math.log10(self.objective_config.hc50_target_um),
             hc50_log.dtype,
         )
-        mic_target_loss = tf.nn.relu(robust_broad_mic - mic_target)
-        hc50_target_loss = tf.nn.relu(hc50_target - robust_hc50_log)
+        mic_target_loss = smooth_target_loss(
+            robust_broad_mic - mic_target,
+            scale=self.objective_config.mic_scale,
+            temperature=self.objective_config.target_softplus_temperature,
+        )
+        hc50_target_loss = smooth_target_loss(
+            hc50_target - robust_hc50_log,
+            scale=self.objective_config.hc50_scale,
+            temperature=self.objective_config.target_softplus_temperature,
+        )
 
         mic_support_distance, mic_support_excess = self._support_distance(
             probabilities,
@@ -1492,8 +1514,8 @@ class DifferentiablePropertyPredictor:
         hc50_ood_penalty = ood_weight * hc50_support_excess
         objectives = tf.stack(
             [
-                mic_target_loss + mic_ood_penalty,
-                hc50_target_loss + hc50_ood_penalty,
+                mic_target_loss + mic_ood_penalty / self.objective_config.mic_scale,
+                hc50_target_loss + hc50_ood_penalty / self.objective_config.hc50_scale,
             ],
             axis=1,
         )
@@ -1544,12 +1566,99 @@ class DifferentiablePropertyPredictor:
             axis=0,
         )
 
+    def calibrate_objective_scales(
+        self,
+        *,
+        mic_manifest_path: str | Path,
+        hc50_manifest_path: str | Path,
+        minimum_scale: float = 0.1,
+    ) -> dict[str, object]:
+        """Fit once on validation sequences, before tracing or candidate caching.
+
+        Each objective uses its own validation split. Any sequence present in
+        either test split is excluded; no test labels or predictions are used.
+        """
+        if getattr(self, "objective_calibration", None) is not None:
+            raise RuntimeError("Objective scales are frozen after calibration.")
+        if not math.isfinite(minimum_scale) or minimum_scale <= 0:
+            raise ValueError("minimum_scale must be positive and finite.")
+        paths = {
+            "mic": Path(mic_manifest_path).resolve(),
+            "hc50": Path(hc50_manifest_path).resolve(),
+        }
+        tables = {}
+        for name, path in paths.items():
+            table = pd.read_csv(path, usecols=["Sequence", "Split"])
+            if table.isna().any().any():
+                raise ValueError(f"Missing sequence or split in {path}.")
+            table["Sequence"] = table["Sequence"].map(normalize_sequence)
+            if not set(table["Split"]).issubset({"train", "validation", "test"}):
+                raise ValueError(f"Unexpected split labels in {path}.")
+            tables[name] = table
+        test_sequences = set().union(*(
+            set(table.loc[table["Split"] == "test", "Sequence"])
+            for table in tables.values()
+        ))
+        details = {}
+        scales = {}
+        for name, table in tables.items():
+            validation = set(table.loc[table["Split"] == "validation", "Sequence"])
+            train = set(table.loc[table["Split"] == "train", "Sequence"])
+            if validation & train:
+                raise ValueError(f"{name} validation sequences overlap its training split.")
+            eligible = validation - test_sequences
+            sequences = sorted(
+                sequence for sequence in eligible
+                if is_standard_sequence(sequence) and 0 < len(sequence) <= self.max_length
+            )
+            if len(sequences) < 2:
+                raise ValueError(f"Insufficient eligible {name} validation sequences for IQR.")
+            predictions = self.predict(sequences)
+            values = (
+                predictions.robust_broad_log10_mic if name == "mic"
+                else predictions.robust_log10_hc50
+            )
+            if not np.isfinite(values).all():
+                raise ValueError(f"Non-finite {name} calibration predictions.")
+            q25, q75 = np.quantile(values, [0.25, 0.75])
+            iqr = float(q75 - q25)
+            scales[name] = max(iqr, minimum_scale)
+            details[name] = {
+                "manifest_path": str(paths[name]),
+                "manifest_sha256": _sha256_file(paths[name]),
+                "validation_unique_count": len(validation),
+                "excluded_test_overlap": len(validation & test_sequences),
+                "excluded_invalid_or_length": len(eligible) - len(sequences),
+                "calibration_count": len(sequences),
+                "sequence_sha256": sha256("\n".join(sequences).encode()).hexdigest(),
+                "q25": float(q25), "q75": float(q75), "iqr": iqr,
+                "scale": scales[name], "scale_floor_applied": iqr < minimum_scale,
+                "sequences": sequences,
+            }
+        self.objective_config = replace(
+            self.objective_config, mic_scale=scales["mic"], hc50_scale=scales["hc50"],
+        )
+        self.cache_signature["robust_objectives"] = asdict(self.objective_config)
+        # Calibration provenance is part of the candidate-cache identity.
+        self.cache_signature["objective_calibration"] = {
+            name: {key: value for key, value in detail.items() if key != "sequences"}
+            for name, detail in details.items()
+        }
+        self.objective_calibration = {
+            "method": "property-specific validation robust-log10 prediction IQR",
+            "minimum_scale": minimum_scale,
+            "objectives": asdict(self.objective_config),
+            "calibration": details,
+            "predictor_signature": dict(self.cache_signature),
+        }
+        return self.objective_calibration
+
     def guidance_objectives(
         self,
         probabilities: tf.Tensor,
         lengths: tf.Tensor,
     ) -> tf.Tensor:
-        """Return robust, target-saturating minimization objectives."""
+        """Return robust, fixed-scale Softplus minimization objectives."""
 
         return self.objective_components(probabilities, lengths)["objectives"]
 

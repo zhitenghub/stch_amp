@@ -165,16 +165,16 @@ def test_build_uses_only_qmap_mic_and_creates_split_manifests(tmp_path):
     hc50_by_sequence = {row["Sequence"]: row for row in hc50_rows}
     assert float(hc50_by_sequence["AAAAA"]["HC50_uM"]) == pytest.approx(10.0)
     assert hc50_by_sequence["AAAAA"]["Source"] == "HemoPI2"
-    assert float(hc50_by_sequence["AAAAA"]["QMAP_HC50_uM"]) == pytest.approx(150.0)
-    assert float(hc50_by_sequence["AAAAA"]["HemoPI2_HC50_uM"]) == pytest.approx(10.0)
+    assert "QMAP_HC50_uM" not in hc50_by_sequence["AAAAA"]
+    assert hc50_by_sequence["AAAAA"]["DatasetRole"] == "development"
+    assert hc50_by_sequence["LLLLL"]["DatasetRole"] == "test"
+    assert {row["Source"] for row in hc50_rows} == {"HemoPI2"}
     assert float(hc50_by_sequence["KKKKK"]["HC50_uM"]) == pytest.approx(50.0)
     assert float(hc50_by_sequence["LLLLL"]["HC50_uM"]) == pytest.approx(200.0)
     assert len(hc50_by_sequence) == len(hc50_rows)
 
     conflicts = _read_csv(conflicts_path)
-    assert {(row["Property"], row["Sequence"]) for row in conflicts} == {
-        ("HC50", "AAAAA"),
-    }
+    assert conflicts == []
 
     split_zero = {
         row["Sequence"]: row["Role"]
@@ -190,7 +190,8 @@ def test_build_uses_only_qmap_mic_and_creates_split_manifests(tmp_path):
     assert "not five cross-validation folds" in report["qmap"]["split_semantics"]
     assert report["mic"]["source"] == "QMAP/DBAASP only"
     assert report["mic"]["qmap_keys"] == 2
-    assert report["hc50"]["local_sequences_added"] == 2
+    assert report["hc50"]["source"] == "HemoPI2"
+    assert report["hc50"]["output_rows"] == 3
     assert set(report["outputs"]) == {
         "mic_csv",
         "hc50_csv",

@@ -8,7 +8,9 @@ from numbers import Integral
 from typing import Mapping, Sequence
 
 import numpy as np
+from rapidfuzz.distance import Levenshtein
 from scipy.cluster.vq import kmeans2, vq
+from scipy.optimize import Bounds, LinearConstraint, milp
 
 from ..sequence.fasta_utils import AMINO_ACIDS
 from ..sequence.sequence_constraints import (
@@ -16,6 +18,7 @@ from ..sequence.sequence_constraints import (
     ConstraintConfig,
     evaluate_sequence,
     net_charge,
+    composition_limits_metrics,
 )
 from ..vae.tchebycheff import TchebycheffConfig
 from .candidate_quality import CandidateQualityConfig, candidate_quality_mask
@@ -53,8 +56,27 @@ class CandidateGenerationConfig:
     composition_cluster_count: int = 0
     composition_reference_path: str | None = None
     seed: int = 2025
+    feedback_composition_limits: bool = False
+    recent_feedback_cycles: int = 3
+    feedback_max_rkw_fraction: float = 0.30
+    feedback_max_trp_fraction: float = 0.05
+    feedback_max_median_charge_density: float = 0.22
+    feedback_rkw_tail_threshold: float = 0.45
+    feedback_trp_tail_threshold: float = 0.10
+    feedback_max_tail_fraction: float = 0.10
+    feedback_solver_time_limit: float = 30.0
 
     def __post_init__(self) -> None:
+        _positive_integer("recent_feedback_cycles", self.recent_feedback_cycles)
+        for name in (
+            "feedback_max_rkw_fraction", "feedback_max_trp_fraction",
+            "feedback_max_median_charge_density", "feedback_rkw_tail_threshold",
+            "feedback_trp_tail_threshold", "feedback_max_tail_fraction",
+        ):
+            if not 0 <= getattr(self, name) <= 1:
+                raise ValueError(f"{name} must be in [0, 1].")
+        if not math.isfinite(self.feedback_solver_time_limit) or self.feedback_solver_time_limit <= 0:
+            raise ValueError("feedback_solver_time_limit must be positive and finite.")
         for name in (
             "proposal_batch_size",
             "guidance_batch_size",
@@ -289,21 +311,8 @@ class CandidateArchive(CandidatePool):
 
 
 def _edit_distance(left: str, right: str) -> int:
-    if len(left) < len(right):
-        left, right = right, left
-    previous = list(range(len(right) + 1))
-    for row, left_value in enumerate(left, start=1):
-        current = [row]
-        for column, right_value in enumerate(right, start=1):
-            current.append(
-                min(
-                    current[-1] + 1,
-                    previous[column] + 1,
-                    previous[column - 1] + (left_value != right_value),
-                )
-            )
-        previous = current
-    return previous[-1]
+    # BK-tree traversal requires the exact metric, not a cutoff approximation.
+    return Levenshtein.distance(left, right)
 
 
 def _identity(left: str, right: str) -> float:
@@ -358,7 +367,8 @@ class _DiversityIndex:
             distance = _edit_distance(sequence, node.sequence)
             if (
                 distance <= radius
-                and _identity(sequence, node.sequence) >= self.identity_threshold
+                and 1.0 - distance / max(len(sequence), len(node.sequence), 1)
+                >= self.identity_threshold
             ):
                 return False
             lower = distance - radius
@@ -1171,6 +1181,124 @@ def select_candidates(
     )
 
 
+def _select_composition_constrained_feedback(
+    pool: CandidatePool, *, config: CandidateGenerationConfig,
+    preference_count: int, constraints: ConstraintConfig,
+    centroids: np.ndarray, cluster_cap_fraction: float,
+    references: Sequence[str],
+) -> CandidateSelection:
+    """Minimize total STCH with exact quotas and whole-set composition bounds.
+
+    Diversity is enforced before solving. A time-limited feasible solution is
+    usable only after all linear constraints are checked again. Failure to find
+    a solution is not a proof that no alternative diversity shortlist exists.
+    """
+    sequences, objectives, records, preferences, scores = pool.arrays()
+    target = config.target_selected
+    if target % preference_count:
+        raise ValueError("Feedback target must be divisible by preference count.")
+    diversity = _DiversityIndex(config.diversity_identity_threshold)
+    for sequence in references:
+        diversity.add(sequence)
+    eligible = []
+    for index in np.argsort(scores, kind="stable"):
+        sequence = sequences[index]
+        if (not records[index].get("basic_feasible", False)
+                or not np.all(np.isfinite(objectives[index]))
+                or not np.isfinite(scores[index])
+                or not evaluate_sequence(sequence, constraints).feasible
+                or not diversity.accepts(sequence)):
+            continue
+        eligible.append(int(index))
+        diversity.add(sequence)
+    indices = np.asarray(eligible, dtype=np.int32)
+    metrics: dict[str, object] = {
+        "pool_size": len(sequences), "quality_count": len(indices),
+        "target_selected": target, "target_reached": False,
+        "selected_count": 0, "selected_by_preference": [0] * preference_count,
+        "selection_method": "constrained_total_stch",
+        "solver_status": "insufficient_candidates",
+        "diversity_reference_count": len(references),
+    }
+    kept = np.empty(0, dtype=np.int32)
+    if len(indices) >= target:
+        chosen_sequences = [sequences[i] for i in indices]
+        lengths = np.asarray([len(s) for s in chosen_sequences], dtype=float)
+        composition = [composition_limits_metrics(s) for s in chosen_sequences]
+        rkw = np.asarray([row["rkw_fraction"] for row in composition])
+        trp = np.asarray([row["trp_fraction"] for row in composition])
+        density = np.asarray([row["charge_density"] for row in composition])
+        rows, lower, upper = [], [], []
+
+        def bound(values: np.ndarray, lo: float, hi: float) -> None:
+            rows.append(values)
+            lower.append(lo)
+            upper.append(hi)
+
+        for preference in range(preference_count):
+            bound((preferences[indices] == preference).astype(float),
+                  target // preference_count, target // preference_count)
+        bound(lengths * (rkw - config.feedback_max_rkw_fraction), -np.inf, 0)
+        bound(lengths * (trp - config.feedback_max_trp_fraction), -np.inf, 0)
+        # More than half at/below the limit guarantees the usual even-N median.
+        bound((density <= config.feedback_max_median_charge_density + 1e-12).astype(float),
+              target // 2 + 1, np.inf)
+        tail_cap = math.floor(target * config.feedback_max_tail_fraction)
+        bound((rkw > config.feedback_rkw_tail_threshold + 1e-12).astype(float), 0, tail_cap)
+        bound((trp > config.feedback_trp_tail_threshold + 1e-12).astype(float), 0, tail_cap)
+        labels = _composition_cluster_labels(
+            chosen_sequences, np.arange(len(indices)), centroids=centroids,
+            constraints=constraints,
+        )
+        for cluster in range(len(centroids)):
+            bound((labels == cluster).astype(float), 0, math.ceil(target * cluster_cap_fraction))
+        matrix = np.asarray(rows)
+        result = milp(
+            scores[indices], integrality=np.ones(len(indices)),
+            bounds=Bounds(0, 1), constraints=LinearConstraint(matrix, lower, upper),
+            options={"time_limit": config.feedback_solver_time_limit},
+        )
+        metrics["solver_status"] = int(result.status)
+        metrics["solver_message"] = str(result.message)
+        if result.x is not None:
+            binary = np.rint(result.x)
+            actual = matrix @ binary
+            valid = (np.all(np.abs(result.x - binary) < 1e-5)
+                     and np.all((binary == 0) | (binary == 1))
+                     and np.all(actual >= np.asarray(lower) - 1e-8)
+                     and np.all(actual <= np.asarray(upper) + 1e-8))
+            if valid:
+                kept = indices[binary == 1]
+    selected_sequences = tuple(sequences[i] for i in kept)
+    metrics.update({
+        "selected_count": len(kept), "target_reached": len(kept) == target,
+        "selected_by_preference": [int(np.sum(preferences[kept] == p)) for p in range(preference_count)],
+        "composition_limits_satisfied": len(kept) == target,
+        **sequence_composition_metrics(selected_sequences),
+    })
+    if selected_sequences:
+        total_length = sum(map(len, selected_sequences))
+        metrics["feedback_rkw_fraction"] = sum(sum(s.count(a) for a in "RKW") for s in selected_sequences) / total_length
+        metrics["feedback_trp_fraction"] = sum(s.count("W") for s in selected_sequences) / total_length
+        metrics["feedback_median_charge_density"] = float(np.median([
+            composition_limits_metrics(s)["charge_density"] for s in selected_sequences
+        ]))
+        selected_composition = [composition_limits_metrics(s) for s in selected_sequences]
+        metrics["feedback_rkw_tail_count"] = sum(
+            row["rkw_fraction"] > config.feedback_rkw_tail_threshold + 1e-12
+            for row in selected_composition
+        )
+        metrics["feedback_trp_tail_count"] = sum(
+            row["trp_fraction"] > config.feedback_trp_tail_threshold + 1e-12
+            for row in selected_composition
+        )
+        metrics["feedback_cluster_counts"] = [
+            int(np.sum(labels[binary == 1] == cluster)) for cluster in range(len(centroids))
+        ]
+    return CandidateSelection(selected_sequences, objectives[kept],
+                              tuple(records[i] for i in kept), preferences[kept], scores[kept], metrics)
+
+
 def _normalized_feedback_length_bands(
     length_bands: Sequence[Sequence[int | float]],
 ) -> tuple[tuple[int, int, float], ...]:
@@ -1277,6 +1405,13 @@ def select_feedback_candidates(
     if rank_by_stch:
         if length_bands:
             raise ValueError("STCH feedback ranking does not use length quotas.")
+        if generation_config.feedback_composition_limits:
+            return _select_composition_constrained_feedback(
+                pool, config=generation_config, preference_count=preference_count,
+                constraints=constraints, centroids=centroids,
+                cluster_cap_fraction=cluster_cap_fraction,
+                references=diversity_reference_sequences,
+            )
         selection = select_candidates(
             pool,
             quality_config=quality_config,

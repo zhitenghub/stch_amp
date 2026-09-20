@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from numbers import Integral
 from typing import Sequence
 
@@ -11,6 +11,7 @@ import numpy as np
 import tensorflow as tf
 
 from ..vae.tchebycheff import (
+    LatentGuidanceKernel,
     LatentGuidanceResult,
     TchebycheffConfig,
     optimize_latents,
@@ -24,6 +25,10 @@ class GuidanceWorker:
     device: str
     decoder: object
     predictor: object
+    # One entry per worker; decoder variables are synchronized between cycles.
+    kernels: dict[tuple[TchebycheffConfig, int], LatentGuidanceKernel] = field(
+        default_factory=dict, repr=False, compare=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -110,6 +115,12 @@ def _run_shard(
     total_count: int,
 ) -> LatentGuidanceResult:
     with tf.device(worker.device):
+        key = (config, latents.shape[1])
+        if key not in worker.kernels:
+            worker.kernels.clear()
+            worker.kernels[key] = LatentGuidanceKernel(
+                worker.decoder, worker.predictor, config, latents.shape[1],
+            )
         return optimize_latents(
             worker.decoder,
             worker.predictor,
@@ -118,6 +129,7 @@ def _run_shard(
             config,
             preference_offset=preference_offset + shard.start,
             gradient_scale=shard.size / total_count,
+            kernel=worker.kernels[key],
         )
 
 

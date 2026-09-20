@@ -58,10 +58,13 @@ def assess_iteration_stop(
     final_candidate_count: int,
     previous_stagnant_count: int,
     config: IterationStopConfig,
+    effective_update_count: int | None = None,
 ) -> IterationStopDecision:
     """Update patience after evaluating a fixed latent monitor sample."""
 
     _integer("completed_cycles", completed_cycles, minimum=1)
+    if effective_update_count is not None:
+        _integer("effective_update_count", effective_update_count, minimum=0)
     if not math.isfinite(float(current_tchebycheff_loss)):
         raise ValueError("current_tchebycheff_loss must be finite.")
     if previous_tchebycheff_loss is not None and not math.isfinite(
@@ -89,6 +92,7 @@ def assess_iteration_stop(
     maximum_reached = completed_cycles >= config.max_cycles
     converged = bool(
         completed_cycles >= config.min_cycles
+        and (effective_update_count is None or effective_update_count >= config.min_cycles - 1)
         and final_candidate_count >= config.min_final_candidates
         and stagnant_count >= config.patience
     )
@@ -105,6 +109,7 @@ def assess_iteration_stop(
         stagnant_count,
         {
             "completed_cycles": completed_cycles,
+            "effective_update_count": effective_update_count,
             "current_tchebycheff_loss": current_tchebycheff_loss,
             "tchebycheff_loss_decrease": loss_decrease,
             "minimum_tchebycheff_loss_decrease": (

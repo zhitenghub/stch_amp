@@ -26,6 +26,97 @@ PREFERENCES = (
 )
 
 
+def test_feedback_solver_enforces_whole_set_bounds_and_exact_preferences():
+    rng = np.random.default_rng(15)
+    sequences = []
+    preferences = []
+    values = []
+    for preference in range(5):
+        for template, loss in (("RRKKWWACDEFGHILMNPQS", 0.1),
+                               ("ACDEFGHIKLMNPQRSTVYAA", 0.8)):
+            for _ in range(4):
+                sequences.append("".join(rng.permutation(list(template))))
+                preferences.append(preference)
+                values.append([loss, loss])
+    pool = CandidatePool()
+    pool.add(sequences, np.asarray(values), [_quality_record(s) for s in sequences],
+             preferences, _tchebycheff())
+    config = CandidateGenerationConfig(
+        target_selected=10, feedback_composition_limits=True,
+        diversity_identity_threshold=0.65,
+    )
+    selected = select_feedback_candidates(
+        pool, quality_config=CandidateQualityConfig(), generation_config=config,
+        preference_count=5, rank_by_stch=True,
+    )
+    assert selected.metrics["target_reached"]
+    assert selected.metrics["selected_by_preference"] == [2] * 5
+    assert selected.metrics["feedback_rkw_fraction"] <= 0.3 + 1e-10
+    assert selected.metrics["feedback_trp_fraction"] <= 0.05 + 1e-10
+    assert selected.metrics["feedback_median_charge_density"] <= 0.22
+    # The solver can balance high- and low-W candidates, unlike a prefix cap.
+    assert any("W" in sequence for sequence in selected.sequences)
+
+
+def test_feedback_solver_does_not_backfill_missing_preference():
+    sequences = ("ACDEFGHIKLMNPQRSTVY", "YVTSRQPNMLKIHGFEDCA")
+    pool = CandidatePool()
+    pool.add(sequences, np.ones((2, 2)), [_quality_record(s) for s in sequences],
+             [0, 0], _tchebycheff())
+    selected = select_feedback_candidates(
+        pool, quality_config=CandidateQualityConfig(), preference_count=2,
+        generation_config=CandidateGenerationConfig(
+            target_selected=2, feedback_composition_limits=True,
+        ), rank_by_stch=True,
+    )
+    assert not selected.sequences
+    assert not selected.metrics["target_reached"]
+
+
+def test_composition_hard_limits_include_boundaries_and_histidine_definition():
+    from stch_amp.sequence.sequence_constraints import evaluate_sequence
+    config = ConstraintConfig(max_rkw_fraction=0.5, max_trp_fraction=0.15,
+                              max_charge_density=0.4)
+    result = evaluate_sequence("RRKKWWACDEFGHILMNPQS", config)
+    assert result.feasible
+    assert result.metrics["charge_density"] == pytest.approx(0.1)
+    assert result.metrics["net_charge"] == pytest.approx(2.1)
+    result = evaluate_sequence("RRKKWWWWACDEFGHILMNP", config)
+    assert "trp_fraction_above_maximum" in result.reasons
+
+
+@pytest.mark.parametrize("threshold", [0.0, 0.7, 0.75, 0.8, 1.0])
+def test_compiled_distance_and_tree_match_exact_reference(threshold):
+    from itertools import product
+    from stch_amp.generation.candidate_selection import _DiversityIndex, _edit_distance
+
+    def reference(left, right):
+        previous = list(range(len(right) + 1))
+        for row, residue in enumerate(left, 1):
+            current = [row]
+            for column, other in enumerate(right, 1):
+                current.append(min(current[-1] + 1, previous[column] + 1,
+                                   previous[column - 1] + (residue != other)))
+            previous = current
+        return previous[-1]
+
+    sequences = ["".join(pair) for size in range(5) for pair in product("AK", repeat=size)]
+    for left in sequences:
+        for right in sequences:
+            assert _edit_distance(left, right) == reference(left, right)
+    index = _DiversityIndex(threshold)
+    accepted = []
+    for sequence in [*sequences, *reversed(sequences)]:
+        expected = all(
+            1.0 - reference(sequence, other) / max(len(sequence), len(other), 1) < threshold
+            for other in accepted
+        )
+        assert index.accepts(sequence) == expected
+        if expected:
+            index.add(sequence)
+            accepted.append(sequence)
+
+
 def _tchebycheff() -> TchebycheffConfig:
     return TchebycheffConfig(
         preference_vectors=PREFERENCES,
