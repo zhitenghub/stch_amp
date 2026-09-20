@@ -11,20 +11,47 @@ from stch_amp.generation.candidate_selection import (
     CandidateSelection,
 )
 from stch_amp.generation.pipeline import (
+    FinalHarvestConfig,
     _choose_latent_centres,
+    _final_harvest_should_run,
     _load_dbaasp_composition_reference,
     _monitor_tchebycheff_metrics,
     _next_proposal_batch_size,
     _summarize_decoded_lengths,
     _should_generate_more,
     _validate_decoder_length_mode,
+    _updated_monitor_decision,
 )
 from stch_amp.vae.decoder_utils import DECODER_LENGTH_MODE
 from stch_amp.vae.tchebycheff import TchebycheffConfig
 from stch_amp.vae.vae_update import VAEUpdateConfig
+from stch_amp.generation.progress import IterationStopConfig
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("improvement,expected", [(0.0, False), (0.0019, False), (0.002, True), (0.01, True)])
+def test_updated_monitor_accepts_only_sufficient_stch_improvement(improvement, expected):
+    objectives = np.asarray([[0.5, 0.6], [0.4, 0.8]])
+    feasible = np.ones(2, dtype=bool)
+    guidance = TchebycheffConfig()
+    loss = _monitor_tchebycheff_metrics(objectives, feasible, guidance)["monitor_tchebycheff_loss"]
+    accepted, metrics = _updated_monitor_decision(
+        objectives, feasible, previous_loss=loss + improvement,
+        guidance=guidance, stopping=IterationStopConfig(),
+    )
+    assert accepted is expected
+    assert metrics["monitor_loss_decrease"] == pytest.approx(improvement)
+
+
+def test_updated_monitor_rejects_no_feasible_samples():
+    accepted, metrics = _updated_monitor_decision(
+        np.zeros((2, 2)), [False, False], previous_loss=1.0,
+        guidance=TchebycheffConfig(), stopping=IterationStopConfig(),
+    )
+    assert not accepted
+    assert metrics["monitor_rejection"] == "no_finite_feasible_monitor_samples"
 
 
 def test_repository_generation_config_matches_candidate_schema():
@@ -41,6 +68,36 @@ def test_repository_generation_config_matches_candidate_schema():
     )
     assert config["vae"]["local_fraction"] == pytest.approx(0.5)
     assert update_config.feedback_cluster_cap_fraction == pytest.approx(0.3)
+    assert config["final_harvest"] == {
+        "enabled": True,
+        "target_candidates": 5000,
+        "max_proposals": 30000,
+        "only_on_converged": True,
+        "automatic_global_selection": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "expected"),
+    [("converged", True), ("max_cycles_reached", False), ("interrupted", False), (None, False)],
+)
+def test_final_harvest_runs_only_after_normal_convergence(stop_reason, expected):
+    assert _final_harvest_should_run(
+        FinalHarvestConfig(enabled=True, only_on_converged=True),
+        stop_reason=stop_reason,
+    ) is expected
+
+
+def test_final_harvest_can_be_enabled_for_other_stop_reasons():
+    assert _final_harvest_should_run(
+        FinalHarvestConfig(enabled=True, only_on_converged=False),
+        stop_reason="max_cycles_reached",
+    )
+
+
+def test_final_harvest_requires_a_reachable_target():
+    with pytest.raises(ValueError, match="at least target_candidates"):
+        FinalHarvestConfig(target_candidates=5000, max_proposals=4999)
 
 
 def test_proposal_budget_ends_with_exact_partial_batch():

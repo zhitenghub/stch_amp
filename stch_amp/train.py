@@ -19,6 +19,42 @@ from .sequence.fasta_utils import (
 PROJECT_DIR = Path(__file__).resolve().parent
 
 
+def pretraining_stopping_callbacks(
+    *, minimum_epochs: int, epochs: int, patience: int, min_delta: float,
+) -> list[object]:
+    """Delay stagnation monitoring but restore the best weights from all epochs."""
+    from tensorflow import keras
+
+    if epochs < 1 or not 0 <= minimum_epochs <= epochs:
+        raise ValueError("training.minimum_epochs must be between zero and epochs.")
+    if patience < 0 or not math.isfinite(min_delta) or min_delta < 0:
+        raise ValueError("Early-stopping patience and finite min_delta must be non-negative.")
+
+    class RestoreGlobalBest(keras.callbacks.Callback):
+        def on_train_begin(self, logs=None):
+            self.best_loss = math.inf
+            self.best_weights = None
+
+        def on_epoch_end(self, epoch, logs=None):
+            loss = float((logs or {}).get("val_loss", math.inf))
+            if math.isfinite(loss) and loss < self.best_loss:
+                self.best_loss = loss
+                self.best_weights = self.model.get_weights()
+
+        def on_train_end(self, logs=None):
+            if self.best_weights is not None:
+                self.model.set_weights(self.best_weights)
+
+    return [
+        keras.callbacks.EarlyStopping(
+            monitor="val_loss", mode="min", patience=patience,
+            min_delta=min_delta, start_from_epoch=minimum_epochs,
+            restore_best_weights=False,
+        ),
+        RestoreGlobalBest(),
+    ]
+
+
 def exact_sequence_group_split(
     sequences: list[str],
     *,
@@ -166,16 +202,13 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     early_stopping_patience = int(train_config["early_stopping_patience"])
     early_stopping_min_delta = float(train_config["early_stopping_min_delta"])
-    if early_stopping_patience < 0:
-        raise ValueError("training.early_stopping_patience must be non-negative.")
-    if early_stopping_min_delta < 0.0:
-        raise ValueError("training.early_stopping_min_delta must be non-negative.")
+    minimum_epochs = int(train_config.get("minimum_epochs", 0))
     callbacks = [
-        keras.callbacks.EarlyStopping(
-            monitor="val_loss",
+        *pretraining_stopping_callbacks(
+            minimum_epochs=minimum_epochs,
+            epochs=int(train_config["epochs"]),
             patience=early_stopping_patience,
             min_delta=early_stopping_min_delta,
-            restore_best_weights=True,
         ),
         keras.callbacks.TerminateOnNaN(),
         keras.callbacks.CSVLogger(str(output_dir / "vae_training_log.csv")),
@@ -257,6 +290,8 @@ def main() -> None:
         "seed": seed,
         "tensorflow_deterministic_ops": True,
         "epochs_requested": int(train_config["epochs"]),
+        "minimum_epochs": minimum_epochs,
+        "best_checkpoint_scope": "all_epochs_including_warmup; minimum_val_loss",
         "epochs_completed": int(len(history.history["loss"])),
         "early_stopping_patience": early_stopping_patience,
         "early_stopping_min_delta": early_stopping_min_delta,

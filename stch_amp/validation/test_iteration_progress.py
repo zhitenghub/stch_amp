@@ -121,3 +121,14 @@ def test_maximum_cycle_stops_regardless_of_progress_or_candidate_count():
 
     assert decision.should_stop
     assert decision.reason == "max_cycles_reached"
+
+
+@pytest.mark.parametrize("updates,expected", [(9, False), (10, True)])
+def test_stagnation_waits_for_ten_effective_updates(updates, expected):
+    decision = assess_iteration_stop(
+        completed_cycles=20, previous_tchebycheff_loss=0.5,
+        current_tchebycheff_loss=0.5, final_candidate_count=1000,
+        previous_stagnant_count=4, effective_update_count=updates,
+        config=IterationStopConfig(min_cycles=11, max_cycles=60, patience=5),
+    )
+    assert decision.should_stop is expected

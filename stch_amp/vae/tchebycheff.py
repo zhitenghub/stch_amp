@@ -200,6 +200,82 @@ def _limit_displacement(
     latents.assign(initial + difference * scale[:, None])
 
 
+class LatentGuidanceKernel:
+    """Reusable tensor graphs owned by one device worker and model pair.
+
+    Graphs contain no optimizer state. Each batch still gets a fresh Adam;
+    model weights are read at execution time. Batch size can vary without
+    retracing. Eager execution is retained for reference tests and direct calls.
+    """
+
+    def __init__(
+        self, decoder: object, predictor: object, config: TchebycheffConfig,
+        latent_dim: int, *, compiled: bool = True,
+    ) -> None:
+        self.decoder = decoder
+        self.predictor = predictor
+        self.config = config
+        self.latent_dim = latent_dim
+        signature = [
+            tf.TensorSpec([None, latent_dim], tf.float32),
+            tf.TensorSpec([None, latent_dim], tf.float32),
+            tf.TensorSpec([None], tf.int32),
+            tf.TensorSpec([None, 2], tf.float32),
+        ]
+        self.evaluate = self._evaluate
+        self.gradient = self._gradient
+        if compiled:
+            self.evaluate = tf.function(
+                self._evaluate, input_signature=signature, autograph=False,
+            )
+            self.gradient = tf.function(
+                self._gradient,
+                input_signature=[*signature, tf.TensorSpec([], tf.float32)],
+                autograph=False,
+            )
+
+    def _loss(
+        self, latents: tf.Tensor, initial: tf.Tensor, lengths: tf.Tensor,
+        preferences: tf.Tensor,
+    ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
+        property_loss, objectives = property_loss_from_logits(
+            self.decoder(latents, training=False), lengths,
+            self.predictor, preferences, self.config,
+        )
+        distance = tf.reduce_mean(tf.square(latents - initial))
+        loss = property_loss + self.config.distance_weight * distance
+        return loss, property_loss, distance, objectives
+
+    def _evaluate(
+        self, latents: tf.Tensor, initial: tf.Tensor, lengths: tf.Tensor,
+        preferences: tf.Tensor,
+    ) -> tf.Tensor:
+        loss, property_loss, distance, objectives = self._loss(
+            latents, initial, lengths, preferences,
+        )
+        displacement = _displacement_values(latents, initial)
+        means = tf.reduce_mean(objectives, axis=0)
+        # Transfer the seven diagnostics together rather than synchronizing
+        # the host separately for every scalar at every optimization step.
+        return tf.stack([
+            loss, property_loss, distance, means[0], means[1],
+            tf.reduce_mean(displacement), tf.reduce_max(displacement),
+        ])
+
+    def _gradient(
+        self, latents: tf.Tensor, initial: tf.Tensor, lengths: tf.Tensor,
+        preferences: tf.Tensor, gradient_scale: tf.Tensor,
+    ) -> tuple[tf.Tensor, tf.Tensor]:
+        with tf.GradientTape(watch_accessed_variables=False) as tape:
+            tape.watch(latents)
+            loss, _, _, _ = self._loss(latents, initial, lengths, preferences)
+            scaled_loss = loss * gradient_scale
+        gradient = tape.gradient(scaled_loss, latents)
+        if gradient is None:
+            return tf.zeros_like(latents), tf.constant(False)
+        return gradient, tf.reduce_all(tf.math.is_finite(gradient))
+
+
 def optimize_latents(
     decoder: object,
     predictor: object,
@@ -209,6 +285,7 @@ def optimize_latents(
     *,
     preference_offset: int = 0,
     gradient_scale: float = 1.0,
+    kernel: LatentGuidanceKernel | None = None,
 ) -> LatentGuidanceResult:
     """Optimize only latent coordinates; Decoder and predictor stay frozen."""
 
@@ -231,18 +308,21 @@ def optimize_latents(
         offset=preference_offset,
     )
 
-    initial_logits = decoder(initial, training=False)
-    initial_property_loss, initial_objectives = property_loss_from_logits(
-        initial_logits,
-        lengths_tensor,
-        predictor,
-        preferences,
-        config,
-    )
-    initial_mean = tuple(
-        float(value)
-        for value in tf.reduce_mean(initial_objectives, axis=0).numpy()
-    )
+    if kernel is None:
+        kernel = LatentGuidanceKernel(
+            decoder, predictor, config, values.shape[1], compiled=False,
+        )
+    elif (
+        kernel.decoder is not decoder or kernel.predictor is not predictor
+        or kernel.config != config or kernel.latent_dim != values.shape[1]
+    ):
+        raise ValueError(
+            "Guidance kernel must match the models, config and latent dimension."
+        )
+    initial_metrics = kernel.evaluate(
+        initial, initial, lengths_tensor, preferences,
+    ).numpy()
+    initial_mean = tuple(float(value) for value in initial_metrics[3:5])
     if not config.enabled:
         return LatentGuidanceResult(
             values.copy(),
@@ -256,11 +336,11 @@ def optimize_latents(
         )
 
     variable = tf.Variable(values)
-    initial_loss = float(initial_property_loss.numpy())
+    initial_loss = float(initial_metrics[0])
     if not math.isfinite(initial_loss):
         raise ValueError("Initial latent guidance loss must be finite.")
     best_loss = initial_loss
-    best_values = values.copy()
+    best_values = tf.identity(initial)
     best_step = 0
     stagnant_count = 0
     final_loss = initial_loss
@@ -284,33 +364,21 @@ def optimize_latents(
             leave=False,
         )
     for step in steps:
-        with tf.GradientTape() as tape:
-            logits = decoder(variable, training=False)
-            property_loss, objectives = property_loss_from_logits(
-                logits,
-                lengths_tensor,
-                predictor,
-                preferences,
-                config,
-            )
-            distance_loss = tf.reduce_mean(tf.square(variable - initial))
-            loss = property_loss + config.distance_weight * distance_loss
-            gradient_loss = loss * tf.cast(gradient_scale, loss.dtype)
-        gradient = tape.gradient(gradient_loss, variable)
-        if gradient is None or not bool(tf.reduce_all(tf.math.is_finite(gradient))):
+        gradient, finite_gradient = kernel.gradient(
+            variable.read_value(), initial, lengths_tensor, preferences,
+            tf.convert_to_tensor(gradient_scale, dtype=tf.float32),
+        )
+        if not bool(finite_gradient):
             stop_reason = "nonfinite_or_missing_gradient"
             break
         optimizer.apply_gradients([(gradient, variable)])
         actual_steps = step
         _limit_displacement(variable, initial, config.max_rms_displacement)
         # Evaluate the projected, updated point so scores and saved z agree.
-        property_loss, objectives = property_loss_from_logits(
-            decoder(variable, training=False), lengths_tensor,
-            predictor, preferences, config,
-        )
-        distance_loss = tf.reduce_mean(tf.square(variable - initial))
-        loss = property_loss + config.distance_weight * distance_loss
-        final_loss = float(loss.numpy())
+        metrics = kernel.evaluate(
+            variable.read_value(), initial, lengths_tensor, preferences,
+        ).numpy()
+        final_loss = float(metrics[0])
         if not math.isfinite(final_loss):
             stop_reason = "nonfinite_loss"
             break
@@ -319,19 +387,18 @@ def optimize_latents(
         stagnant_count = 0 if significant else stagnant_count + 1
         if final_loss < best_loss:
             best_loss = final_loss
-            best_values = variable.numpy().copy()
+            best_values = tf.identity(variable)
             best_step = step
-        displacement = _displacement_values(variable, initial)
         history.append(
             TchebycheffStep(
                 step=int(step),
-                loss=float(loss.numpy()),
-                property_loss=float(property_loss.numpy()),
-                distance_loss=float(distance_loss.numpy()),
-                mean_f1=float(tf.reduce_mean(objectives[:, 0]).numpy()),
-                mean_f2=float(tf.reduce_mean(objectives[:, 1]).numpy()),
-                mean_rms_displacement=float(tf.reduce_mean(displacement).numpy()),
-                max_rms_displacement=float(tf.reduce_max(displacement).numpy()),
+                loss=final_loss,
+                property_loss=float(metrics[1]),
+                distance_loss=float(metrics[2]),
+                mean_f1=float(metrics[3]),
+                mean_f2=float(metrics[4]),
+                mean_rms_displacement=float(metrics[5]),
+                max_rms_displacement=float(metrics[6]),
             )
         )
 
@@ -350,14 +417,9 @@ def optimize_latents(
         )
 
     variable.assign(best_values)
-    final_logits = decoder(variable, training=False)
-    _, final_objectives = property_loss_from_logits(
-        final_logits,
-        lengths_tensor,
-        predictor,
-        preferences,
-        config,
-    )
+    final_metrics = kernel.evaluate(
+        variable.read_value(), initial, lengths_tensor, preferences,
+    ).numpy()
     final_values = np.asarray(variable.numpy(), dtype=np.float32)
     if not np.all(np.isfinite(final_values)):
         return LatentGuidanceResult(
@@ -372,7 +434,7 @@ def optimize_latents(
         )
     displacement = np.sqrt(np.mean(np.square(final_values - values), axis=1))
     final_mean = tuple(
-        float(value) for value in tf.reduce_mean(final_objectives, axis=0).numpy()
+        float(value) for value in final_metrics[3:5]
     )
     return LatentGuidanceResult(
         final_values,
@@ -393,6 +455,7 @@ def optimize_latents(
 
 
 __all__ = [
+    "LatentGuidanceKernel",
     "LatentGuidanceResult",
     "TchebycheffConfig",
     "TchebycheffStep",

@@ -5,12 +5,15 @@ from __future__ import annotations
 import csv
 import json
 import math
-from dataclasses import asdict, dataclass, field
+import random
+from dataclasses import asdict, dataclass, field, replace
 from numbers import Integral
 from pathlib import Path
+from time import perf_counter
 from typing import Mapping, Sequence
 
 import numpy as np
+from rapidfuzz.distance import Levenshtein
 
 from ..reproducibility import set_global_determinism
 from ..sequence.fasta_utils import (
@@ -182,25 +185,10 @@ class VAEUpdateResult:
 
 
 def _normalized_edit_distance(left: str, right: str) -> float:
+    """Exact unit-cost edit distance divided by the longer sequence length."""
     if left == right:
         return 0.0
-    if not left or not right:
-        return 1.0
-    if len(left) > len(right):
-        left, right = right, left
-    previous = list(range(len(left) + 1))
-    for row, right_residue in enumerate(right, start=1):
-        current = [row]
-        for column, left_residue in enumerate(left, start=1):
-            current.append(
-                min(
-                    current[-1] + 1,
-                    previous[column] + 1,
-                    previous[column - 1] + (left_residue != right_residue),
-                )
-            )
-        previous = current
-    return previous[-1] / max(len(left), len(right))
+    return Levenshtein.distance(left, right) / max(len(left), len(right))
 
 
 def _cluster_count(sequences: Sequence[str], identity_threshold: float) -> int:
@@ -574,6 +562,189 @@ def _training_source_counts(
     )
 
 
+def _build_update_step(
+    encoder: object,
+    decoder: object,
+    optimizer: object,
+    strategy: object,
+    predictors: Sequence[object],
+    config: VAEUpdateConfig,
+    guidance: TchebycheffConfig,
+    cycle_seed: object,
+) -> object:
+    """Build one dynamic-batch distributed graph for this trainer."""
+    import tensorflow as tf
+
+    from .seq_vae import kl_divergence, masked_sparse_ce
+
+    weights = [*encoder.trainable_weights, *decoder.trainable_weights]
+    replica_count = strategy.num_replicas_in_sync
+    preference_vectors = tf.constant(guidance.preference_vectors, tf.float32)
+
+    def replica_step(
+        tokens: tf.Tensor,
+        guided: tf.Tensor,
+        batch_preference_indices: tf.Tensor,
+        local_count: tf.Tensor,
+        global_count: tf.Tensor,
+        global_guided_count: tf.Tensor,
+    ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
+        """Weight by global counts and clip only after summing replica gradients."""
+
+        replica = tf.distribute.get_replica_context()
+        replica_index = (
+            int(tf.get_static_value(replica.replica_id_in_sync_group))
+            if replica is not None else 0
+        )
+        with tf.GradientTape() as tape:
+            z_mean, z_log_var, _ = encoder(tokens, training=True)
+            # Runtime seed avoids capturing the first cycle's random seed.
+            noise = tf.random.stateless_normal(tf.shape(z_mean), seed=tf.stack([
+                cycle_seed,
+                tf.cast(optimizer.iterations, tf.int64) * replica_count + replica_index,
+            ]))
+            z = z_mean + tf.exp(0.5 * z_log_var) * noise
+            logits = decoder(z, training=True)
+            reconstruction = masked_sparse_ce(tokens, logits)
+            kl = kl_divergence(z_mean, z_log_var)
+            guided_logits = tf.boolean_mask(logits, guided)
+            guided_lengths = tf.boolean_mask(
+                tf.reduce_sum(tf.cast(tokens != 0, tf.int32), axis=1),
+                guided,
+            )
+            guided_count = tf.shape(guided_logits)[0]
+
+            def guided_loss() -> tf.Tensor:
+                preferences = tf.gather(
+                    preference_vectors,
+                    tf.boolean_mask(batch_preference_indices, guided),
+                )
+                value, _ = property_loss_from_logits(
+                    guided_logits,
+                    guided_lengths,
+                    predictors[replica_index],
+                    preferences,
+                    guidance,
+                )
+                return value
+
+            property_loss = tf.cond(
+                guided_count > 0, guided_loss, lambda: tf.constant(0.0, tf.float32),
+            )
+            sample_fraction = tf.math.divide_no_nan(local_count, global_count)
+            guided_fraction = tf.math.divide_no_nan(
+                tf.cast(guided_count, tf.float32), global_guided_count,
+            )
+            reconstruction *= sample_fraction
+            kl *= sample_fraction
+            property_loss *= guided_fraction
+            loss = (
+                reconstruction + config.beta * kl
+                + config.property_loss_weight * property_loss
+            )
+        gradients = tape.gradient(loss, weights)
+        if any(gradient is None for gradient in gradients):
+            raise RuntimeError("VAE update produced a disconnected trainable weight.")
+        gradients = [tf.convert_to_tensor(gradient) for gradient in gradients]
+        if replica is not None:
+            gradients = replica.all_reduce("sum", gradients)
+        clipped, _ = tf.clip_by_global_norm(gradients, config.gradient_clip_norm)
+        # Keras sums gradients across replicas again in apply_gradients.
+        optimizer.apply_gradients(zip(
+            [gradient / replica_count for gradient in clipped], weights,
+        ))
+        return loss, reconstruction, kl, property_loss
+
+    local_signature = (
+        tf.TensorSpec([None, config.max_length], tf.int32),
+        tf.TensorSpec([None], tf.bool),
+        tf.TensorSpec([None], tf.int32),
+        tf.TensorSpec([], tf.float32),
+    )
+    signature = tuple(local_signature for _ in range(replica_count))
+
+    @tf.function(input_signature=[
+        signature, tf.TensorSpec([], tf.float32), tf.TensorSpec([], tf.float32),
+    ])
+    def distributed_step(inputs, global_count, global_guided_count):
+        distributed = strategy.experimental_distribute_values_from_function(
+            lambda context: inputs[context.replica_id_in_sync_group],
+        )
+        return strategy.run(
+            replica_step, args=(*distributed, global_count, global_guided_count),
+        )
+
+    return distributed_step
+
+
+class VAEUpdateTrainer:
+    """Run-scoped graph cache; weights and Adam state reset for every update."""
+
+    def __init__(self, *, determinism_initialized: bool = False) -> None:
+        self.determinism_initialized = determinism_initialized
+        self.key = None
+        self.encoder = None
+        self.decoder = None
+        self.optimizer = None
+        self.initial_optimizer_values = ()
+        self.step = None
+        self.cycle_seed = None
+
+    def prepare(
+        self,
+        encoder_path: str | Path,
+        decoder_path: str | Path,
+        strategy: object,
+        predictors: Sequence[object],
+        config: VAEUpdateConfig,
+        guidance: TchebycheffConfig,
+    ) -> bool:
+        """Reload the adopted checkpoint, including non-trainable RNG state."""
+        import tensorflow as tf
+        from tensorflow import keras
+
+        from .seq_vae import load_decoder, load_encoder
+
+        key = (
+            replace(config, seed=0), guidance, id(strategy),
+            tuple(id(predictor) for predictor in predictors),
+        )
+        if self.key is not None and self.key != key:
+            raise ValueError("Cached VAE trainer requires unchanged training configuration and models.")
+        with strategy.scope():
+            source_encoder = load_encoder(str(encoder_path))
+            source_decoder = load_decoder(str(decoder_path))
+            reused = self.key is not None
+            if not reused:
+                self.encoder, self.decoder = source_encoder, source_decoder
+                self.optimizer = keras.optimizers.Adam(config.learning_rate)
+                self.optimizer.build([
+                    *self.encoder.trainable_weights, *self.decoder.trainable_weights,
+                ])
+                self.initial_optimizer_values = tuple(
+                    variable.numpy().copy() for variable in self.optimizer.variables
+                )
+                self.cycle_seed = tf.Variable(config.seed, dtype=tf.int64, trainable=False)
+                self.step = _build_update_step(
+                    self.encoder, self.decoder, self.optimizer, strategy, predictors,
+                    config, guidance, self.cycle_seed,
+                )
+                self.key = key
+            else:
+                for target, source in (
+                    (self.encoder, source_encoder), (self.decoder, source_decoder),
+                ):
+                    if (target.to_json() != source.to_json()
+                            or len(target.variables) != len(source.variables)):
+                        raise ValueError("Cached VAE trainer checkpoint architecture changed.")
+                    for variable, incoming in zip(target.variables, source.variables):
+                        variable.assign(incoming)
+                for variable, initial in zip(self.optimizer.variables, self.initial_optimizer_values):
+                    variable.assign(initial)
+                self.cycle_seed.assign(config.seed)
+        return reused
+
+
 def update_vae(
     encoder_path: str | Path,
     decoder_path: str | Path,
@@ -589,13 +760,14 @@ def update_vae(
     guidance_config: TchebycheffConfig | None = None,
     strategy: object | None = None,
     property_predictors: Sequence[object] | None = None,
+    trainer: VAEUpdateTrainer | None = None,
 ) -> VAEUpdateResult:
     """Fine-tune the VAE with current, historical and replay peptides."""
 
+    update_started = perf_counter()
     import tensorflow as tf
     from tensorflow import keras
 
-    from .seq_vae import kl_divergence, load_decoder, load_encoder, masked_sparse_ce
 
     config = config or VAEUpdateConfig()
     guidance = guidance_config or TchebycheffConfig()
@@ -715,101 +887,37 @@ def update_vae(
         max_length=config.max_length,
     )
 
-    set_global_determinism(config.seed, tf)
+    preparation_seconds = perf_counter() - update_started
+    model_setup_started = perf_counter()
+    trainer = trainer or VAEUpdateTrainer()
+    if not trainer.determinism_initialized:
+        set_global_determinism(config.seed, tf)
+        trainer.determinism_initialized = True
+    else:
+        # Reset host RNGs for model loading (including Dropout seed creation),
+        # without tf.random.set_seed(), which clears TF's execution cache.
+        random.seed(config.seed)
+        np.random.seed(config.seed)
     strategy = strategy or tf.distribute.get_strategy()
     predictors = tuple(property_predictors) if property_predictors is not None else (property_predictor,)
     replica_count = strategy.num_replicas_in_sync
     if len(predictors) != replica_count:
         raise ValueError("VAE update needs one property predictor per training replica.")
-    with strategy.scope():
-        encoder = load_encoder(str(encoder_path))
-        decoder = load_decoder(str(decoder_path))
-        optimizer = keras.optimizers.Adam(config.learning_rate)
-        weights = [*encoder.trainable_weights, *decoder.trainable_weights]
-        optimizer.build(weights)
+    trainer_reused = trainer.prepare(
+        encoder_path, decoder_path, strategy, predictors, config, guidance,
+    )
+    encoder, decoder = trainer.encoder, trainer.decoder
+    distributed_step = trainer.step
     latent_dim = int(encoder.output_shape[0][-1])
     if int(decoder.output_shape[1]) != config.max_length:
         raise ValueError("VAE Decoder length does not match vae_update.max_length.")
     if int(getattr(property_predictor, "max_length")) != config.max_length:
         raise ValueError("Property predictor and VAE must use the same max_length.")
-    preference_vectors = tf.convert_to_tensor(
-        guidance.preference_vectors,
-        dtype=tf.float32,
-    )
-
-    def replica_step(
-        tokens: tf.Tensor,
-        guided: tf.Tensor,
-        batch_preference_indices: tf.Tensor,
-        local_count: tf.Tensor,
-        global_count: tf.Tensor,
-        global_guided_count: tf.Tensor,
-    ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
-        """Weight by global counts and clip only after summing replica gradients."""
-
-        replica = tf.distribute.get_replica_context()
-        replica_index = (
-            int(tf.get_static_value(replica.replica_id_in_sync_group))
-            if replica is not None else 0
-        )
-        with tf.GradientTape() as tape:
-            z_mean, z_log_var, z = encoder(tokens, training=True)
-            logits = decoder(z, training=True)
-            reconstruction = masked_sparse_ce(tokens, logits)
-            kl = kl_divergence(z_mean, z_log_var)
-            guided_logits = tf.boolean_mask(logits, guided)
-            guided_lengths = tf.boolean_mask(
-                tf.reduce_sum(tf.cast(tokens != 0, tf.int32), axis=1),
-                guided,
-            )
-            guided_count = tf.shape(guided_logits)[0]
-
-            def guided_loss() -> tf.Tensor:
-                preferences = tf.gather(
-                    preference_vectors,
-                    tf.boolean_mask(batch_preference_indices, guided),
-                )
-                value, _ = property_loss_from_logits(
-                    guided_logits,
-                    guided_lengths,
-                    predictors[replica_index],
-                    preferences,
-                    guidance,
-                )
-                return value
-
-            property_loss = tf.cond(
-                guided_count > 0, guided_loss, lambda: tf.constant(0.0, tf.float32),
-            )
-            sample_fraction = tf.math.divide_no_nan(local_count, global_count)
-            guided_fraction = tf.math.divide_no_nan(
-                tf.cast(guided_count, tf.float32), global_guided_count,
-            )
-            reconstruction *= sample_fraction
-            kl *= sample_fraction
-            property_loss *= guided_fraction
-            loss = (
-                reconstruction + config.beta * kl
-                + config.property_loss_weight * property_loss
-            )
-        gradients = tape.gradient(loss, weights)
-        if any(gradient is None for gradient in gradients):
-            raise RuntimeError("VAE update produced a disconnected trainable weight.")
-        gradients = [tf.convert_to_tensor(gradient) for gradient in gradients]
-        if replica is not None:
-            gradients = replica.all_reduce("sum", gradients)
-        clipped, _ = tf.clip_by_global_norm(gradients, config.gradient_clip_norm)
-        # Keras sums gradients across replicas again in apply_gradients.
-        optimizer.apply_gradients(zip(
-            [gradient / replica_count for gradient in clipped], weights,
-        ))
-        return loss, reconstruction, kl, property_loss
-
-    @tf.function(reduce_retracing=True)
-    def distributed_step(inputs, global_count, global_guided_count):
-        return strategy.run(replica_step, args=(*inputs, global_count, global_guided_count))
+    model_setup_seconds = perf_counter() - model_setup_started
 
     history: list[dict[str, float | int]] = []
+    step_seconds: list[float] = []
+    training_started = perf_counter()
     batches_per_epoch = math.ceil(total / config.batch_size)
     for epoch in range(1, config.epochs + 1):
         epoch_order = rng.permutation(total)
@@ -833,8 +941,7 @@ def update_vae(
             )
             shards = np.array_split(np.arange(len(indices)), replica_count)
 
-            def replica_inputs(context):
-                shard = shards[context.replica_id_in_sync_group]
+            def replica_inputs(shard):
                 count = len(shard)
                 # An empty last shard contributes zero without evaluating empty model tensors.
                 selected = shard if count else np.asarray([0])
@@ -845,7 +952,8 @@ def update_vae(
                     tf.constant(float(count)),
                 )
 
-            distributed = strategy.experimental_distribute_values_from_function(replica_inputs)
+            distributed = tuple(replica_inputs(shard) for shard in shards)
+            step_started = perf_counter()
             result = distributed_step(
                 distributed, tf.constant(float(len(indices))),
                 tf.cast(tf.reduce_sum(tf.cast(guided, tf.int32)), tf.float32),
@@ -854,6 +962,8 @@ def update_vae(
                 name: float(strategy.reduce(tf.distribute.ReduceOp.SUM, value, axis=None).numpy())
                 for name, value in zip(("loss", "reconstruction", "kl", "property"), result)
             }
+            # Reading reduced tensors above synchronizes the measured GPU work.
+            step_seconds.append(perf_counter() - step_started)
             if not all(math.isfinite(value) for value in values.values()):
                 raise RuntimeError("VAE update produced a non-finite loss.")
             for name, value in values.items():
@@ -870,8 +980,11 @@ def update_vae(
             }
         )
 
+    training_seconds = perf_counter() - training_started
+    validation_started = perf_counter()
     reconstruction = _reconstruction_loss(encoder, decoder, validation_tokens)
     kl = _mean_kl(encoder, validation_tokens)
+    validation_seconds = perf_counter() - validation_started
     reasons: list[str] = []
     if not math.isfinite(reconstruction):
         reasons.append("updated_reconstruction_loss_nonfinite")
@@ -880,6 +993,7 @@ def update_vae(
     elif kl / max(latent_dim, 1) < config.min_kl_per_dimension:
         reasons.append("latent_kl_below_minimum")
     candidate_references = [*current, *historical]
+    diagnostics_started = perf_counter()
     generation = _generation_metrics(
         decoder,
         latent_dim=latent_dim,
@@ -888,12 +1002,31 @@ def update_vae(
         seed=config.seed,
         reference_sequences=candidate_references,
     )
+    diagnostics_seconds = perf_counter() - diagnostics_started
+    saving_started = perf_counter()
     output_dir.mkdir(parents=True, exist_ok=True)
     output_encoder = output_dir / "encoder.keras"
     output_decoder = output_dir / "decoder.keras"
     encoder.save(output_encoder)
     decoder.save(output_decoder)
     metrics: dict[str, object] = {
+        "timing_seconds": {
+            "data_preparation": preparation_seconds,
+            "model_and_optimizer_setup": model_setup_seconds,
+            "training_total": training_seconds,
+            "first_training_step": step_seconds[0] if step_seconds else 0.0,
+            "remaining_training_steps_total": sum(step_seconds[1:]),
+            "remaining_training_steps_mean": (
+                float(np.mean(step_seconds[1:])) if len(step_seconds) > 1 else 0.0
+            ),
+            "validation": validation_seconds,
+            "generation_diagnostics": diagnostics_seconds,
+            "model_save": perf_counter() - saving_started,
+            "total_before_metadata_write": perf_counter() - update_started,
+        },
+        "training_step_count": len(step_seconds),
+        "training_graph_reused": trainer_reused,
+        "training_function_trace_count": distributed_step.experimental_get_tracing_count(),
         "training_replicas": replica_count,
         "accepted": not reasons,
         "training_examples": total,
@@ -944,7 +1077,7 @@ def update_vae(
         "source_decoder": str(decoder_path.resolve()),
         "loss": (
             "reconstruction + beta * KL + property_loss_weight * "
-            "smooth_Tchebycheff(robust_saturated_MIC, robust_saturated_HC50)"
+            "smooth_Tchebycheff(fixed_scale_softplus_MIC, fixed_scale_softplus_HC50)"
         ),
         "property_loss_scope": (
             "current-cycle and historical candidates; original preference "

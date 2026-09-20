@@ -421,10 +421,9 @@ def _source_id(record: Mapping[str, Any]) -> str:
 
 def _collect_qmap_labels(
     records: Sequence[Mapping[str, Any]],
-) -> tuple[dict[tuple[str, str], LabelGroup], dict[str, LabelGroup]]:
+) -> dict[tuple[str, str], LabelGroup]:
     selected_species = set(SPECIES_BY_ALIAS.values())
     mic: dict[tuple[str, str], LabelGroup] = {}
-    hc50: dict[str, LabelGroup] = {}
     for record in records:
         sequence = str(record["sequence"])
         source_id = _source_id(record)
@@ -439,13 +438,7 @@ def _collect_qmap_labels(
                 _positive_consensus(values, f"{source_id} / {species}"),
                 source_id,
             )
-        hc50_values = record.get("hemolytic_hc50")
-        if hc50_values is not None:
-            hc50.setdefault(sequence, LabelGroup()).add(
-                _positive_consensus(hc50_values, f"{source_id} / HC50"),
-                source_id,
-            )
-    return mic, hc50
+    return mic
 
 
 def _column_lookup(fieldnames: Sequence[str] | None, path: Path) -> dict[str, str]:
@@ -567,62 +560,32 @@ def _build_qmap_mic_rows(
     }
 
 
-def _merge_hc50(
-    qmap: Mapping[str, LabelGroup],
+def _build_hemopi2_hc50_rows(
     local: Mapping[str, LabelGroup],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Preserve HemoPI2 labels and official development/test membership."""
     rows: list[dict[str, Any]] = []
-    conflicts: list[dict[str, Any]] = []
-    overlap_count = 0
-    for sequence in sorted(set(qmap) | set(local)):
-        qmap_group = qmap.get(sequence)
-        hemopi2_group = local.get(sequence)
-        if qmap_group is not None and hemopi2_group is not None:
-            overlap_count += 1
-            if _values_differ(qmap_group.consensus, hemopi2_group.consensus):
-                conflicts.append(
-                    {
-                        "Property": "HC50",
-                        "Sequence": sequence,
-                        "Species": "",
-                        "SelectionRule": (
-                            "HemoPI2 for development; QMAP for QMAP test"
-                        ),
-                        "QMAPValue_uM": qmap_group.consensus,
-                        "HemoPI2Value_uM": hemopi2_group.consensus,
-                        "Log10Difference": math.log10(hemopi2_group.consensus)
-                        - math.log10(qmap_group.consensus),
-                    }
-                )
-        preferred = hemopi2_group or qmap_group
-        if preferred is None:
-            raise RuntimeError("HC50 source merge produced an empty label group.")
-        source = "HemoPI2" if hemopi2_group is not None else "QMAP"
-        rows.append(
-            {
-                "Sequence": sequence,
-                "HC50_uM": preferred.consensus,
-                "Source": source,
-                "Source_IDs": preferred.joined_ids,
-                "SourceRows": preferred.source_rows,
-                "QMAP_HC50_uM": (
-                    qmap_group.consensus if qmap_group is not None else None
-                ),
-                "HemoPI2_HC50_uM": (
-                    hemopi2_group.consensus if hemopi2_group is not None else None
-                ),
-            }
-        )
-    return rows, conflicts, {
-        "qmap_sequences": len(qmap),
-        "local_sequences": len(local),
-        "overlap_sequences": overlap_count,
-        "local_sequences_added": len(set(local) - set(qmap)),
+    for sequence, group in sorted(local.items()):
+        files = {source.rsplit(":", 1)[0] for source in group.source_ids}
+        if files == {"cross_val_dataset.csv"}:
+            role = "development"
+        elif files == {"independent_dataset.csv"}:
+            role = "test"
+        else:
+            raise ValueError(f"HemoPI2 sequence has overlapping or unknown source files: {sequence}")
+        rows.append({
+            "Sequence": sequence,
+            "HC50_uM": group.consensus,
+            "Source": "HemoPI2",
+            "Source_IDs": group.joined_ids,
+            "SourceRows": group.source_rows,
+            "DatasetRole": role,
+        })
+    return rows, {
+        "source": "HemoPI2",
         "output_rows": len(rows),
-        "label_conflicts": len(conflicts),
-        "selection_rule": (
-            "HemoPI2 for development; QMAP for QMAP test when available"
-        ),
+        "role_counts": dict(Counter(row["DatasetRole"] for row in rows)),
+        "selection_rule": "HemoPI2 original labels; official independent test held out",
     }
 
 
@@ -773,7 +736,7 @@ def build_property_data(
         minimum_length=minimum_length,
         maximum_length=maximum_length,
     )
-    qmap_mic, qmap_hc50 = _collect_qmap_labels(supported_qmap)
+    qmap_mic = _collect_qmap_labels(supported_qmap)
     local_hc50, local_hc50_report = _collect_local_hc50(
         paths.hemopi2_dir,
         minimum_length=minimum_length,
@@ -781,18 +744,10 @@ def build_property_data(
     )
 
     mic_rows, mic_report = _build_qmap_mic_rows(qmap_mic)
-    hc50_rows, hc50_conflicts, hc50_report = _merge_hc50(qmap_hc50, local_hc50)
-    conflicts = sorted(
-        hc50_conflicts,
-        key=lambda row: (
-            str(row["Property"]),
-            str(row["Sequence"]),
-            str(row["Species"]),
-        ),
-    )
-    all_sequences = {
-        str(row["Sequence"]) for row in [*mic_rows, *hc50_rows]
-    }
+    hc50_rows, hc50_report = _build_hemopi2_hc50_rows(local_hc50)
+    conflicts: list[dict[str, Any]] = []
+    all_sequences = {str(row["Sequence"]) for row in mic_rows}
+
 
     masker = identity_masker or _official_identity_mask
     split_payloads: dict[Path, bytes] = {}
@@ -833,8 +788,7 @@ def build_property_data(
             "Source",
             "Source_IDs",
             "SourceRows",
-            "QMAP_HC50_uM",
-            "HemoPI2_HC50_uM",
+            "DatasetRole",
         ),
         hc50_rows,
     )

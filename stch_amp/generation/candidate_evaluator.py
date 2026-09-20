@@ -106,6 +106,7 @@ class CandidateEvaluator:
             json.dumps(payload, sort_keys=True).encode("utf-8")
         ).hexdigest()
         self.cache = PredictionCache(cache_path)
+        self.last_cache_stats: dict[str, int] = {}
 
     def close(self) -> None:
         self.cache.close()
@@ -328,6 +329,10 @@ class CandidateEvaluator:
 
     def evaluate(self, sequences: Sequence[str]) -> EvaluationBatch:
         normalized = tuple(normalize_sequence(sequence) for sequence in sequences)
+        self.last_cache_stats = {
+            "input_count": len(normalized), "unique_count": 0,
+            "cache_hits": 0, "cache_misses": 0,
+        }
         if not normalized:
             return EvaluationBatch(
                 (),
@@ -341,6 +346,10 @@ class CandidateEvaluator:
         missing = [
             sequence for sequence in unique if sequence not in records_by_sequence
         ]
+        self.last_cache_stats.update(
+            unique_count=len(unique), cache_hits=len(records_by_sequence),
+            cache_misses=len(missing),
+        )
         if missing:
             new_records = self._evaluate_missing(missing)
             serializable = {

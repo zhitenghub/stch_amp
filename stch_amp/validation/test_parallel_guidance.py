@@ -72,6 +72,57 @@ def test_split_guidance_shards_uses_fixed_boundaries():
     ]
 
 
+def test_compiled_worker_reuse_preserves_parallel_results():
+    import tensorflow as tf
+
+    class Decoder:
+        def __init__(self):
+            self.offset = tf.Variable(0.0)
+
+        def __call__(self, latents, training=False):
+            del training
+            value = latents[:, None, :1] + self.offset
+            logits = tf.concat([tf.zeros_like(value), value,
+                                tf.zeros((tf.shape(latents)[0], 1, 19))], axis=2)
+            return tf.tile(logits, [1, 4, 1])
+
+    class Predictor:
+        def guidance_objectives(self, probabilities, lengths):
+            del lengths
+            value = tf.reduce_mean(probabilities[:, :, 1], axis=1)
+            return tf.stack([-value, value * 0.5], axis=1)
+
+    workers = tuple(GuidanceWorker("/CPU:0", Decoder(), Predictor()) for _ in range(2))
+    config = TchebycheffConfig(steps=3, min_steps=3, show_progress=False)
+    latents = np.zeros((7, 2), dtype=np.float32)
+    lengths = np.full(7, 4, dtype=np.int32)
+    serial = optimize_latents_sharded(
+        workers[:1], latents, lengths, config, guidance_batch_size=3,
+    )
+    parallel_result = optimize_latents_sharded(
+        workers, latents, lengths, config, guidance_batch_size=3,
+    )
+    assert serial.guidance.applied and parallel_result.guidance.applied
+    np.testing.assert_allclose(serial.guidance.latents, parallel_result.guidance.latents)
+    for worker in workers:
+        assert len(worker.kernels) == 1
+        kernel = next(iter(worker.kernels.values()))
+        assert kernel.gradient.experimental_get_tracing_count() == 1
+        assert kernel.evaluate.experimental_get_tracing_count() == 1
+
+    kernels = [next(iter(worker.kernels.values())) for worker in workers]
+    for worker in workers:
+        worker.decoder.offset.assign(2.0)
+    changed = optimize_latents_sharded(
+        workers, latents, lengths, config, guidance_batch_size=3,
+    )
+    assert changed.guidance.initial_mean_objectives != parallel_result.guidance.initial_mean_objectives
+    for worker, kernel in zip(workers, kernels):
+        assert next(iter(worker.kernels.values())) is kernel
+        assert kernel.gradient.experimental_get_tracing_count() == 1
+        assert kernel.evaluate.experimental_get_tracing_count() == 1
+
+
 def test_sharded_guidance_merges_by_input_order(monkeypatch):
     calls: list[tuple[str, int, float]] = []
 
@@ -84,6 +135,7 @@ def test_sharded_guidance_merges_by_input_order(monkeypatch):
         *,
         preference_offset,
         gradient_scale,
+        kernel,
     ):
         del predictor, lengths, config
         start = int(latents[0, 0])

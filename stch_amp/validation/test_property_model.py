@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -22,12 +23,13 @@ from stch_amp.predictors.property_model import (
     load_pretrained_property_encoder,
     pairwise_ranking_loss,
     regression_metrics,
+    smooth_target_loss,
 )
 from stch_amp.predictors.pretrain_encoder import build_property_encoder
 from stch_amp.train_properties import (
     _benchmark_aware_splits,
     _mic_physicochemical_statistics,
-    _select_hc50_source_targets,
+    _prepare_hc50_splits,
     _bootstrap_similarity_groups,
     _build_support_artifact,
     _soften_model_inputs,
@@ -47,32 +49,34 @@ def _model_parameters() -> dict[str, int | float]:
     }
 
 
-def test_hc50_source_selection_uses_qmap_only_for_qmap_test_roles():
-    rows = pd.DataFrame(
-        {
-            "Sequence": ["AAAAA", "CCCCC", "KKKKK"],
-            "HC50_uM": [10.0, 20.0, 30.0],
-            "Source": ["HemoPI2", "HemoPI2", "QMAP"],
-            "QMAP_HC50_uM": [100.0, 200.0, np.nan],
-            "HemoPI2_HC50_uM": [10.0, 20.0, np.nan],
-        }
-    )
-    manifest = pd.DataFrame(
-        {
-            "Sequence": ["AAAAA", "CCCCC", "KKKKK"],
-            "Role": ["test", "development", "test"],
-        }
-    )
-
-    selected = _select_hc50_source_targets(rows, benchmark_manifest=manifest)
-
-    by_sequence = selected.set_index("Sequence")
-    assert by_sequence.loc["AAAAA", "HC50_uM"] == pytest.approx(100.0)
-    assert by_sequence.loc["AAAAA", "SelectedSource"] == "QMAP"
-    assert by_sequence.loc["CCCCC", "HC50_uM"] == pytest.approx(20.0)
-    assert by_sequence.loc["CCCCC", "SelectedSource"] == "HemoPI2"
-    assert by_sequence.loc["KKKKK", "HC50_uM"] == pytest.approx(30.0)
-    assert by_sequence.loc["KKKKK", "SelectedSource"] == "QMAP"
+def test_hc50_hemopi2_split_preserves_independent_test_and_training_statistics():
+    sequences = ["AAAAA", "CCCCC", "DDDDD", "EEEEE", "FFFFF", "GGGGG", "HHHHH", "KKKKK"]
+    rows = pd.DataFrame({
+        "Sequence": sequences,
+        "HC50_uM": [10., 20., 30., 40., 50., 60., 70., 1e6],
+        "Source": ["HemoPI2"] * 8,
+        "DatasetRole": ["development"] * 7 + ["test"],
+    })
+    rows["Log10HC50_uM"] = np.log10(rows["HC50_uM"])
+    settings = {"train_fraction": .85, "validation_fraction": .15,
+                "seed": 31, "similarity_kmer_size": 3, "similarity_jaccard_threshold": .5}
+    splits = _prepare_hc50_splits(rows, split_config=settings)
+    assert splits["test"]["Sequence"].tolist() == ["KKKKK"]
+    assert splits["test"]["HC50_uM"].tolist() == [1e6]
+    assert not set(splits["train"].Sequence) & set(splits["validation"].Sequence)
+    assert not set(splits["train"].SimilarityGroup) & set(splits["validation"].SimilarityGroup)
+    assert splits["train"].attrs["normalization"][0] == pytest.approx(splits["train"].Log10HC50_uM.mean())
+    changed = rows.copy()
+    changed.loc[7, "HC50_uM"] = 1e12
+    changed.loc[7, "Log10HC50_uM"] = 12.
+    alternate = _prepare_hc50_splits(changed, split_config=settings)
+    assert splits["train"].attrs["normalization"] == alternate["train"].attrs["normalization"]
+    mixed = rows.copy()
+    mixed.loc[0, "Source"] = "QMAP"
+    with pytest.raises(ValueError, match="HemoPI2 data only"):
+        _prepare_hc50_splits(mixed, split_config=settings)
+    with pytest.raises(ValueError, match="must not repeat"):
+        _prepare_hc50_splits(pd.concat([rows, rows.iloc[[0]]]), split_config=settings)
 
 
 def test_mic_descriptor_normalization_and_serialization(tmp_path):
@@ -540,7 +544,7 @@ def test_support_artifact_uses_labeled_training_embeddings(tmp_path):
     assert metadata["reference_source"].startswith("property-specific")
 
 
-def test_robust_objectives_are_pessimistic_saturating_and_differentiable(
+def test_robust_objectives_are_pessimistic_smooth_and_differentiable(
     tmp_path,
 ):
     tf = pytest.importorskip("tensorflow")
@@ -618,6 +622,8 @@ def test_robust_objectives_are_pessimistic_saturating_and_differentiable(
         objective_config=RobustObjectiveConfig(
             mic_target_um=1.0,
             hc50_target_um=1.0,
+            mic_scale=2.0,
+            hc50_scale=0.5,
             uncertainty_weight=1.0,
             ood_penalty_weight=0.25,
             support_k=2,
@@ -632,10 +638,16 @@ def test_robust_objectives_are_pessimistic_saturating_and_differentiable(
     )
     assert result.log10_hc50[0] == pytest.approx(2.0, abs=1e-5)
     assert result.robust_log10_hc50[0] == pytest.approx(1.0, abs=1e-5)
-    assert result.mic_target_loss[0] == pytest.approx(1.0, abs=1e-5)
-    assert result.hc50_target_loss[0] == pytest.approx(0.0, abs=1e-7)
+    assert result.mic_target_loss[0] == pytest.approx(0.2 * np.logaddexp(0, 2.5), abs=1e-5)
+    assert result.hc50_target_loss[0] == pytest.approx(0.2 * np.logaddexp(0, -10), abs=1e-7)
     assert result.mic_ood_penalty[0] > 0.0
     assert result.hc50_ood_penalty[0] > 0.0
+    assert result.objectives[0, 0] == pytest.approx(
+        result.mic_target_loss[0] + result.mic_ood_penalty[0] / 2.0,
+    )
+    assert result.objectives[0, 1] == pytest.approx(
+        result.hc50_target_loss[0] + result.hc50_ood_penalty[0] / 0.5,
+    )
 
     logits = tf.Variable(tf.zeros((1, 6, 21), dtype=tf.float32))
     with tf.GradientTape() as tape:
@@ -649,6 +661,73 @@ def test_robust_objectives_are_pessimistic_saturating_and_differentiable(
     gradient = tape.gradient(loss, logits)
     assert gradient is not None
     assert bool(tf.reduce_all(tf.math.is_finite(gradient)))
+
+
+def test_smooth_target_loss_keeps_gradient_beyond_target_and_is_stable():
+    import tensorflow as tf
+
+    gaps = tf.Variable([-1000., -0.3, 0., 0.3, 1000.])
+    with tf.GradientTape() as tape:
+        losses = smooth_target_loss(gaps, scale=0.5, temperature=0.2)
+        total = tf.reduce_sum(losses)
+    gradients = tape.gradient(total, gaps).numpy()
+    assert np.isfinite(losses.numpy()).all()
+    assert np.isfinite(gradients).all()
+    assert 0 < gradients[1] < gradients[2] < gradients[3]
+    assert gradients[2] == pytest.approx(1.0)
+    assert np.all(np.diff(losses.numpy()) > 0)
+
+
+def test_calibration_uses_only_validation_and_freezes_scales(tmp_path):
+    class Predictor(DifferentiablePropertyPredictor):
+        def __init__(self):
+            self.max_length = 40
+            self.objective_config = RobustObjectiveConfig()
+            self.cache_signature = {"model": "test-model"}
+            self.seen = []
+
+        def predict(self, sequences):
+            self.seen.append(list(sequences))
+            return SimpleNamespace(
+                robust_broad_log10_mic=np.array([1., 3.]),
+                robust_log10_hc50=np.array([2., 2.]),
+            )
+
+    mic = tmp_path / "mic.csv"
+    hc50 = tmp_path / "hc50.csv"
+    pd.DataFrame({
+        "Sequence": ["ACD", "ACE", "ACE", "ACF", "AAA", "CCC"],
+        "Split": ["validation"] * 4 + ["train", "test"],
+    }).to_csv(mic, index=False)
+    pd.DataFrame({
+        "Sequence": ["KKK", "RRR", "AAA", "ACF"],
+        "Split": ["validation", "validation", "train", "test"],
+    }).to_csv(hc50, index=False)
+    predictor = Predictor()
+    record = predictor.calibrate_objective_scales(
+        mic_manifest_path=mic, hc50_manifest_path=hc50, minimum_scale=0.1,
+    )
+    assert predictor.seen == [["ACD", "ACE"], ["KKK", "RRR"]]
+    assert predictor.objective_config.mic_scale == pytest.approx(1.)
+    assert predictor.objective_config.hc50_scale == pytest.approx(0.1)
+    assert record["calibration"]["mic"]["excluded_test_overlap"] == 1
+    assert record["calibration"]["hc50"]["scale_floor_applied"]
+    assert predictor.cache_signature["robust_objectives"]["hc50_scale"] == 0.1
+    with pytest.raises(RuntimeError, match="frozen"):
+        predictor.calibrate_objective_scales(mic_manifest_path=mic, hc50_manifest_path=hc50)
+
+    rows = pd.read_csv(mic)
+    rows.loc[len(rows)] = ["ACD", "train"]
+    rows.to_csv(mic, index=False)
+    with pytest.raises(ValueError, match="overlap"):
+        Predictor().calibrate_objective_scales(mic_manifest_path=mic, hc50_manifest_path=hc50)
+
+
+@pytest.mark.parametrize("name", ["mic_scale", "hc50_scale", "target_softplus_temperature"])
+@pytest.mark.parametrize("value", [0., -1., float("nan"), float("inf")])
+def test_smooth_objective_config_rejects_invalid_scales(name, value):
+    with pytest.raises(ValueError):
+        RobustObjectiveConfig(**{name: value})
 
 
 def test_regression_metrics_include_rank_correlation():

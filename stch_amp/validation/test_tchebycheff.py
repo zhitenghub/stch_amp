@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from stch_amp.vae.tchebycheff import (
+    LatentGuidanceKernel,
     TchebycheffConfig,
     optimize_latents,
     preference_tensor,
@@ -233,3 +234,87 @@ def test_numerical_failure_returns_original_latents(monkeypatch, failure):
     assert result.reason in ("nonfinite_loss", "nonfinite_or_missing_gradient")
     np.testing.assert_array_equal(result.latents, initial)
     assert result.max_rms_displacement == 0.0
+
+
+def test_compiled_guidance_matches_eager_and_resets_between_batches():
+    import tensorflow as tf
+
+    tf.keras.utils.set_random_seed(37)
+    inputs = tf.keras.Input((3,))
+    logits = tf.keras.layers.Reshape((4, 21))(
+        tf.keras.layers.Dense(84)(inputs)
+    )
+    decoder = tf.keras.Model(inputs, logits)
+
+    class Predictor:
+        def guidance_objectives(self, probabilities, lengths):
+            mask = tf.sequence_mask(lengths, 4, dtype=tf.float32)
+            score = tf.reduce_sum(probabilities[:, :, 1] * mask, axis=1)
+            return tf.stack([-score, score * 0.3], axis=1)
+
+    predictor = Predictor()
+    config = TchebycheffConfig(steps=12, show_progress=False)
+    kernel = LatentGuidanceKernel(decoder, predictor, config, 3)
+    weights_before = [weight.copy() for weight in decoder.get_weights()]
+    rng = np.random.default_rng(37)
+    for count in (4, 1, 4):
+        latents = rng.normal(size=(count, 3)).astype(np.float32)
+        lengths = rng.integers(1, 5, size=count, dtype=np.int32)
+        expected = optimize_latents(decoder, predictor, latents, lengths, config)
+        actual = optimize_latents(
+            decoder, predictor, latents, lengths, config, kernel=kernel,
+        )
+        repeated = optimize_latents(
+            decoder, predictor, latents, lengths, config, kernel=kernel,
+        )
+        np.testing.assert_allclose(actual.latents, expected.latents, atol=2e-6)
+        np.testing.assert_array_equal(actual.latents, repeated.latents)
+        assert actual.actual_steps == expected.actual_steps
+        assert actual.best_step == expected.best_step
+        assert actual.stop_reason == expected.stop_reason
+        assert actual.best_loss == pytest.approx(expected.best_loss, abs=1e-6)
+    assert kernel.gradient.experimental_get_tracing_count() == 1
+    assert kernel.evaluate.experimental_get_tracing_count() == 1
+    for before, after in zip(weights_before, decoder.get_weights()):
+        np.testing.assert_array_equal(before, after)
+    decoder.set_weights([weight + 0.1 for weight in weights_before])
+    expected = optimize_latents(decoder, predictor, latents, lengths, config)
+    actual = optimize_latents(decoder, predictor, latents, lengths, config, kernel=kernel)
+    np.testing.assert_allclose(actual.latents, expected.latents, atol=2e-6)
+
+
+@pytest.mark.parametrize("failure", ["gradient", "loss"])
+def test_compiled_numerical_failure_rolls_back(monkeypatch, failure):
+    import tensorflow as tf
+    import stch_amp.vae.tchebycheff as module
+
+    calls = tf.Variable(0, dtype=tf.int32, trainable=False)
+
+    def unstable_loss(logits, lengths, predictor, preferences, config):
+        del lengths, predictor, preferences, config
+        call = calls.assign_add(1)
+        value = tf.reduce_mean(tf.square(logits - 1.0))
+        if failure == "loss":
+            value = tf.cond(call == 3, lambda: value * float("nan"), lambda: value)
+        else:
+            value = tf.cond(
+                call == 4,
+                lambda: tf.sqrt(tf.reduce_sum(tf.square(logits - tf.stop_gradient(logits)))),
+                lambda: value,
+            )
+        return value, tf.ones((tf.shape(logits)[0], 2)) * value
+
+    monkeypatch.setattr(module, "property_loss_from_logits", unstable_loss)
+    decoder = lambda z, training=False: z
+    predictor = object()
+    config = TchebycheffConfig(show_progress=False)
+    kernel = LatentGuidanceKernel(decoder, predictor, config, 2)
+    initial = np.zeros((1, 2), dtype=np.float32)
+    result = optimize_latents(
+        decoder, predictor, initial, np.ones(1, dtype=np.int32), config, kernel=kernel,
+    )
+    assert not result.applied
+    assert result.reason == (
+        "nonfinite_loss" if failure == "loss" else "nonfinite_or_missing_gradient"
+    )
+    np.testing.assert_array_equal(result.latents, initial)

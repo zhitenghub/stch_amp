@@ -10,7 +10,7 @@
   },
   "stopping": {
     "min_cycles": 11,
-    "max_cycles": 41,
+    "max_cycles": 60,
     "patience": 5,
     "monitor_sample_count": 1024,
     "monitor_seed": 31,
@@ -30,6 +30,11 @@
     "local_scale": 0.35
   },
   "predictor": {
+    "objective_calibration": {
+      "mic_manifest_path": "${AMP_OUTPUT_ROOT}/training/properties/mic_split_manifest.csv",
+      "hc50_manifest_path": "${AMP_OUTPUT_ROOT}/training/properties/hc50_split_manifest.csv",
+      "minimum_scale": 0.1
+    },
     "mic_model_paths": [
       "${AMP_OUTPUT_ROOT}/training/properties/mic_model_seed_29.keras",
       "${AMP_OUTPUT_ROOT}/training/properties/mic_model_seed_47.keras",
@@ -44,6 +49,7 @@
     "hc50_metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/hc50_metadata.json",
     "support_path": "${AMP_OUTPUT_ROOT}/training/properties/property_support.npz",
     "robust_objectives": {
+      "target_softplus_temperature": 0.2,
       "mic_target_um": 10.0,
       "hc50_target_um": 100.0,
       "uncertainty_weight": 1.0,
@@ -63,22 +69,41 @@
     "max_hydrophobic_fraction": 0.75,
     "min_net_charge": -2.0,
     "max_net_charge": 8.0,
-    "repair_rounds": 12
+    "repair_rounds": 12,
+    "max_rkw_fraction": 0.50,
+    "max_trp_fraction": 0.15,
+    "max_charge_density": 0.40
   },
   "generation": {
-    "proposal_batch_size": 512,
-    "guidance_batch_size": 128,
+    "proposal_batch_size": 1024,
+    "guidance_batch_size": 256,
     "min_proposals_before_stop": 0,
     "target_selected": 1000,
-    "min_feasible_before_selection": 2000,
+    "min_feasible_before_selection": 4000,
     "feedback_selection_interval_batches": 4,
-    "max_proposals": 20000,
-    "diversity_identity_threshold": 0.75,
+    "max_proposals": 30000,
+    "diversity_identity_threshold": 0.65,
+    "feedback_composition_limits": true,
+    "recent_feedback_cycles": 3,
+    "feedback_max_rkw_fraction": 0.30,
+    "feedback_max_trp_fraction": 0.05,
+    "feedback_max_median_charge_density": 0.22,
+    "feedback_rkw_tail_threshold": 0.45,
+    "feedback_trp_tail_threshold": 0.10,
+    "feedback_max_tail_fraction": 0.10,
+    "feedback_solver_time_limit": 30.0,
     "composition_signature_size": 2,
     "composition_pool_factor": 4,
     "composition_cluster_count": 8,
     "composition_reference_path": "data/property_predictor/qmap/dbaasp.json",
     "seed": 2025
+  },
+  "final_harvest": {
+    "enabled": true,
+    "target_candidates": 5000,
+    "max_proposals": 30000,
+    "only_on_converged": true,
+    "automatic_global_selection": false
   },
   "candidate_selection": {
     "max_robust_broad_log10_mic": 1.0,
@@ -121,7 +146,7 @@
     "property_loss_weight": 0.1,
     "learning_rate": 0.00003,
     "epochs": 3,
-    "batch_size": 128,
+    "batch_size": 256,
     "fixed_feedback_count": 1000,
     "current_candidate_fraction": 0.5,
     "historical_candidate_fraction": 0.0,

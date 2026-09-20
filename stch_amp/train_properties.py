@@ -656,53 +656,50 @@ def _mic_physicochemical_statistics(
 def _prepare_hc50_splits(
     rows: pd.DataFrame,
     *,
-    benchmark_manifest: pd.DataFrame,
     split_config: Mapping[str, object],
 ) -> dict[str, pd.DataFrame]:
-    splits = _benchmark_aware_splits(
-        rows,
-        benchmark_manifest=benchmark_manifest,
-        split_config=split_config,
+    """Use HemoPI2 official independent tests and grouped development splits.
+
+    QMAP labels and roles must never determine HC50 targets or membership.
+    Test sequences remain excluded before fitting normalization or bootstrapping.
+    """
+    required = {"Sequence", "Source", "DatasetRole", "HC50_uM", "Log10HC50_uM"}
+    if not required.issubset(rows.columns):
+        raise ValueError("Rebuild HC50 labels: HemoPI2 Source and DatasetRole are required.")
+    if set(rows["Source"]) != {"HemoPI2"} or "QMAP_HC50_uM" in rows:
+        raise ValueError("HC50 accepts HemoPI2 data only; archive mixed-source labels.")
+    if rows["Sequence"].duplicated().any():
+        raise ValueError("HC50 sequences must not repeat across dataset roles.")
+    if set(rows["DatasetRole"]) != {"development", "test"}:
+        raise ValueError("HemoPI2 requires development and official independent test roles.")
+    if split_config.get("source_calibration"):
+        raise ValueError("HC50 source calibration is retired; use the HemoPI2 configuration.")
+    development = rows.loc[rows["DatasetRole"] == "development"].copy()
+    test = rows.loc[rows["DatasetRole"] == "test"].copy().reset_index(drop=True)
+    splits = similarity_group_split(
+        development,
+        fractions={
+            "train": float(split_config["train_fraction"]),
+            "validation": float(split_config["validation_fraction"]),
+        },
+        **_similarity_config(split_config),
     )
+    test["Split"] = "test"
+    test["SimilarityGroup"] = -1
+    splits["test"] = test
     mean, scale = scalar_statistics(splits["train"]["Log10HC50_uM"])
     for frame in splits.values():
+        frame["SelectedSource"] = "HemoPI2"
+        frame["SampleWeight"] = 1.0
         frame["StandardizedTarget"] = (
             frame["Log10HC50_uM"].to_numpy(dtype=np.float32) - mean
         ) / scale
     splits["train"].attrs["normalization"] = (mean, scale)
+    splits["train"].attrs["benchmark"] = {
+        "method": "HemoPI2 official independent test; grouped development train/validation",
+        "test_rows": len(test),
+    }
     return splits
-
-
-def _select_hc50_source_targets(
-    rows: pd.DataFrame,
-    *,
-    benchmark_manifest: pd.DataFrame,
-) -> pd.DataFrame:
-    """Use HemoPI2 outside QMAP test roles and QMAP labels within them."""
-    assigned = rows.merge(
-        benchmark_manifest.loc[:, ["Sequence", "Role"]],
-        on="Sequence",
-        how="left",
-        validate="one_to_one",
-    )
-    if bool(assigned["Role"].isna().any()):
-        raise ValueError("QMAP split manifest is missing HC50 sequences.")
-    if "QMAP_HC50_uM" not in assigned:
-        raise ValueError(
-            "HC50 data must retain QMAP_HC50_uM for source-aware selection."
-        )
-    qmap_available = assigned["QMAP_HC50_uM"].notna()
-    use_qmap = (assigned["Role"] == "test") & qmap_available
-    assigned.loc[use_qmap, "HC50_uM"] = assigned.loc[
-        use_qmap, "QMAP_HC50_uM"
-    ]
-    assigned.loc[use_qmap, "Source"] = "QMAP"
-    assigned["SelectedSource"] = np.where(use_qmap, "QMAP", assigned["Source"])
-    assigned = assigned.drop(columns="Role")
-    assigned["Log10HC50_uM"] = np.log10(
-        assigned["HC50_uM"].to_numpy(dtype=np.float64)
-    )
-    return assigned
 
 
 def _benchmark_aware_splits(
@@ -1066,13 +1063,13 @@ def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed:
     training = config["training"]
     max_length = int(model_config["max_length"])
     species = tuple(data.get("species", DEFAULT_SPECIES))
-    manifest = pd.read_csv(resolve_path(base_dir, data["split_manifest"]))
     pretrained = model_config.get("pretrained_encoder_path")
     encoder = (
         load_pretrained_property_encoder(resolve_path(base_dir, pretrained), max_length=max_length)
         if pretrained else None
     )
     if kind == "mic":
+        manifest = pd.read_csv(resolve_path(base_dir, data["split_manifest"]))
         rows = load_mic_rows(
             resolve_path(base_dir, data["mic_csv"]), species, max_length=max_length,
         )
@@ -1092,9 +1089,8 @@ def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed:
         species_to_index = {name: index for index, name in enumerate(species)}
     else:
         rows = load_hc50_rows(resolve_path(base_dir, data["hc50_csv"]), max_length=max_length)
-        rows = _select_hc50_source_targets(rows, benchmark_manifest=manifest)
         splits = _prepare_hc50_splits(
-            rows, benchmark_manifest=manifest, split_config=config["split"]["hc50"],
+            rows, split_config=config["split"]["hc50"],
         )
         model = build_hc50_model(
             max_length=max_length, pretrained_encoder=encoder, **model_config["hc50"],
@@ -1465,13 +1461,8 @@ def main() -> None:
     hc50_excluded_over_max_length = int(
         hc50_rows.attrs.get("excluded_over_max_length", 0)
     )
-    hc50_rows = _select_hc50_source_targets(
-        hc50_rows,
-        benchmark_manifest=benchmark_manifest,
-    )
     hc50_splits = _prepare_hc50_splits(
         hc50_rows,
-        benchmark_manifest=benchmark_manifest,
         split_config=split_config["hc50"],
     )
     hc50_mean, hc50_scale = hc50_splits["train"].attrs["normalization"]
@@ -1538,6 +1529,7 @@ def main() -> None:
         hc50_splits["train"].attrs.get("benchmark", {})
     )
     hc50_metadata = {
+        "dataset": "HemoPI2",
         "model_type": (
             "differentiable_transformer_physicochemical_ensemble"
         ),
@@ -1546,7 +1538,7 @@ def main() -> None:
         "target_direction": "higher is safer",
         "max_length": max_length,
         "normalization": {
-            "fit_split": "QMAP-compatible training split only",
+            "fit_split": "HemoPI2 training split only",
             "mean": float(hc50_mean),
             "std": float(hc50_scale),
         },
@@ -1570,23 +1562,22 @@ def main() -> None:
             "rows": int(len(hc50_rows)),
             "excluded_over_max_length": hc50_excluded_over_max_length,
             "source_selection": (
-                "HemoPI2 outside QMAP test roles; QMAP for test rows when "
-                "QMAP_HC50_uM is available"
+                "HemoPI2 original HC50 labels only; no source calibration"
             ),
         },
         "split": {
             "method": (
-                "QMAP fixed test split with >=0.60 global-identity exclusion; "
-                "development train/validation use connected k-mer groups"
+                "HemoPI2 official independent test; development train/validation "
+                "use connected k-mer groups"
             ),
-            "manifest": str(benchmark_manifest_path),
+            "manifest": "DatasetRole in source_csv",
             **_similarity_config(split_config["hc50"]),
             **hc50_grouping,
             **hc50_benchmark,
             "rows": {
                 name: int(len(frame)) for name, frame in hc50_splits.items()
             },
-            "test": "QMAP fixed benchmark split with QMAP HC50 labels when available",
+            "test": "HemoPI2 official independent_dataset.csv",
         },
         "training": {
             "epochs_requested": int(training_config["epochs"]),

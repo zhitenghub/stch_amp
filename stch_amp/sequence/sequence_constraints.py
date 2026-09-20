@@ -37,8 +37,14 @@ class ConstraintConfig:
     min_net_charge: float = -2.0
     max_net_charge: float = 8.0
     repair_rounds: int = 12
+    max_rkw_fraction: float = 1.0
+    max_trp_fraction: float = 1.0
+    max_charge_density: float = 1.0
 
     def __post_init__(self) -> None:
+        for name in ("max_rkw_fraction", "max_trp_fraction", "max_charge_density"):
+            if not 0.0 <= getattr(self, name) <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1].")
         if self.min_length <= 0 or self.max_length < self.min_length:
             raise ValueError("Constraint lengths must satisfy 0 < min_length <= max_length.")
         if not self.alphabet or len(set(self.alphabet)) != len(self.alphabet):
@@ -159,9 +165,18 @@ def evaluate_sequence(
         else 0.0
     )
     charge = net_charge(canonical)
+    composition = composition_limits_metrics(canonical)
 
     reasons: list[str] = []
     components: list[float] = []
+    for name, maximum in (
+        ("rkw_fraction", config.max_rkw_fraction),
+        ("trp_fraction", config.max_trp_fraction),
+        ("charge_density", config.max_charge_density),
+    ):
+        if composition[name] > maximum + 1e-12:
+            reasons.append(name + "_above_maximum")
+            components.append(composition[name] - maximum)
 
     if invalid:
         reasons.append("non_canonical_residues:" + "".join(sorted(set(invalid))))
@@ -237,6 +252,7 @@ def evaluate_sequence(
         "max_dipeptide_fraction": float(dipeptide_fraction),
         "hydrophobic_fraction": float(hydrophobic_fraction),
         "net_charge": float(charge),
+        **composition,
     }
     return SequenceConstraintEvaluation(
         sequence=normalized,
@@ -245,6 +261,17 @@ def evaluate_sequence(
         reasons=tuple(reasons),
         metrics=metrics,
     )
+
+
+def composition_limits_metrics(sequence: str) -> dict[str, float]:
+    """Composition fractions; density is (K+R-D-E)/L, excluding histidine."""
+    length = max(len(sequence), 1)
+    return {
+        "rkw_fraction": sum(sequence.count(aa) for aa in "RKW") / length,
+        "trp_fraction": sequence.count("W") / length,
+        "charge_density": (sum(sequence.count(aa) for aa in "KR")
+                           - sum(sequence.count(aa) for aa in "DE")) / length,
+    }
 
 
 def _replacement_residue(

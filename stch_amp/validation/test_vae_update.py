@@ -18,6 +18,8 @@ from stch_amp.vae.seq_vae import build_sequence_vae
 from stch_amp.vae.tchebycheff import TchebycheffConfig
 from stch_amp.vae.vae_update import (
     VAEUpdateConfig,
+    VAEUpdateTrainer,
+    _normalized_edit_distance,
     _prepare_candidate_pool,
     _sample_candidate_pool,
     _training_source_counts,
@@ -25,6 +27,33 @@ from stch_amp.vae.vae_update import (
     sequence_set_metrics,
     update_vae,
 )
+
+
+def _reference_edit_distance(left: str, right: str) -> float:
+    """Independent dynamic-programming reference for the optimized metric."""
+    previous = list(range(len(left) + 1))
+    for row, residue in enumerate(right, 1):
+        current = [row]
+        for column, other in enumerate(left, 1):
+            current.append(min(current[-1] + 1, previous[column] + 1,
+                               previous[column - 1] + (residue != other)))
+        previous = current
+    return previous[-1] / max(len(left), len(right), 1)
+
+
+def test_fast_edit_distance_matches_reference_and_diagnostic_metrics(monkeypatch):
+    from stch_amp.vae import vae_update
+
+    rng = np.random.default_rng(31)
+    sequences = ["", "A", "AAAAA", "AAAAC", "ACDEFG", "ACDEFG"]
+    sequences.extend("".join(rng.choice(list("ACDEFGHIKLMNPQRSTVWY"), size=length))
+                     for length in range(1, 41))
+    for left in sequences:
+        for right in sequences:
+            assert _normalized_edit_distance(left, right) == _reference_edit_distance(left, right)
+    optimized = sequence_set_metrics(sequences, known_sequences=sequences[::3])
+    monkeypatch.setattr(vae_update, "_normalized_edit_distance", _reference_edit_distance)
+    assert sequence_set_metrics(sequences, known_sequences=sequences[::3]) == optimized
 
 
 def test_broad_candidate_rule_accepts_one_strict_and_both_near():
@@ -388,7 +417,9 @@ def test_vae_update_config_rejects_invalid_feedback_length_bands(length_bands):
 
 
 @pytest.mark.parametrize("replica_count", [1, 4])
-def test_vae_update_uses_current_history_and_replay(tmp_path, replica_count, four_gpu_strategy):
+def test_vae_update_uses_current_history_and_replay(
+    tmp_path, replica_count, four_gpu_strategy, monkeypatch,
+):
     tf = pytest.importorskip("tensorflow")
 
     devices = tf.config.list_logical_devices("GPU")
@@ -415,7 +446,7 @@ def test_vae_update_uses_current_history_and_replay(tmp_path, replica_count, fou
         feed_forward_dim=12,
         num_encoder_blocks=1,
         num_decoder_blocks=1,
-        dropout=0.0,
+        dropout=0.1,
     )
     encoder_path = tmp_path / "encoder.keras"
     decoder_path = tmp_path / "decoder.keras"
@@ -432,37 +463,79 @@ def test_vae_update_uses_current_history_and_replay(tmp_path, replica_count, fou
         "DEFGHI",
     ]
     output_dir = tmp_path / "candidate"
-    result = update_vae(
-        encoder_path,
-        decoder_path,
-        ["RRKLLA", "KWLFAA"],
-        replay,
-        FakePredictor(),
-        output_dir,
-        strategy=strategy,
-        property_predictors=[FakePredictor() for _ in range(replica_count)],
-        current_preference_indices=np.asarray([0, 4]),
-        historical_sequences=["ILKAFR", "TIKLAR", "WRLKKI"],
-        historical_preference_indices=np.asarray([1, 2, 3]),
-        config=VAEUpdateConfig(
-            max_length=8,
-            feedback_max_length=8,
-            feedback_length_bands=((1, 8, 1.0),),
-            epochs=1,
-            batch_size=4,
-            min_training_size=10,
-            validation_fraction=0.20,
-            diagnostic_samples=4,
-            min_kl_per_dimension=0.0,
-            show_progress=False,
-        ),
-        guidance_config=TchebycheffConfig(
-            steps=1, min_steps=1,
-            show_progress=False,
-        ),
-    )
+    predictors = [FakePredictor() for _ in range(replica_count)]
+    trainer = VAEUpdateTrainer()
+
+    def run_update(trainer, name, seed=23):
+        return update_vae(
+            encoder_path,
+            decoder_path,
+            ["RRKLLA", "KWLFAA"],
+            replay,
+            predictors[0],
+            output_dir / name,
+            strategy=strategy,
+            property_predictors=predictors,
+            trainer=trainer,
+            current_preference_indices=np.asarray([0, 4]),
+            historical_sequences=["ILKAFR", "TIKLAR", "WRLKKI"],
+            historical_preference_indices=np.asarray([1, 2, 3]),
+            config=VAEUpdateConfig(
+                seed=seed,
+                max_length=8,
+                feedback_max_length=8,
+                feedback_length_bands=((1, 8, 1.0),),
+                epochs=1,
+                batch_size=4,
+                min_training_size=10,
+                validation_fraction=0.20,
+                diagnostic_samples=4,
+                min_kl_per_dimension=0.0,
+                show_progress=False,
+            ),
+            guidance_config=TchebycheffConfig(
+                steps=1, min_steps=1,
+                show_progress=False,
+            ),
+        )
+
+    result = run_update(trainer, "first")
+    compiled_step = trainer.step
+    first_weights = [value.numpy().copy() for value in trainer.encoder.trainable_weights]
+
+    def forbid_global_seed_reset(*args, **kwargs):
+        raise AssertionError("Reused trainer must not clear TensorFlow's execution cache.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tf.random, "set_seed", forbid_global_seed_reset)
+        second = run_update(trainer, "reused", seed=24)
+    assert int(trainer.cycle_seed.numpy()) == 24
+    assert any(not np.array_equal(before, after.numpy()) for before, after in zip(
+        first_weights, trainer.encoder.trainable_weights,
+    ))
+    assert trainer.step is compiled_step
+    assert second.metrics["training_graph_reused"] is True
+    assert second.metrics["training_function_trace_count"] == 1
+    reused_weights = [value.numpy().copy() for value in (
+        *trainer.encoder.trainable_weights, *trainer.decoder.trainable_weights,
+    )]
+    assert int(trainer.optimizer.iterations.numpy()) == second.metrics["training_step_count"]
+    fresh_trainer = VAEUpdateTrainer()
+    fresh = run_update(fresh_trainer, "fresh", seed=24)
+    for actual, expected in zip(reused_weights, (
+        *fresh_trainer.encoder.trainable_weights, *fresh_trainer.decoder.trainable_weights,
+    )):
+        np.testing.assert_allclose(actual, expected.numpy(), atol=2e-6, rtol=2e-5)
+    assert fresh.metrics["training_graph_reused"] is False
+    assert result.metrics["training_function_trace_count"] == 1
 
     assert result.metrics["training_replicas"] == replica_count
+    timings = result.metrics["timing_seconds"]
+    assert all(np.isfinite(value) and value >= 0 for value in timings.values())
+    assert result.metrics["training_step_count"] > 0
+    assert result.metrics["training_function_trace_count"] >= 1
+    assert timings["first_training_step"] <= timings["training_total"]
+    assert timings["remaining_training_steps_total"] <= timings["training_total"]
     assert result.accepted
     assert Path(result.encoder_path).is_file()
     assert Path(result.decoder_path).is_file()
