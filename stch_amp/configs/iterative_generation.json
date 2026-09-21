@@ -12,7 +12,7 @@
     "min_cycles": 11,
     "max_cycles": 60,
     "patience": 5,
-    "monitor_sample_count": 1024,
+    "monitor_sample_count": 4000,
     "monitor_seed": 31,
     "min_tchebycheff_loss_decrease": 0.002,
     "min_final_candidates": 1
@@ -79,7 +79,7 @@
     "guidance_batch_size": 256,
     "min_proposals_before_stop": 0,
     "target_selected": 1000,
-    "min_feasible_before_selection": 4000,
+    "min_feasible_before_selection": 10000,
     "feedback_selection_interval_batches": 4,
     "max_proposals": 30000,
     "diversity_identity_threshold": 0.65,
@@ -100,7 +100,7 @@
   },
   "final_harvest": {
     "enabled": true,
-    "target_candidates": 5000,
+    "target_candidates": 10000,
     "max_proposals": 30000,
     "only_on_converged": true,
     "automatic_global_selection": false
