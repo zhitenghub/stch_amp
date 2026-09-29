@@ -714,6 +714,42 @@ def test_mic_uses_esampmic_official_roles_without_resplitting():
     assert splits["train"].attrs["benchmark"]["method"].startswith("esAMPMIC")
 
 
+def test_mic_grouped_manifest_preserves_cross_species_groups():
+    species = ("EC", "SA", "PA")
+    sequences = ("AAAAA", "CCCCC", "DDDDD")
+    rows = pd.DataFrame(
+        {
+            "Sequence": [sequence for sequence in sequences for _ in species],
+            "Species": list(species) * len(sequences),
+            "MIC_uM": [10.0] * 9,
+            "Log10MIC_uM": [1.0] * 9,
+        }
+    )
+    manifest = rows[["Sequence", "Species"]].copy()
+    manifest["Role"] = [role for role in ("train", "validation", "test") for _ in species]
+    manifest["SimilarityGroup"] = [group for group in (0, 1, 2) for _ in species]
+    split_config = {
+        "train_fraction": 0.9, "validation_fraction": 0.1,
+        "seed": 29, "similarity_kmer_size": 3,
+        "similarity_jaccard_threshold": 0.5,
+    }
+    splits = _prepare_mic_splits(
+        rows, species=species, benchmark_manifest=manifest,
+        split_config=split_config,
+    )
+    assert splits["train"].attrs["benchmark"]["method"] == (
+        "cross-species similarity-group MIC pilot split"
+    )
+    assert all(frame.SimilarityGroup.nunique() == 1 for frame in splits.values())
+    broken = manifest.copy()
+    broken.loc[broken.Species.eq("SA") & broken.Role.eq("test"), "SimilarityGroup"] = 0
+    with pytest.raises(ValueError, match="cross split roles"):
+        _prepare_mic_splits(
+            rows, species=species, benchmark_manifest=broken,
+            split_config=split_config,
+        )
+
+
 def test_support_artifact_uses_labeled_training_embeddings(tmp_path):
     mic = build_mic_model(
         physicochemical_mean=np.zeros(27),

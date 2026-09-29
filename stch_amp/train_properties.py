@@ -314,6 +314,11 @@ def train_regressor(
     soft_input_consistency_weight: float = 0.05,
     soft_input_consistency_epsilon: float = 0.05,
     balanced_mic_batches: bool = False,
+    mic_focus_species: Sequence[str] = (),
+    mic_focus_min_length: int = 15,
+    mic_focus_max_length: int = 30,
+    mic_focus_repeat_count: int = 0,
+    checkpoint_metric: str = "val_loss",
 ) -> list[dict[str, float | int]]:
     """Train one scalar regressor with early stopping."""
 
@@ -329,6 +334,44 @@ def train_regressor(
     ):
         raise ValueError(
             "soft_input_consistency_epsilon must be in (0, 1) when enabled."
+        )
+    if checkpoint_metric not in {"val_loss", "focused_spearman"}:
+        raise ValueError("Unsupported MIC checkpoint metric.")
+    if mic_focus_repeat_count not in (0, 1, 2):
+        raise ValueError("mic_focus_repeat_count must be 0, 1, or 2.")
+    if (mic_focus_repeat_count or checkpoint_metric == "focused_spearman") and not (
+        1 <= mic_focus_min_length <= mic_focus_max_length <= max_length
+    ):
+        raise ValueError("MIC focus length range is invalid.")
+    focus_species = tuple(str(name) for name in mic_focus_species)
+    if (mic_focus_repeat_count or checkpoint_metric == "focused_spearman") and (
+        species_to_index is None or not focus_species
+        or not set(focus_species).issubset(species_to_index)
+    ):
+        raise ValueError("MIC focus requires named species present in the model.")
+    focused_validation = validation_rows.iloc[0:0]
+    if checkpoint_metric == "focused_spearman":
+        validation_mask = validation_rows["Species"].isin(focus_species)
+        validation_mask &= validation_rows["Sequence"].str.len().between(
+            mic_focus_min_length, mic_focus_max_length,
+        )
+        focused_validation = validation_rows.loc[validation_mask]
+        if any(
+            (focused_validation["Species"] == name).sum() < 20
+            for name in focus_species
+        ):
+            raise ValueError("Too few focus validation rows for checkpoint selection.")
+    if mic_focus_repeat_count:
+        training_mask = train_rows["Species"].isin(focus_species)
+        training_mask &= train_rows["Sequence"].str.len().between(
+            mic_focus_min_length, mic_focus_max_length,
+        )
+        focused_train = train_rows.loc[training_mask]
+        if focused_train.empty:
+            raise ValueError("No MIC focus rows are available for training.")
+        train_rows = pd.concat(
+            [train_rows, *([focused_train] * mic_focus_repeat_count)],
+            ignore_index=True,
         )
     optimizer = keras.optimizers.Adam(learning_rate)
     rng = np.random.default_rng(seed)
@@ -420,14 +463,33 @@ def train_regressor(
             "val_ranking_loss": validation_losses[2],
             "val_consistency_loss": validation_losses[3],
         }
+        selection_value = float(record["val_loss"])
+        if checkpoint_metric == "focused_spearman":
+            predictions = _predict_standardized(
+                model, focused_validation, max_length=max_length,
+                batch_size=batch_size, species_to_index=species_to_index,
+            )
+            correlations = []
+            for name in focus_species:
+                mask = focused_validation["Species"].to_numpy() == name
+                metrics = regression_metrics(
+                    focused_validation.loc[mask, "StandardizedTarget"].to_numpy(),
+                    predictions[mask],
+                )
+                correlation = metrics["spearman_r"]
+                if correlation is None:
+                    raise RuntimeError("Focused validation Spearman is undefined.")
+                correlations.append(float(correlation))
+            record["val_focus_spearman"] = float(np.mean(correlations))
+            selection_value = -float(record["val_focus_spearman"])
         history.append(record)
         if verbose:
             print(
                 f"Epoch {epoch}/{epochs}: loss={record['loss']:.6f} "
                 f"val_loss={record['val_loss']:.6f}"
             )
-        if record["val_loss"] < best_validation - min_delta:
-            best_validation = float(record["val_loss"])
+        if selection_value < best_validation - min_delta:
+            best_validation = selection_value
             best_weights = [value.copy() for value in model.get_weights()]
             stale_epochs = 0
         else:
@@ -659,7 +721,7 @@ def _official_mic_splits(
     species: Sequence[str],
     manifest: pd.DataFrame,
 ) -> dict[str, pd.DataFrame]:
-    """Apply the fixed esAMPMIC strain-specific train/validation/test roles."""
+    """Apply fixed MIC roles, preserving optional cross-species sequence groups."""
 
     required_columns = {"Sequence", "Species", "Role"}
     missing = required_columns.difference(manifest.columns)
@@ -675,8 +737,12 @@ def _official_mic_splits(
         raise ValueError(
             "esAMPMIC split manifest must contain train, validation, and test roles."
         )
+    has_groups = "SimilarityGroup" in manifest.columns
+    manifest_columns = ["Sequence", "Species", "Role"]
+    if has_groups:
+        manifest_columns.append("SimilarityGroup")
     assigned = rows.merge(
-        manifest.loc[:, ["Sequence", "Species", "Role"]],
+        manifest.loc[:, manifest_columns],
         on=["Sequence", "Species"],
         how="left",
         validate="one_to_one",
@@ -686,11 +752,20 @@ def _official_mic_splits(
         raise ValueError(
             f"esAMPMIC split manifest is missing {missing_count} labeled rows."
         )
-    sequence_to_group = {
-        sequence: index
-        for index, sequence in enumerate(sorted(assigned["Sequence"].unique()))
-    }
-    assigned["SimilarityGroup"] = assigned["Sequence"].map(sequence_to_group)
+    if has_groups:
+        if assigned["SimilarityGroup"].isna().any():
+            raise ValueError("MIC split manifest has missing similarity groups.")
+        sequence_roles = assigned.groupby("Sequence")["Role"].nunique()
+        group_roles = assigned.groupby("SimilarityGroup")["Role"].nunique()
+        sequence_groups = assigned.groupby("Sequence")["SimilarityGroup"].nunique()
+        if (sequence_roles > 1).any() or (group_roles > 1).any() or (sequence_groups > 1).any():
+            raise ValueError("MIC similarity groups or sequences cross split roles.")
+    else:
+        sequence_to_group = {
+            sequence: index
+            for index, sequence in enumerate(sorted(assigned["Sequence"].unique()))
+        }
+        assigned["SimilarityGroup"] = assigned["Sequence"].map(sequence_to_group)
     assigned["Split"] = assigned["Role"]
     assigned = assigned.drop(columns="Role")
     splits = {
@@ -708,7 +783,11 @@ def _official_mic_splits(
         role: set(frame["Sequence"].astype(str)) for role, frame in splits.items()
     }
     splits["train"].attrs["benchmark"] = {
-        "method": "esAMPMIC official strain-specific train/validation/test splits",
+        "method": (
+            "cross-species similarity-group MIC pilot split"
+            if has_groups else
+            "esAMPMIC official strain-specific train/validation/test splits"
+        ),
         "test_rows": int(len(splits["test"])),
         "cross_species_exact_sequence_overlap": {
             "train_validation": len(
@@ -721,7 +800,10 @@ def _official_mic_splits(
                 role_sequences["validation"].intersection(role_sequences["test"])
             ),
         },
-        "interpretation": "strain-held-out; not strictly sequence-unseen",
+        "interpretation": (
+            "sequence-similarity-group-held-out across all species"
+            if has_groups else "strain-held-out; not strictly sequence-unseen"
+        ),
     }
     return splits
 
@@ -1279,6 +1361,11 @@ def _training_arguments(config: Mapping[str, object]) -> dict[str, object]:
             config.get("soft_input_consistency_epsilon", 0.05)
         ),
         "balanced_mic_batches": bool(config.get("balanced_mic_batches", False)),
+        "mic_focus_species": tuple(config.get("mic_focus_species", ())),
+        "mic_focus_min_length": int(config.get("mic_focus_min_length", 15)),
+        "mic_focus_max_length": int(config.get("mic_focus_max_length", 30)),
+        "mic_focus_repeat_count": int(config.get("mic_focus_repeat_count", 0)),
+        "checkpoint_metric": str(config.get("checkpoint_metric", "val_loss")),
     }
 
 
@@ -1380,6 +1467,8 @@ def _pretrain_qmap_member(
         train_rows = _bootstrap_similarity_groups(train_rows, seed=seed, required_column="Species")
     arguments = _training_arguments(training)
     arguments["seed"] = seed
+    arguments["mic_focus_repeat_count"] = 0
+    arguments["checkpoint_metric"] = "val_loss"
     print(f"Training QMAP MIC seed={seed} from random initialization", flush=True)
     history = train_regressor(
         model, train_rows, splits["validation"], max_length=max_length,
