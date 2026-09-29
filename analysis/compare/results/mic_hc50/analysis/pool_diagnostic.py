@@ -21,6 +21,15 @@ EXPERIMENTS = ("experiment_00", "experiment_03", "experiment_04")
 OUTPUT = ROOT / "outputs/experiment_04/analysis/pool_ceiling_diagnostic"
 FROZEN = ROOT / "analysis/compare/results/mic_hc50/output/experiment_00"
 COUNT = 2000
+SA_PA_TRIAL_OUTPUT = (
+    ROOT / "outputs/experiment_03/analysis/sa_pa_internal_selection_trial"
+)
+SA_PA_COLUMNS = (
+    "robust_log10_MIC_Staphylococcus aureus",
+    "robust_log10_MIC_Escherichia coli",
+    "robust_log10_MIC_Pseudomonas aeruginosa",
+    "robust_log10_hc50",
+)
 
 
 def refresh_hc50(output: Path, chunk_size: int, workers: int) -> None:
@@ -228,6 +237,131 @@ def flags(frame: pd.DataFrame) -> np.ndarray:
     return np.column_stack((values[:, :3] <= 10, values[:, 3] >= 100)).astype(int)
 
 
+def select_sa_pa_trial(output: Path) -> None:
+    """Freeze an internal-only SA/PA ranking before reading external predictions."""
+    if output.exists():
+        raise FileExistsError("Trial output exists; use a new output directory")
+    source = (
+        ROOT / "outputs/experiment_03/generation/final_harvest/"
+        "final_harvest_candidates.csv"
+    )
+    pool = pd.read_csv(source)
+    required = {"sequence", "tchebycheff_score", "basic_feasible", *SA_PA_COLUMNS}
+    if not required.issubset(pool.columns):
+        raise ValueError("Final harvest is missing required internal prediction columns")
+    valid = pool.sequence.str.fullmatch("[ACDEFGHIKLMNPQRSTVWY]{1,40}")
+    numeric = pool[["tchebycheff_score", *SA_PA_COLUMNS]].to_numpy(float)
+    if (len(pool) != 10000 or not pool.sequence.is_unique or not valid.all()
+            or not np.isfinite(numeric).all()
+            or not pool.basic_feasible.isin([True, False]).all()):
+        raise ValueError("Invalid or incomplete final harvest")
+    sa, ec, pa, hc50 = (pool[column].to_numpy(float) for column in SA_PA_COLUMNS)
+    eligible = pool.basic_feasible.to_numpy(bool) & (sa <= 1.0) & (ec <= 1.0)
+    eligible &= (pa <= 1.0) & (hc50 >= 2.0)
+    if int(eligible.sum()) < COUNT:
+        raise ValueError("Fewer than 2,000 candidates meet the frozen internal gates")
+    ranked = pool.loc[eligible].copy()
+    ranked["sa_pa_worst_log10_mic"] = np.maximum(sa[eligible], pa[eligible])
+    ranked["sa_pa_mean_log10_mic"] = (sa[eligible] + pa[eligible]) / 2.0
+    ranked.sort_values(
+        ["sa_pa_worst_log10_mic", "sa_pa_mean_log10_mic",
+         "tchebycheff_score", "sequence"],
+        kind="mergesort", inplace=True,
+    )
+    selected = ranked.head(COUNT)
+    output.mkdir(parents=True)
+    selected_path = output / "selected_2000.csv"
+    selected.to_csv(selected_path, index=False)
+    write_json(output / "protocol.json", {
+        "purpose": "Retrospective, exploratory internal-only selection trial",
+        "source": str(source), "source_sha256": digest(source),
+        "selected_sha256": digest(selected_path), "pool_count": len(pool),
+        "eligible_count": int(eligible.sum()), "selected_count": len(selected),
+        "rule": (
+            "robust internal SA, EC, PA log10 MIC <= 1 and robust internal "
+            "log10 HC50 >= 2; rank by max(SA, PA), mean(SA, PA), "
+            "original STCH, sequence"
+        ),
+        "external_predictions_used_for_selection": False,
+        "interpretation": (
+            "Experiment 03 external scores were already inspected before this "
+            "trial; evaluation is retrospective, not an independent blind test"
+        ),
+    })
+    print(f"Locked {len(selected)} of {int(eligible.sum())} eligible candidates")
+
+
+def evaluate_sa_pa_trial(output: Path) -> None:
+    """Compare the frozen cohort with the existing external prediction cache."""
+    protocol = json.loads((output / "protocol.json").read_text(encoding="utf-8"))
+    selected_path = output / "selected_2000.csv"
+    source = Path(protocol["source"])
+    if digest(source) != protocol["source_sha256"]:
+        raise ValueError("Source pool changed after selection was locked")
+    if digest(selected_path) != protocol["selected_sha256"]:
+        raise ValueError("Selected cohort changed after selection was locked")
+    selected = pd.read_csv(selected_path)
+    baseline = pd.read_csv(source).sort_values("tchebycheff_score", kind="mergesort").head(COUNT)
+    if len(selected) != COUNT or not selected.sequence.is_unique:
+        raise ValueError("Locked selection must contain 2,000 unique sequences")
+    external_path = (
+        ROOT / "outputs/experiment_03/analysis/full_pool_external_audit/"
+        "full_pool_external_predictions.csv"
+    )
+    external = pd.read_csv(external_path)
+    if (len(external) != 10000 or not external.sequence.is_unique
+            or set(external.sequence) != set(pd.read_csv(source, usecols=["sequence"]).sequence)):
+        raise ValueError("External scores do not cover exactly the frozen pool")
+    external = external.set_index("sequence")
+    comparators_path = (
+        ROOT / "outputs/experiment_03/analysis/figure_04_comparison/predictions.csv"
+    )
+    comparators = pd.read_csv(comparators_path)
+    comparator_counts = {}
+    for method, frame in comparators.groupby("method"):
+        if method in ("OurMethod", "SoftPrompt-MCLAMP"):
+            continue
+        if len(frame) != COUNT:
+            raise ValueError(f"Comparator {method} does not contain 2,000 sequences")
+        comparator_counts[method] = flags(frame).sum(axis=0).tolist()
+    best = np.max(np.asarray(list(comparator_counts.values()), dtype=int), axis=0)
+    rows = []
+    for name, sequences in (("original_stch", baseline.sequence),
+                            ("sa_pa_internal_only", selected.sequence)):
+        scored = external.loc[sequences]
+        if len(scored) != COUNT or scored[list(PROPERTIES)].isna().any().any():
+            raise ValueError("Incomplete external scores for selected cohort")
+        counts = flags(scored).sum(axis=0)
+        rows.append({
+            "selection": name,
+            "pass_counts": dict(zip(PROPERTIES, counts.tolist())),
+            "pass_rates_percent": dict(zip(PROPERTIES, (counts / COUNT * 100).tolist())),
+        })
+    report = {
+        "status": "retrospective_exploratory_only",
+        "protocol_sha256": digest(output / "protocol.json"),
+        "external_predictions_sha256": digest(external_path),
+        "comparator_predictions_sha256": digest(comparators_path),
+        "cohort_overlap": int(len(set(selected.sequence) & set(baseline.sequence))),
+        "best_third_party_pass_counts": dict(zip(PROPERTIES, best.tolist())),
+        "selections": rows,
+        "sa_pa_both_improve": all(
+            rows[1]["pass_counts"][name] > rows[0]["pass_counts"][name]
+            for name in PROPERTIES[:3:2]
+        ),
+        "beats_best_third_party_on_all_four": all(
+            rows[1]["pass_counts"][name] > best[index]
+            for index, name in enumerate(PROPERTIES)
+        ),
+        "external_scores_used_for_selection": False,
+    }
+    report_path = output / "evaluation.json"
+    if report_path.exists():
+        raise FileExistsError("Trial evaluation already exists")
+    write_json(report_path, report)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
 def report(output: Path) -> None:
     """Exact marginal ceilings and joint max-min margin via 16-pattern MILP."""
     from scipy.optimize import Bounds, LinearConstraint, milp
@@ -290,17 +424,26 @@ def report(output: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("score", "report", "hc50-refresh"))
+    parser.add_argument(
+        "phase", choices=("score", "report", "hc50-refresh",
+                          "sa-pa-select", "sa-pa-evaluate")
+    )
     parser.add_argument("--output", type=Path, default=OUTPUT)
     parser.add_argument("--chunk-size", type=int, default=2000)
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
     if args.chunk_size < 1 or args.workers < 1:
         parser.error("chunk size and workers must be positive")
+    if args.phase in ("sa-pa-select", "sa-pa-evaluate") and args.output == OUTPUT:
+        args.output = SA_PA_TRIAL_OUTPUT
     if args.phase == "hc50-refresh":
         refresh_hc50(args.output, args.chunk_size, args.workers)
     elif args.phase == "score":
         score(args.output, args.chunk_size)
+    elif args.phase == "sa-pa-select":
+        select_sa_pa_trial(args.output)
+    elif args.phase == "sa-pa-evaluate":
+        evaluate_sa_pa_trial(args.output)
     else:
         report(args.output)
 
