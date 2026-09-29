@@ -45,7 +45,7 @@ CACHE_COLUMNS = (
 
 
 def _repository_root() -> Path:
-    return Path(__file__).resolve().parents[7]
+    return Path(__file__).resolve().parents[5]
 
 
 def _load_config(path: Path) -> Dict[str, object]:
@@ -81,6 +81,26 @@ def _read_candidates(
     count: int,
     ranking_column: str = "",
 ) -> List[Dict[str, str]]:
+    selected, _ = _prepare_candidates(
+        path,
+        method=method,
+        count=count,
+        ranking_column=ranking_column,
+        maximum_length=40,
+    )
+    return selected
+
+
+def _prepare_candidates(
+    path: Path,
+    *,
+    method: str,
+    count: int,
+    ranking_column: str,
+    maximum_length: int,
+) -> Tuple[List[Dict[str, str]], Dict[str, object]]:
+    """Filter, deduplicate, and select one fixed-size comparison cohort."""
+
     if not path.is_file():
         raise FileNotFoundError(f"Candidate file does not exist: {path}")
     with path.open("r", encoding="utf-8", newline="") as handle:
@@ -99,17 +119,40 @@ def _read_candidates(
             raise ValueError(
                 f"{path} contains a non-numeric {ranking_column!r} value."
             ) from error
-    if len(source_rows) < count:
+    eligible_rows: List[Dict[str, str]] = []
+    seen_sequences: set[str] = set()
+    excluded_invalid = 0
+    excluded_length = 0
+    excluded_duplicate = 0
+    for row in source_rows:
+        sequence = str(row["sequence"]).strip().upper()
+        if not sequence or set(sequence).difference(CANONICAL_AMINO_ACIDS):
+            excluded_invalid += 1
+        elif len(sequence) > maximum_length:
+            excluded_length += 1
+        elif sequence in seen_sequences:
+            excluded_duplicate += 1
+        else:
+            seen_sequences.add(sequence)
+            eligible_rows.append({"method": method, "sequence": sequence})
+    if len(eligible_rows) < count:
         raise ValueError(
-            f"{method} supplies {len(source_rows)} candidates; {count} are required."
+            f"{method} supplies {len(eligible_rows)} unique eligible candidates; "
+            f"{count} are required."
         )
-    return [
-        {
-            "method": method,
-            "sequence": str(row["sequence"]).strip().upper(),
-        }
-        for row in source_rows[:count]
-    ]
+    selected = eligible_rows[:count]
+    report = {
+        "method": method,
+        "input": str(path),
+        "source_rows": len(source_rows),
+        "eligible_unique": len(eligible_rows),
+        "selected": len(selected),
+        "excluded_over_40aa": excluded_length,
+        "excluded_invalid": excluded_invalid,
+        "excluded_duplicate": excluded_duplicate,
+        "unused_eligible": len(eligible_rows) - len(selected),
+    }
+    return selected, report
 
 
 def load_comparison_cohorts(
@@ -149,34 +192,17 @@ def load_comparison_cohorts(
     eligible: List[Dict[str, str]] = []
     cohort_report: List[Dict[str, object]] = []
     for method, path, ranking_column in cohort_specs:
-        selected = _read_candidates(
+        selected, report = _prepare_candidates(
             path,
             method=method,
             count=count,
             ranking_column=ranking_column,
+            maximum_length=maximum_length,
         )
-        method_eligible: List[Dict[str, str]] = []
-        excluded_length = 0
-        excluded_invalid = 0
-        for row in selected:
-            sequence = row["sequence"]
-            if not sequence or set(sequence).difference(CANONICAL_AMINO_ACIDS):
-                excluded_invalid += 1
-            elif len(sequence) > maximum_length:
-                excluded_length += 1
-            else:
-                method_eligible.append(row)
-        eligible.extend(method_eligible)
-        cohort_report.append(
-            {
-                "method": method,
-                "input": str(path.relative_to(root)),
-                "selected": len(selected),
-                "scored": len(method_eligible),
-                "excluded_over_40aa": excluded_length,
-                "excluded_invalid": excluded_invalid,
-            }
-        )
+        eligible.extend(selected)
+        report["input"] = str(path.relative_to(root))
+        report["scored"] = len(selected)
+        cohort_report.append(report)
     return eligible, cohort_report
 
 
@@ -290,7 +316,7 @@ def _run_esampmic_stage(arguments: Sequence[str], *, root: Path) -> None:
     command = [
         sys.executable,
         "-m",
-        "versions.baseline.analysis.compare.results.mic_hc50.analysis.esampmic",
+        "amp_iterative_gen.analysis.compare.results.mic_hc50.analysis.esampmic",
     ]
     command.extend(arguments)
     LOGGER.info("Starting isolated esAMPMIC stage: %s", arguments[0])

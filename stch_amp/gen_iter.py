@@ -60,6 +60,18 @@ ALL_CANDIDATE_COLUMNS = (
     "source_cycle",
 )
 
+RANK_CORRECTION_CANDIDATE_COLUMNS = (
+    "internal_tchebycheff_score",
+    "tchebycheff_score_source",
+    "rank_corrected_log10_MIC_Staphylococcus aureus",
+    "rank_corrected_log10_MIC_Escherichia coli",
+    "rank_corrected_log10_MIC_Pseudomonas aeruginosa",
+    "rank_corrected_log10_hc50",
+    "rank_corrected_broad_log10_mic",
+    "rank_corrected_F1",
+    "rank_corrected_F2",
+)
+
 FINAL_CANDIDATE_COLUMNS = (
     *ALL_CANDIDATE_COLUMNS,
     "audit_broad_mic_um",
@@ -452,6 +464,8 @@ def _generate_vae_population_result(
     decoded_lengths: list[int] = []
     raw_sequences: list[str] = []
     decoded_count = 0
+    local_proposal_count = 0
+    global_proposal_count = 0
     batch_size = target_count
     for batch_index in range(max_batches):
         local_count = (
@@ -460,6 +474,8 @@ def _generate_vae_population_result(
             else 0
         )
         global_count = batch_size - local_count
+        local_proposal_count += local_count
+        global_proposal_count += global_count
         parts: list[np.ndarray] = []
         origins: list[str] = []
         if local_count:
@@ -611,6 +627,8 @@ def _generate_vae_population_result(
             decoder_max_length=max_length,
         ),
         "decoded_count": decoded_count,
+        "local_proposal_count": local_proposal_count,
+        "global_proposal_count": global_proposal_count,
         "unique_decoded_count": len(unique),
         "batches": batch_summaries,
     }
@@ -772,7 +790,11 @@ def _write_all_candidates(output_dir: Path, archive: CandidateArchive) -> None:
         objectives,
         np.zeros(len(sequences), dtype=np.float64),
         records,
-        fieldnames=ALL_CANDIDATE_COLUMNS,
+        fieldnames=(
+            (*ALL_CANDIDATE_COLUMNS, *RANK_CORRECTION_CANDIDATE_COLUMNS)
+            if any("rank_corrected_F1" in record for record in records)
+            else ALL_CANDIDATE_COLUMNS
+        ),
     )
     write_fasta(
         (
@@ -1024,8 +1046,26 @@ def main() -> None:
             Path(__file__).resolve().parent / "configs" / "iterative_generation.json"
         ),
     )
+    parser.add_argument(
+        "--harvest-only-from", type=Path,
+        help="Completed experiment root; reuse its best checkpoint without training.",
+    )
+    parser.add_argument("--harvest-output", type=Path, help="New output directory for harvest-only mode.")
+    parser.add_argument("--harvest-sampling", choices=("global", "mixed"), default="mixed")
     args = parser.parse_args()
-    run_pipeline(args.config)
+    if args.harvest_only_from is not None:
+        if args.harvest_output is None:
+            parser.error("--harvest-output is required with --harvest-only-from.")
+        from .generation.pipeline import run_final_harvest
+
+        run_final_harvest(
+            args.harvest_only_from, args.harvest_output,
+            sampling_mode=args.harvest_sampling,
+        )
+    elif args.harvest_output is not None or args.harvest_sampling != "mixed":
+        parser.error("Harvest options require --harvest-only-from.")
+    else:
+        run_pipeline(args.config)
 
 
 if __name__ == "__main__":

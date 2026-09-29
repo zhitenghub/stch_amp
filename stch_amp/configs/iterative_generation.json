@@ -57,6 +57,15 @@
       "support_k": 5
     }
   },
+  "rank_correction": {
+    "enabled": false,
+    "paired_scores_path": "outputs/experiment_03/analysis/predictor_consistency/paired_scores.csv",
+    "method_path": "outputs/experiment_03/analysis/predictor_consistency/rank_correction_method.json",
+    "holdout_candidates_path": "outputs/experiment_03/analysis/predictor_consistency/locked_iteration_21/candidates.csv",
+    "holdout_scores_path": "outputs/experiment_03/analysis/predictor_consistency/locked_iteration_21/scored/scores/predictions.csv",
+    "training_iterations": [0, 6, 12, 18, 24],
+    "random_seed": 7721
+  },
   "constraints": {
     "min_length": 1,
     "max_length": 40,
@@ -78,10 +87,13 @@
     "proposal_batch_size": 1024,
     "guidance_batch_size": 256,
     "min_proposals_before_stop": 0,
-    "target_selected": 1000,
+    "target_selected": 2000,
+    "historical_feedback_count": 1000,
+    "high_performance_feedback_count": 500,
+    "species_resolved_high_performance": true,
     "min_feasible_before_selection": 10000,
     "feedback_selection_interval_batches": 4,
-    "max_proposals": 30000,
+    "max_proposals": 50000,
     "diversity_identity_threshold": 0.65,
     "feedback_composition_limits": true,
     "recent_feedback_cycles": 3,
@@ -96,9 +108,10 @@
     "composition_pool_factor": 4,
     "composition_cluster_count": 8,
     "composition_reference_path": "data/property_predictor/qmap/dbaasp.json",
-    "seed": 2025
+    "seed": 2029
   },
   "final_harvest": {
+    "sampling_mode": "mixed",
     "enabled": true,
     "target_candidates": 10000,
     "max_proposals": 30000,
@@ -133,7 +146,7 @@
     "distance_weight": 0.1,
     "max_rms_displacement": 0.5,
     "decoder_temperature": 0.85,
-    "seed": 53,
+    "seed": 57,
     "show_progress": true
   },
   "vae_update": {
@@ -147,13 +160,14 @@
     "learning_rate": 0.00003,
     "epochs": 3,
     "batch_size": 256,
-    "fixed_feedback_count": 1000,
+    "fixed_feedback_count": 2000,
+    "generated_feedback_only": true,
     "current_candidate_fraction": 0.5,
-    "historical_candidate_fraction": 0.0,
+    "historical_candidate_fraction": 0.5,
     "no_history_current_candidate_fraction": 0.5,
     "min_training_size": 2000,
     "validation_fraction": 0.1,
-    "seed": 23,
+    "seed": 27,
     "temperature": 0.85,
     "diagnostic_samples": 256,
     "min_kl_per_dimension": 0.0001,

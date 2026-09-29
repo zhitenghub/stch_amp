@@ -1,50 +1,50 @@
 {
-  "default_experiment": "experiment_10",
+  "default_experiment": "experiment_00",
   "comparison_count": 2000,
   "maximum_length": 40,
   "batch_size": 64,
   "our_method": {
     "method": "OurMethod",
-    "path_template": "versions/baseline/outputs/{experiment}/generation/final_candidates.csv",
+    "path_template": "outputs/{experiment}/generation/final_harvest/final_harvest_candidates.csv",
     "ranking_column": "tchebycheff_score"
   },
   "baselines": [
     {
       "method": "Random",
-      "path": "versions/baseline/analysis/compare/runs/exp10_full_repeat03/native_outputs/random_peptide/final_sequences.csv"
+      "path": "analysis/compare/runs/exp10_full_repeat03/native_outputs/random_peptide/final_sequences.csv"
     },
     {
       "method": "LSTM",
-      "path": "versions/baseline/analysis/compare/runs/exp10_full_repeat03/native_outputs/lstm/final_sequences.csv"
+      "path": "analysis/compare/runs/exp10_full_repeat03/native_outputs/lstm/final_sequences.csv"
     },
     {
       "method": "PepGAN",
-      "path": "versions/baseline/analysis/compare/runs/exp10_full_repeat03/native_outputs/pepgan/final_sequences.csv"
+      "path": "analysis/compare/runs/exp10_full_repeat03/native_outputs/pepgan/final_sequences.csv"
     },
     {
       "method": "HydrAMP",
-      "path": "versions/baseline/analysis/compare/runs/exp10_full_repeat03/native_outputs/hydramp/final_sequences.csv"
+      "path": "analysis/compare/runs/exp10_full_repeat03/native_outputs/hydramp/final_sequences.csv"
     },
     {
       "method": "PepCVAE",
-      "path": "versions/baseline/analysis/compare/runs/exp10_full_repeat03/native_outputs/pepcvae/final_sequences.csv"
+      "path": "analysis/compare/runs/exp10_full_repeat03/native_outputs/pepcvae/final_sequences.csv"
     },
     {
       "method": "BasicCVAE",
-      "path": "versions/baseline/analysis/compare/runs/exp10_full_repeat03/native_outputs/basic_cvae/final_sequences.csv"
+      "path": "analysis/compare/runs/exp10_full_repeat03/native_outputs/basic_cvae/final_sequences.csv"
     },
     {
       "method": "SoftPrompt-MCLAMP",
-      "path": "versions/baseline/analysis/compare/runs/exp10_full_repeat03/native_outputs/softprompt_mclamp/final_sequences.csv",
+      "path": "analysis/compare/runs/exp10_full_repeat03/native_outputs/softprompt_mclamp/final_sequences.csv",
       "show_in_figures": false
     },
     {
       "method": "MOFormer",
-      "path": "versions/baseline/analysis/compare/methods/moformer/output/final_sequences.csv"
+      "path": "analysis/compare/methods/moformer/output/final_sequences.csv"
     },
     {
       "method": "PepZOO",
-      "path": "versions/baseline/analysis/compare/methods/pepzoo/output/final_sequences.csv"
+      "path": "analysis/compare/methods/pepzoo/output/final_sequences.csv"
     }
   ],
   "assets": {
@@ -57,6 +57,6 @@
     "minimum_embedding_cosine": 0.999,
     "maximum_embedding_mean_absolute_error": 0.02
   },
-  "cache_path": "versions/baseline/analysis/compare/results/mic_hc50/analysis/cache/predictions.csv",
-  "output_root": "versions/baseline/analysis/compare/results/mic_hc50/output"
+  "cache_path": "analysis/compare/results/mic_hc50/analysis/cache/predictions.csv",
+  "output_root": "analysis/compare/results/mic_hc50/output"
 }

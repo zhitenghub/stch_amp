@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, is_dataclass
+from inspect import getfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -70,12 +71,14 @@ class CandidateEvaluator:
         *,
         property_predictor: object,
         constraint_config: object,
+        rank_corrector: object | None = None,
         cache_path: str | Path | None = None,
         cache_namespace: str = "robust-mic-hc50-property-model-v3",
         infeasible_objective: float = 1_000.0,
     ) -> None:
         self.property_predictor = property_predictor
         self.constraint_config = constraint_config
+        self.rank_corrector = rank_corrector
         self.infeasible_objective = float(infeasible_objective)
         if not np.isfinite(self.infeasible_objective):
             raise ValueError("infeasible_objective must be finite.")
@@ -87,6 +90,8 @@ class CandidateEvaluator:
             Path(sequence_constraints.__file__).resolve(),
             Path(fasta_utils.__file__).resolve(),
         )
+        if rank_corrector is not None:
+            sources = (*sources, Path(getfile(type(rank_corrector))))
         payload = {
             "namespace": cache_namespace,
             "objective_count": 2,
@@ -99,6 +104,9 @@ class CandidateEvaluator:
                 "artifacts_and_parameters": _to_jsonable(signature),
             },
             "constraints": _to_jsonable(constraint_config),
+            "rank_corrector": _to_jsonable(
+                getattr(rank_corrector, "signature", None)
+            ),
             "infeasible_objective": self.infeasible_objective,
         }
         self.cache_key_payload = payload
@@ -324,6 +332,10 @@ class CandidateEvaluator:
                         for column, name in enumerate(species)
                     },
                 }
+            )
+        if self.rank_corrector is not None:
+            self.rank_corrector.annotate_records(
+                [records[sequence] for sequence in valid_sequences]
             )
         return records
 

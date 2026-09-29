@@ -440,10 +440,10 @@ def _plot_shift(
     inset_axis.set_yscale("log")
     inset_axis.set_xlim(0.0, 100.0)
     inset_axis.set_ylim(len(magnitudes), 1.0)
-    inset_axis.set_xlabel(r"$\Sigma|\delta\Phi_t|$", fontsize=8)
+    inset_axis.set_xlabel(r"$\Sigma|\delta\Phi_t|$", fontsize=10)
     inset_axis.tick_params(
         direction="in",
-        labelsize=8,
+        labelsize=10,
         length=3,
         width=1.0,
     )

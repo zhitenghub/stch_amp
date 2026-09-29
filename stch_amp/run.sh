@@ -8,23 +8,28 @@ OUTPUTS_DIR="${REPOSITORY_DIR}/outputs"
 VAE_CONFIG="${SCRIPT_DIR}/configs/pretrain_vae.json"
 PROPERTY_DATA_CONFIG="${SCRIPT_DIR}/configs/property_data.json"
 PROPERTY_CONFIG="${SCRIPT_DIR}/configs/property_model.json"
-GENERATION_CONFIG="${SCRIPT_DIR}/configs/iterative_generation.json"
+GENERATION_CONFIG="${SCRIPT_DIR}/configs/iterative_generation_species_feedback_pilot.json"
 RAW_UNIREF="${PROJECT_DIR}/data/pretraining/uniref-cropped.csv"
 QMAP_DIR="${PROJECT_DIR}/data/property_predictor/qmap"
 PROPERTY_MIC="${PROJECT_DIR}/data/property_predictor/labels/mic.csv"
 PROPERTY_HC50="${PROJECT_DIR}/data/property_predictor/labels/hc50.csv"
 PROPERTY_REPORT="${PROJECT_DIR}/data/property_predictor/reports/property_data.json"
 PROPERTY_CONFLICTS="${PROJECT_DIR}/data/property_predictor/reports/label_conflicts.csv"
+ESAMPMIC_DIR="${PROJECT_DIR}/data/property_predictor/esampmic"
+ESAMPMIC_MIC="${PROJECT_DIR}/data/property_predictor/labels_esampmic/mic.csv"
+ESAMPMIC_SPLIT="${PROJECT_DIR}/data/property_predictor/splits_esampmic/mic_official_split.csv"
+ESAMPMIC_REPORT="${PROJECT_DIR}/data/property_predictor/reports_esampmic/mic_data.json"
 
 RUN_TESTS=0
 DRY_RUN=0
 EXPERIMENT_NAME=""
+GENERATION_CONFIG_OVERRIDE=""
 
 usage() {
   printf '%s\n' \
-    "Usage: $0 [--experiment NAME] [--with-tests] [--dry-run]" \
+    "Usage: $0 [--experiment NAME] [--generation-config PATH] [--with-tests] [--dry-run]" \
     "" \
-    "Prepares short-peptide and QMAP property data, trains the VAE and" \
+    "Prepares short-peptide, esAMPMIC, and HemoPI2 property data; trains the VAE and" \
     "MIC/HC50 models, then" \
     "runs iterative Tchebycheff-guided generation. Without --experiment, the" \
     "next experiment_NN is selected."
@@ -62,6 +67,14 @@ while (($#)); do
     --dry-run)
       DRY_RUN=1
       ;;
+    --generation-config)
+      if (($# < 2)); then
+        printf '%s\n' '--generation-config requires a JSON config path.' >&2
+        exit 2
+      fi
+      GENERATION_CONFIG_OVERRIDE="$2"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -74,6 +87,14 @@ while (($#)); do
   esac
   shift
 done
+
+if [[ -n "${GENERATION_CONFIG_OVERRIDE}" ]]; then
+  if [[ "${GENERATION_CONFIG_OVERRIDE}" = /* ]]; then
+    GENERATION_CONFIG="${GENERATION_CONFIG_OVERRIDE}"
+  else
+    GENERATION_CONFIG="${PROJECT_DIR}/${GENERATION_CONFIG_OVERRIDE}"
+  fi
+fi
 
 if [[ -z "${EXPERIMENT_NAME}" ]]; then
   EXPERIMENT_NAME="$(next_experiment_name)"
@@ -109,7 +130,7 @@ prepare_short_data() {
       exit 1
     fi
   done
-  printf 'UniRef pretraining and replay input verified.\n'
+  printf 'UniRef initial pretraining input verified; iterative feedback uses generated peptides.\n'
 }
 
 property_file_count() {
@@ -176,11 +197,40 @@ prepare_property_data() {
     --config "${PROPERTY_DATA_CONFIG}"
 }
 
+prepare_esampmic_data() {
+  local path count=0
+  for path in "${ESAMPMIC_MIC}" "${ESAMPMIC_SPLIT}" "${ESAMPMIC_REPORT}"; do
+    if [[ -f "${path}" ]]; then
+      count=$((count + 1))
+    fi
+  done
+  if ((count == 3)); then
+    printf 'Prepared esAMPMIC data: %s\n' "${ESAMPMIC_MIC}"
+    return
+  fi
+  if ((count != 0)); then
+    printf '%s\n' \
+      'esAMPMIC preparation is incomplete; restore all three derived files.' >&2
+    exit 1
+  fi
+  run_command python -m stch_amp.prepare_property_data build-esampmic \
+    --config "${PROPERTY_DATA_CONFIG}"
+}
+
 for required in \
   "${VAE_CONFIG}" \
   "${PROPERTY_DATA_CONFIG}" \
   "${PROPERTY_CONFIG}" \
   "${GENERATION_CONFIG}" \
+  "${ESAMPMIC_DIR}/data/EC_X_train_40.csv" \
+  "${ESAMPMIC_DIR}/data/EC_X_val_40.csv" \
+  "${ESAMPMIC_DIR}/data/EC_X_test_40.csv" \
+  "${ESAMPMIC_DIR}/data/SA_X_train_40.csv" \
+  "${ESAMPMIC_DIR}/data/SA_X_val_40.csv" \
+  "${ESAMPMIC_DIR}/data/SA_X_test_40.csv" \
+  "${ESAMPMIC_DIR}/data/PA_X_train_40.csv" \
+  "${ESAMPMIC_DIR}/data/PA_X_val_40.csv" \
+  "${ESAMPMIC_DIR}/data/PA_X_test_40.csv" \
   "${PROJECT_DIR}/data/property_predictor/hemopi2/cross_val_dataset.csv" \
   "${PROJECT_DIR}/data/property_predictor/hemopi2/independent_dataset.csv"; do
   if [[ ! -f "${required}" ]]; then
@@ -188,6 +238,89 @@ for required in \
     exit 1
   fi
 done
+
+if python - "${GENERATION_CONFIG}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+config_path = Path(sys.argv[1])
+with config_path.open(encoding="utf-8") as handle:
+    config = json.load(handle)
+expected = {
+    "generation": {
+        "target_selected": 2000,
+        "historical_feedback_count": 1000,
+        "high_performance_feedback_count": 500,
+        "species_resolved_high_performance": True,
+        "feedback_composition_limits": True,
+        "min_feasible_before_selection": 10000,
+        "max_proposals": 50000,
+    },
+    "vae_update": {
+        "fixed_feedback_count": 2000,
+        "generated_feedback_only": True,
+        "current_candidate_fraction": 0.5,
+        "historical_candidate_fraction": 0.5,
+        "min_training_size": 2000,
+    },
+}
+print(f"Generation config: {config_path.resolve()}", flush=True)
+errors = []
+for section, fields in expected.items():
+    for key, required in fields.items():
+        actual = config.get(section, {}).get(key)
+        print(f"  {section}.{key} = {actual!r}", flush=True)
+        if actual != required or isinstance(actual, bool) != isinstance(required, bool):
+            errors.append(f"{section}.{key}: expected {required!r}, got {actual!r}")
+if errors:
+    print("Feedback configuration check failed before training:", file=sys.stderr)
+    for error in errors:
+        print(f"  {error}", file=sys.stderr)
+    raise SystemExit(1)
+print(
+    "High-performance rule: all three robust MIC values <= 10 uM "
+    "AND robust HC50 >= 100 uM; "
+    "uncertainty/OOD checks remain enabled.",
+    flush=True,
+)
+print(
+    "Feedback policy verified: 2000 unique generated training peptides; "
+    "targets 500 current high performers + 500 current ranked + 1000 historical high performers. "
+    "At 50000 proposals, fill current gaps from current ranking, historical gaps from historical ranking, "
+    "then remaining history shortage from current ranking. UniRef iterative training count: 0.",
+    flush=True,
+)
+rank = config.get("rank_correction", {})
+if not rank.get("enabled", False):
+    raise SystemExit(0)
+missing = []
+for key in (
+    "paired_scores_path",
+    "method_path",
+    "holdout_candidates_path",
+    "holdout_scores_path",
+):
+    value = rank.get(key)
+    if not value:
+        missing.append(f"rank_correction.{key}")
+        continue
+    path = Path(value)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    if not path.is_file():
+        missing.append(str(path))
+if missing:
+    print("Rank-correction inputs are missing:", file=sys.stderr)
+    for path in missing:
+        print(f"  {path}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+then
+  :
+else
+  exit 1
+fi
 
 if [[ "${CONDA_DEFAULT_ENV:-}" != "iter" ]]; then
   printf 'Activate the iter environment first: conda activate iter\n' >&2
@@ -223,6 +356,7 @@ fi
 
 prepare_short_data
 prepare_property_data
+prepare_esampmic_data
 
 if ((DRY_RUN == 0)); then
   prepare_short_data
@@ -230,6 +364,7 @@ if ((DRY_RUN == 0)); then
     printf '%s\n' 'Property-data preparation did not produce all outputs.' >&2
     exit 1
   fi
+  prepare_esampmic_data
   if [[ -d "${OUTPUT_ROOT}" ]] && [[ -n "$(find "${OUTPUT_ROOT}" -mindepth 1 -print -quit)" ]]; then
     printf 'Output directory changed during validation: %s\n' "${OUTPUT_ROOT}" >&2
     exit 1
@@ -248,13 +383,23 @@ if ((DRY_RUN == 0)); then
     stch_amp/configs/pretrain_vae.json
     stch_amp/configs/property_data.json
     stch_amp/configs/property_model.json
-    stch_amp/configs/iterative_generation.json
-    data/property_predictor/qmap/dbaasp.json
+    "${GENERATION_CONFIG}"
     data/pretraining/uniref-cropped.csv
-    data/property_predictor/labels/mic.csv
+    data/property_predictor/labels_esampmic/mic.csv
     data/property_predictor/labels/hc50.csv
+    data/property_predictor/splits_esampmic/mic_official_split.csv
+    data/property_predictor/reports_esampmic/mic_data.json
+    data/property_predictor/esampmic/data/EC_X_train_40.csv
+    data/property_predictor/esampmic/data/EC_X_val_40.csv
+    data/property_predictor/esampmic/data/EC_X_test_40.csv
+    data/property_predictor/esampmic/data/SA_X_train_40.csv
+    data/property_predictor/esampmic/data/SA_X_val_40.csv
+    data/property_predictor/esampmic/data/SA_X_test_40.csv
+    data/property_predictor/esampmic/data/PA_X_train_40.csv
+    data/property_predictor/esampmic/data/PA_X_val_40.csv
+    data/property_predictor/esampmic/data/PA_X_test_40.csv
+    data/property_predictor/labels/mic.csv
     data/property_predictor/splits/qmap_split_0.csv
-    data/property_predictor/reports/property_data.json
   )
   sha256sum "${checksum_inputs[@]}" > \
     "${OUTPUT_ROOT}/intermediate/reproducibility/input_checksums.sha256"
