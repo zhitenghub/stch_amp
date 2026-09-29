@@ -1,6 +1,6 @@
 > 当前流程不训练、不加载、不调用 CNN 审计模型。正常早停后，流程从最佳已接受检查点收集 10,000 条合规候选至 `generation/final_harvest/`，不自动指定湿实验名单。支持通过 `CUDA_VISIBLE_DEVICES=0,1,2,3` 使用四卡训练与潜空间优化。
 
-> 当前配置：性质预测器不再进行 AMPSphere 无监督预训练，MIC／HC50 从随机初始化直接进行监督训练；生成器回放已切换为 UniRef 原始 CSV（按标准氨基酸、1–40 aa 筛选）。旧 AMPSphere CSV 和预训练配置已归档到 `backup/ampsphere_property_pretraining_20260917/`。下文涉及旧来源的描述仅供历史参考。
+> 当前迭代反馈为 2,000 条生成肽：本轮高性能目标 500 条、本轮排序 500 条、历史高性能目标 1,000 条，按下文规则补缺。迭代更新不使用 UniRef 回放；UniRef 仍用于初始 VAE 预训练。旧 AMPSphere CSV 和预训练配置已归档到 `backup/ampsphere_property_pretraining_20260917/`。下文涉及旧来源的描述仅供历史参考。
 
 # STCH-AMP
 
@@ -43,7 +43,7 @@ HC50 保持可微 Transformer + 理化特征回归结构、3 个集成成员和�
 | `data/` | 预训练、MIC、HC50 与参考 AMP 数据。 |
 | `external/` | 外部评价器及其冻结资源；不参与当前生成器的梯度优化。 |
 | `backup/` | 历史代码、旧筛选流程、APEX 预测器和整理前说明，仅供追溯。 |
-| `run_generation.sh` | 当前方案的统一入口：校验源码，或从预训练开始训练三菌种 MIC、HC50 和生成器。 |
+| `stch_amp/run.sh` | 当前方案的运行入口：从预训练开始训练三菌种 MIC、HC50 和生成器。旧的 `run_generation.sh` 已移至 `backup/`，仅供追溯。 |
 
 ## 当前生成器
 
@@ -86,12 +86,6 @@ Python 距离实现 5.30 秒、编译距离实现 0.039 秒，结果相同。这
 
 ## 校验与重跑
 
-仅校验当前源码和共享资产：
-
-```bash
-bash run_generation.sh --check
-```
-
 从预训练开始运行当前三菌种 MIC、HC50 与生成器流程：
 
 ```bash
@@ -110,6 +104,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 bash stch_amp/run.sh --experiment experiment_01 --d
 
 四卡运行方式：VAE 预训练与每轮微调使用同步数据并行；3 个 MIC 和 3 个 HC50 模型作为独立进程调度到可见 GPU，每卡最多一个训练任务，空闲卡接下一任务。各模型的训练日志位于 `training/properties/{mic,hc50}_worker_seed_*.log`。潜空间优化每批 1,024 条，按 256 条分片，4 个分片分配到四张 GPU，每卡处理一个分片。批量配置保持全局含义，不自动扩大四倍；预训练全局批量须能被卡数整除。
 
+默认完整运行从头训练 VAE、MIC 和 HC50，不依赖历史实验权重。每个 MIC 成员先从随机初始化进行 QMAP 预训练，将模型、训练日志和数据划分保存到本次实验的 `training/properties/qmap_pretraining/`，再迁移可训练参数并在 esAMPMIC 官方训练集微调；性质归一化使用 esAMPMIC 训练集重新拟合。QMAP 预训练排除与 esAMPMIC 官方验证、测试集完全相同的序列，并遵守 QMAP 自身的数据划分。HC50 从随机初始化训练。重新运行须使用新的实验输出目录。
+
 VAE 微调全局批量为 256，四卡完整批次每卡处理 64 条；末批可能较小。批量增大后，在训练样本数和 epoch 数不变时，每轮参数更新次数会减少。当前尚未实测此配置的加速比和微调效果；配置在下次启动时生效。
 
 VAE 预训练的全局批量为 8192，四卡各处理 2048 条。配置在启动时读取，修改后需下次启动才生效。四层模型配合此批量的显存峰值与加速比尚未实测；预训练学习率保持 0.0003。
@@ -125,23 +121,29 @@ VAE 预训练的全局批量为 8192，四卡各处理 2048 条。配置在启�
 微调重参数采样使用由本轮种子、训练步和 GPU 编号决定的无状态正态噪声，保持分布及可复现性，但不保证与旧版随机轨迹逐值相同。指导分片从 128 增至 256 也会改变分片级早停结果。首次仍需建图，正式任务的总加速比和峰值显存需运行后测量；不以显存占满为目标。
 TensorFlow 全局随机种子与确定性设置仅在生成进程启动时初始化；独立微调入口则在训练器首次使用时初始化。后续微调只重设 Python/NumPy 随机状态、更新本轮采样种子并恢复模型的 Dropout 状态，不再次调用 `tf.random.set_seed()`，避免清除 TensorFlow 执行缓存。Adam 每轮清零的规则不变。
 
-当前反馈微调设置 `vae_update.fixed_feedback_count=1000`：每轮使用恰好 1,000 条不同的当前生成候选和 1,000 条不放回抽取的回放序列，不加入历史候选。回放来自 UniRef 池，排除与当前候选重叠的序列；另外留出 200 条验证序列，不占用 2,000 条训练名额。候选不足时跳过本轮微调，回放不足时明确报错，不重复凑数。固定数量模式优先于比例与最小训练量设置；未设置时保留旧比例模式。
+当前反馈微调设置 `vae_update.generated_feedback_only=true`、`fixed_feedback_count=2000`：每轮训练使用恰好 2,000 条互不重复的生成肽，目标为 500 条本轮高性能、500 条本轮排序、1,000 条历史高性能。历史池涵盖同次运行以前各轮的全部基础合规候选。达到每轮 50,000 条 proposal 上限后，本轮高性能不足由本轮排序补足；历史高性能不足优先由历史排序补足；历史总量仍不足（包括第 0 轮）才由本轮排序补足。三种稳健 MIC 均须 ≤10 µM 且稳健 HC50≥100 µM，另需满足不确定性和 OOD 门槛，才计作高性能。三部分共同接受去重、相似度和全组组成约束，数量不足不能重复凑数。
+
+这 2,000 条都参与重建、KL 和性质引导；迭代更新的 UniRef 训练数为 0。UniRef 仍可用于初始 VAE 预训练。另从本轮剩余、此前未出现的合规生成候选中留出 200 条验证序列，不占训练名额；验证序列从本轮及以后各轮的反馈中排除。`update_candidates.csv` 保存完整训练反馈，`historical_update_candidates.csv` 是其中历史部分的审计副本，不能再次拼接训练。记录 `source_cycle`（首次生成轮）、`feedback_cycle`（本次反馈轮）、`feedback_source`、`feedback_selection_role`、`feedback_is_high_performance` 及此前使用次数；`vae_update/update_metadata.json` 保存实际训练和验证序列、历史/本轮数量及 UniRef 数量。历史序列可跨轮复用，但同轮仅使用一次。关闭 generated-only 模式时保留旧版 UniRef 回放实现以便复现。
 
 MIC/HC50 使用固定尺度的 Softplus 目标。定义 `gap_MIC = robust_log10_MIC - log10(10)`、`gap_HC50 = log10(100) - robust_log10_HC50`，每项目标为 `0.2 * softplus(gap / scale / 0.2) + OOD_penalty / scale`。达到参考值后仍有逐渐减弱的改善梯度；10/100 μM 是优化参考值，不是新增的反馈准入门槛。预测值及不确定性算法不变。这里的 0.2 是性质目标平滑参数，与 STCH 平滑温度 0.1 独立。
 生成前从各预测器的 `*_split_manifest.csv` 取去重后的 validation 序列，并排除任一 test 划分中出现的序列；仅使用合法、长度兼容的序列，不读取标签参与尺度计算。各自稳健 log10 预测的 IQR 为尺度，使用 `minimum_scale=0.1` 下限防止放大退化分布；下限触发会记录。训练集与验证集序列重叠、有效样本不足或非有限预测会报错。尺度只计算一次，内层指导、反馈排序、VAE 微调及固定监测均使用相同尺度，所有 GPU 共用。
 `intermediate/objective_calibration.json` 保存尺度、分位数、去重序列、排除数量、模型与数据指纹；`resolved_config.json` 保存实际尺度，预测缓存也绑定尺度和校准来源。输出的 `mic_target_loss/hc50_target_loss` 为归一化后的 Softplus 值；原 `mic_ood_penalty/hc50_ood_penalty` 列仍保留原尺度供既有诊断阈值使用，仅在 F1/F2 内除以对应尺度。新旧 STCH 分数不可直接横向比较；历史结果不会自动重算。
 
+当前配置启用排序校正器：生成进程先用本次训练的内部预测器重评 experiment_03 中 1,000 条固定配对序列，用已保存的 esAMPMIC/HemoPI2 分数拟合四个 ExtraTrees 回归器。接着对未参与拟合的 Iteration 21 的 200 条序列复核：四项 Spearman 相关性均须提高，且每项校正后前 20 条中的第三方阈值通过数不得减少；否则停止生成，并在 `intermediate/rank_correction_holdout.json` 留下结果。训练样本与方法、随机种子、文件哈希记录在 `intermediate/rank_correction_training.json`。
+
+校正器只对已生成并完成内部预测的序列重新评分；潜空间梯度、固定样本监测和 VAE 更新采纳条件仍使用可微内部目标。每轮反馈求解和最终 10,000 条候选的 `tchebycheff_score` 使用校正后的连续目标；原内部排序值另存为 `internal_tchebycheff_score`，内部目标仍存于 `F1/F2`，校正目标存于 `rank_corrected_F1/F2`。所以新旧运行的 `tchebycheff_score` 不能直接作同一指标比较。由于 esAMPMIC/HemoPI2 分数已用于校正器拟合，再用这两套模型比较生成器时应明确说明它们同时提供训练信号和评价分数。
+
 当前每批生成 1,024 条，潜空间优化分片为 256 条，四张可见 GPU 各处理一个分片。
 每轮先累计至少 10,000 条基础合规候选；入池时与当前池及最近 3 轮反馈集比较，归一化编辑相似度必须小于 0.65。
 单条新增上限为 R/K/W 比例 0.50、Trp 比例 0.15、电荷密度 0.40；电荷密度单独定义为 `(K+R-D-E)/L`，不含 H，原净电荷指标仍含 `0.1H`。
-反馈选择在五组各 200 条和组成约束下最小化总 STCH；某组不足不会借用其他组配额。
-反馈集按总残基数计算 R/K/W ≤30%、Trp ≤5%；电荷密度中位数 ≤0.22；R/K/W >0.45、Trp >0.10 各最多 100 条。8 个参考组成簇中任一簇最多占 30%。这些限制仅针对生成反馈肽，不计 UniRef 回放。
-实现使用已有 SciPy 的整数约束求解器，最多求解 30 秒；超时有可行解时复核全部约束后使用，否则继续收集或跳过。为保证偶数样本的中位数上限，要求至少 501 条电荷密度 ≤0.22，此条件略严于仅限制中位数。未找到解不等同于证明所有选择方式均不可行。
-若无法选满 1,000 条，继续生成，每新增 4 批重新筛选一次；达到 30,000 条原始提案预算时，如已满足 10,000 条候选门槛，额外执行最后一次筛选。
+反馈选择在五组各 400 条和组成约束下最小化内部四目标分数，保留三种 MIC 与 HC50 各自的影响；某组不足不会借用其他组配额。
+反馈集按总残基数计算 R/K/W ≤30%、Trp ≤5%；电荷密度中位数 ≤0.22；R/K/W >0.45、Trp >0.10 各最多 200 条。8 个参考组成簇中任一簇最多占 30%。这些限制作用于完整 2,000 条训练反馈。
+实现使用已有 SciPy 整数约束求解器，每次求解最多 30 秒；预算耗尽时依次保留可行历史数量、本轮高性能数量、历史高性能数量，再排序。各次求解超时有可行解时复核约束后使用，后续优化超时可保留此前已验证的解。为保证偶数样本的中位数上限，要求至少 1,001 条电荷密度 ≤0.22，此条件略严于仅限制中位数。未找到解不等同于证明所有选择方式均不可行。
+若无法选满 2,000 条或本轮/历史高性能目标未满足，继续生成，每新增 4 批重新筛选一次；默认启动配置达到 50,000 条原始提案预算时，如已满足 10,000 条候选门槛，执行最后一次筛选及补缺。
 预算耗尽后不足 10,000 条候选或没有完整合规反馈集，则跳过本轮微调并保留模型；不会重复凑数或放宽规则。
 配置为 `generation.min_feasible_before_selection=10000` 和
 `generation.feedback_selection_interval_batches=4`；每轮记录实际筛选批次。
-不设置长度比例配额；反馈不使用 MIC、HC50、不确定性或 OOD 的硬阈值，稳健目标惩罚保留。
+默认启动配置为 `iterative_generation_species_feedback_pilot.json`；基础 `iterative_generation.json` 同步启用 2,000 条生成肽反馈、1,000 条历史目标和 50,000 条提案上限。高性能目标和实际数分别记录；排序名额中的序列若也达标，其达标状态单独保留。默认启动配置继续优先选择 ≤30 aa 序列。
 
 外循环上限 60 轮（最后一轮只生成，最多 59 次微调机会）。至少 10 次有效采纳的更新后，连续 5 轮固定监测 STCH 改善不足 0.002 才允许停滞早停；上限始终有效。每次微调后用相同潜变量、采样种子和评分尺度重新监测，较微调前改善至少 0.002 才采纳，数值有效性检查保留。未采纳时下一轮重新载入原检查点，训练器同时重置优化器。采纳结论以每轮 `vae_update_result.json` 为准，`vae_update/update_metadata.json` 记录微调器本身的数值检查结果。
 固定潜变量监测集设置为 `stopping.monitor_sample_count=4000`，用于微调前后的生成质量比较，不计入候选池或反馈训练集；更新采纳仍仅使用原有 STCH 判定，不增加高性能比例采纳条件。
@@ -183,6 +185,28 @@ best_loss 对应返回的潜变量。该规则属于分片级早停，不是逐�
 外循环停止判断的候选数量条件现在基于基础合格档案，而非严格性质筛选结果。
 
 若外循环因连续五轮停滞而正常早停，流程恢复固定监测 STCH 最优的已接受检查点，额外收集 10,000 条合规且互不重复的候选。原始提案最多 30,000 条；使用原有内层潜空间优化和冻结性质预测器，不再微调 VAE，也不自动按 STCH 或其他规则挑选湿实验名单。候选必须通过原有单序列合理性限制，并与历史候选精确去重；相似度仅相对最近三轮反馈候选和当前最终收集池控制，阈值为 0.65。
+
+最终收集默认采用 `final_harvest.sampling_mode="mixed"`：从最佳检查点被评估的那一轮 `update_candidates.csv` 中选择最多 `vae.latent_center_count=256` 条中心。复用内部稳健三菌 MIC 和 HC50 的四目标评分（四个 log10 目标差距的最大值＋0.05×平均值，目标为 MIC≤10 µM、HC50≥100 µM），通过原有不确定性、OOD 检查后按分数排序，并用 0.65 相似度阈值保持中心多样性。中心不要求全部达到四个性质阈值；按离四个目标的差距排序，不使用 esAMPMIC 或其他外部评分。中心之间不够多时使用实际可用数量，没有可靠中心则明确报错，不悄悄切换全局生成。
+
+采样沿用 `vae.local_fraction=0.5`、`vae.local_scale=0.35`：约一半原始提案来自中心的编码均值附近，一半来自全局潜空间，然后执行原有性质引导。这是**原始提案**的比例，过滤后的候选不保证各占一半。中心本身不得进入最终候选；长度、组成和相似性限制不放宽。`sampling_centres.csv` 保存中心及其内部评分，最终候选增加 `latent_origin_id`，summary 记录实际局部／全局提案数、来源轮次和文件哈希。30,000 条提案耗尽仍不足 10,000 条时保存实际结果并标记 `target_reached=false`，不以重复或放宽规则补足。
+
+直接复用 `experiment_02` 做最终收集对照，无须重训（在 `iter` 环境、项目根目录执行）：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 python -m stch_amp.gen_iter \
+  --harvest-only-from outputs/experiment_02 \
+  --harvest-output outputs/experiment_02/harvest_comparison/global \
+  --harvest-sampling global
+
+CUDA_VISIBLE_DEVICES=0,1,2,3 python -m stch_amp.gen_iter \
+  --harvest-only-from outputs/experiment_02 \
+  --harvest-output outputs/experiment_02/harvest_comparison/mixed \
+  --harvest-sampling mixed
+```
+
+两个命令分别读取源实验保存的 `intermediate/resolved_config.json`、校准尺度、最佳检查点和历史候选，使用相同目标数、提案上限、种子、内层引导和过滤规则；忽略当前 `AMP_OUTPUT_ROOT`，不进入训练或重新校准。运行前校验内部预测器权重、元数据、支持集及实现的哈希。输出目录必须不存在，避免覆盖历史结果。`experiment_02` 当前最佳记录为 cycle 25，权重来自 cycle 24 更新，采样中心应取 cycle 25 的反馈，而非最后一轮或 cycle 24 的反馈。
+
+每个输出目录包含 `source_manifest.json`、`resolved_config.json`、`run_summary.json` 和 `final_harvest/final_harvest_candidates.csv`。应对两个**完整最终候选池**统一进行事后 esAMPMIC 评价，记录实际生成数、提案数及短缺情况，不从中另选高分 2,000 条代替全池比较。本改动不调整每轮反馈／UniRef 配额、训练权重、模型更新采纳规则或硬解码监控。
 
 结果保存为 `generation/final_harvest/final_harvest_candidates.csv`、`final_harvest_candidates.fasta` 和 `final_harvest_summary.json`。`all_candidates.csv` 仅包含外循环原有候选，不混入最终扩展样本。当前不再生成 `selected_candidates.csv`、CNN 审计或双模型达标名单；后续湿实验排序由分析阶段根据研究问题单独进行。
 历史实验的 CNN 文件和原有 CNN 实现仍保留供追溯，不参与当前训练与生成。

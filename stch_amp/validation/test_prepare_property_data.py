@@ -11,6 +11,7 @@ import pytest
 import stch_amp.prepare_property_data as property_data
 from stch_amp.prepare_property_data import (
     QMAPFile,
+    build_esampmic_mic_data,
     build_property_data,
     download_qmap,
 )
@@ -103,6 +104,47 @@ def _write_qmap_fixture(qmap_dir: Path) -> tuple[QMAPFile, ...]:
 def _read_csv(path: Path) -> list[dict[str, str]]:
     with path.open("r", encoding="utf-8", newline="") as handle:
         return list(csv.DictReader(handle))
+
+
+def test_build_esampmic_preserves_official_strain_splits(tmp_path):
+    esampmic_dir = tmp_path / "esampmic"
+    data_dir = esampmic_dir / "data"
+    data_dir.mkdir(parents=True)
+    sequences = iter(
+        ("AAAAA", "CCCCC", "DDDDD", "EEEEE", "FFFFF", "GGGGG", "HHHHH", "IIIII", "KKKKK")
+    )
+    for alias in ("EC", "SA", "PA"):
+        for role in ("train", "val", "test"):
+            sequence = next(sequences)
+            (data_dir / f"{alias}_X_{role}_40.csv").write_text(
+                "ID,SEQUENCE,NEW-CONCENTRATION\n"
+                f"{alias}_{role},{sequence},1.0\n",
+                encoding="utf-8",
+            )
+
+    mic_path = tmp_path / "labels" / "mic.csv"
+    split_path = tmp_path / "splits" / "mic.csv"
+    report_path = tmp_path / "reports" / "mic.json"
+    report = build_esampmic_mic_data(
+        esampmic_dir=esampmic_dir,
+        mic_output=mic_path,
+        split_output=split_path,
+        report_output=report_path,
+    )
+
+    mic_rows = _read_csv(mic_path)
+    split_rows = _read_csv(split_path)
+    assert len(mic_rows) == 9
+    assert {row["Source"] for row in mic_rows} == {"esAMPMIC"}
+    assert {float(row["MIC_uM"]) for row in mic_rows} == {10.0}
+    assert {row["Role"] for row in split_rows} == {
+        "train", "validation", "test",
+    }
+    assert report["rows_by_role"] == {
+        "test": 3,
+        "train": 3,
+        "validation": 3,
+    }
 
 
 def test_build_uses_only_qmap_mic_and_creates_split_manifests(tmp_path):
@@ -310,4 +352,5 @@ def test_repository_config_uses_pinned_qmap_and_split_zero():
     assert config["inputs"] == {
         "qmap_dir": "data/property_predictor/qmap",
         "hemopi2_dir": "data/property_predictor/hemopi2",
+        "esampmic_dir": "data/property_predictor/esampmic",
     }

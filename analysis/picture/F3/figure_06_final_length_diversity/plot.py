@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 
 import matplotlib
@@ -16,7 +17,11 @@ EXPERIMENT = "experiment_16"
 
 
 def main() -> None:
-    root = Path(__file__).resolve().parents[6]
+    root = Path(__file__).resolve().parents[4]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--experiment-dir", type=Path, default=root / "outputs/experiment_00")
+    parser.add_argument("--output-dir", type=Path, default=Path(__file__).resolve().parent / "output")
+    args = parser.parse_args()
     font_path = root / "Arial.ttf"
     if not font_path.is_file():
         raise FileNotFoundError(f"Required Arial font was not found: {font_path}")
@@ -33,7 +38,7 @@ def main() -> None:
         }
     )
 
-    source = root / "versions/baseline/outputs" / EXPERIMENT / "generation" / "final_candidates.csv"
+    source = args.experiment_dir / "generation/final_harvest/final_harvest_candidates.csv"
     candidates = pd.read_csv(source)
     lengths = pd.to_numeric(candidates["length"], errors="raise")
     if lengths.empty:
@@ -70,8 +75,8 @@ def main() -> None:
         spine.set_linewidth(1.5)
     figure.tight_layout()
 
-    output_dir = Path(__file__).resolve().parent / "output"
-    output_dir.mkdir(exist_ok=True)
+    output_dir = args.output_dir
+    output_dir.mkdir(parents=True, exist_ok=True)
     for extension in ("pdf", "tiff"):
         figure.savefig(
             output_dir / f"final_length_distribution.{extension}",

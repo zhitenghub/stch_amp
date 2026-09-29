@@ -7,7 +7,9 @@ from stch_amp.generation.candidate_selection import (
     CandidateArchive,
     CandidateGenerationConfig,
     CandidatePool,
+    merge_feedback_pools,
     _identity_filtered_shortlist,
+    _species_resolved_high_performance_mask,
     fit_composition_cluster_reference,
     select_candidates,
     select_feedback_candidates,
@@ -71,6 +73,106 @@ def test_feedback_solver_does_not_backfill_missing_preference():
     )
     assert not selected.sequences
     assert not selected.metrics["target_reached"]
+
+
+def test_feedback_solver_reserves_high_performance_candidates():
+    rng = np.random.default_rng(43)
+    template = "ACDEFGHIKLMNPQRSTVWY"
+    sequences: list[str] = []
+    records: list[dict[str, object]] = []
+    objectives: list[list[float]] = []
+    preferences: list[int] = []
+    for preference in range(5):
+        for index in range(4):
+            sequence = "".join(rng.permutation(list(template)))
+            record = _quality_record(sequence)
+            high_performance = index < 2
+            if not high_performance:
+                record["robust_broad_log10_mic"] = 2.0
+                record["robust_log10_hc50"] = 1.0
+            sequences.append(sequence)
+            records.append(record)
+            objectives.append(
+                [0.8, 0.8] if high_performance else [0.01, 0.01]
+            )
+            preferences.append(preference)
+    pool = CandidatePool()
+    pool.add(
+        sequences,
+        np.asarray(objectives),
+        records,
+        np.asarray(preferences),
+        _tchebycheff(),
+    )
+
+    selected = select_feedback_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=10,
+            high_performance_feedback_count=4,
+            feedback_composition_limits=True,
+            diversity_identity_threshold=1.0,
+        ),
+        preference_count=5,
+        rank_by_stch=True,
+    )
+
+    assert selected.metrics["target_reached"]
+    assert selected.metrics["high_performance_target"] == 4
+    assert selected.metrics["high_performance_selected_count"] >= 4
+    assert sum(
+        record["feedback_selection_role"] == "high_performance"
+        for record in selected.records
+    ) >= 4
+
+
+def test_feedback_solver_waits_for_high_performance_candidates():
+    rng = np.random.default_rng(47)
+    template = "ACDEFGHIKLMNPQRSTVWY"
+    sequences: list[str] = []
+    records: list[dict[str, object]] = []
+    objectives: list[list[float]] = []
+    preferences: list[int] = []
+    for preference in range(5):
+        for _ in range(2):
+            sequence = "".join(rng.permutation(list(template)))
+            record = _quality_record(sequence)
+            if len(sequences) >= 3:
+                record["robust_broad_log10_mic"] = 2.0
+                record["robust_log10_hc50"] = 1.0
+            sequences.append(sequence)
+            records.append(record)
+            objectives.append([0.1, 0.1])
+            preferences.append(preference)
+    pool = CandidatePool()
+    pool.add(
+        sequences,
+        np.asarray(objectives),
+        records,
+        np.asarray(preferences),
+        _tchebycheff(),
+    )
+
+    selected = select_feedback_candidates(
+        pool,
+        quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=10,
+            high_performance_feedback_count=4,
+            feedback_composition_limits=True,
+            diversity_identity_threshold=1.0,
+        ),
+        preference_count=5,
+        rank_by_stch=True,
+    )
+
+    assert not selected.sequences
+    assert not selected.metrics["target_reached"]
+    assert (
+        selected.metrics["solver_status"]
+        == "insufficient_high_performance_candidates"
+    )
 
 
 def test_composition_hard_limits_include_boundaries_and_histidine_definition():
@@ -137,6 +239,391 @@ def _quality_record(sequence: str) -> dict[str, object]:
     }
 
 
+def _species_feedback_pool(
+    high_performance_count: int = 5, *, high_trp: bool = False,
+) -> CandidatePool:
+    rng = np.random.default_rng(312)
+    sequences, records, preferences = [], [], []
+    for preference in range(5):
+        for tier in range(4):
+            high_performance = tier == 0 and preference < high_performance_count
+            template = "ACDEFGHIKLMNPQRSTVYAA"
+            if high_trp and high_performance:
+                template = "WWCDEFGHIKLMNPQRSTVYA"
+            sequence = "".join(rng.permutation(list(template)))
+            record = _quality_record(sequence)
+            for species in (
+                "Staphylococcus aureus", "Escherichia coli",
+                "Pseudomonas aeruginosa",
+            ):
+                record["robust_log10_MIC_" + species] = (
+                    0.9 if high_performance else 1.3 + 0.1 * tier
+                )
+            if not high_performance:
+                record["robust_log10_MIC_Pseudomonas aeruginosa"] = 1.3 + 0.1 * tier
+            sequences.append(sequence)
+            records.append(record)
+            preferences.append(preference)
+    pool = CandidatePool()
+    pool.add(sequences, np.full((20, 2), 0.5), records,
+             preferences, _tchebycheff())
+    return pool
+
+
+@pytest.mark.parametrize("mic,hc50,expected", [
+    ([1.0, 1.0, 1.0], 2.0, True),
+    ([0.9, 0.9, 0.9], 2.1, True),
+    ([1.0, np.log10(17.8), np.log10(17.8)], 2.0, False),
+    ([np.log10(17.8), 1.0, np.log10(17.8)], 2.0, False),
+    ([np.log10(17.8), np.log10(17.8), 1.0], 2.0, False),
+    ([1.0, np.log10(17.8001), 1.1], 2.0, False),
+    ([1.0, 1.1, np.log10(17.8001)], 2.0, False),
+    ([0.9, 0.9, 0.9], 1.99, False),
+    ([1.01, 1.01, 1.01], 2.1, False),
+    ([1.0, np.nan, 2.0], 2.0, False),
+    ([1.0, 2.0, 2.0], np.nan, False),
+])
+def test_high_performance_requires_all_mic_and_strict_hc50(mic, hc50, expected):
+    record = _quality_record("ACDEFGHIKLMNPQRSTVWY")
+    for species, value in zip(
+        ("Staphylococcus aureus", "Escherichia coli", "Pseudomonas aeruginosa"), mic,
+    ):
+        record["robust_log10_MIC_" + species] = value
+    record["robust_log10_hc50"] = hc50
+    assert bool(_species_resolved_high_performance_mask(
+        [record], CandidateQualityConfig(),
+    )[0]) is expected
+
+
+def _history_feedback_pool(seed, count, high_count, source_cycle):
+    rng = np.random.default_rng(seed)
+    sequences = tuple("".join(rng.permutation(list("ACDEFGHIKLMNPQRSTVYAA"))) for _ in range(count))
+    records = []
+    for i, sequence in enumerate(sequences):
+        record = _quality_record(sequence)
+        record["source_cycle"] = source_cycle
+        for species in ("Staphylococcus aureus", "Escherichia coli", "Pseudomonas aeruginosa"):
+            record["robust_log10_MIC_" + species] = 0.9 if i < high_count else 1.2 + i / 1000
+        records.append(record)
+    pool = CandidatePool()
+    pool.add(sequences, np.ones((count, 2)), records, np.arange(count) % 5, _tchebycheff())
+    return pool
+
+
+@pytest.mark.parametrize("history_count,history_high,current_high,exhausted,expected_history", [
+    (30, 15, 10, False, 10),
+    (30, 3, 10, False, None),
+    (30, 3, 10, True, 10),
+    (30, 15, 2, False, None),
+    (30, 15, 2, True, 10),
+    (3, 1, 2, True, 3),
+    (0, 0, 2, False, None),
+    (0, 0, 2, True, 0),
+])
+def test_mixed_feedback_reserves_sources_and_only_backfills_at_cap(
+    history_count, history_high, current_high, exhausted, expected_history,
+):
+    current = _history_feedback_pool(915, 40, current_high, 1)
+    history = _history_feedback_pool(518, history_count, history_high, 0)
+    pool = merge_feedback_pools(current, history, cycle=1, excluded_sequences=set())
+    selected = select_feedback_candidates(
+        pool, quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=20, historical_feedback_count=10,
+            high_performance_feedback_count=5, species_resolved_high_performance=True,
+            feedback_composition_limits=True, diversity_identity_threshold=0.65,
+        ), preference_count=5, rank_by_stch=True, proposal_budget_exhausted=exhausted,
+    )
+    if expected_history is None:
+        assert not selected.metrics["target_reached"]
+        assert not selected.sequences
+        return
+    assert len(selected.sequences) == len(set(selected.sequences)) == 20
+    assert selected.metrics["historical_feedback_selected_count"] == expected_history
+    counts = selected.metrics["feedback_role_counts"]
+    assert sum(counts.values()) == 20
+    assert counts["current_high_performance"] == min(5, current_high)
+    assert counts["historical_high_performance"] == min(history_high, expected_history)
+    assert counts["historical_ranked"] == expected_history - min(history_high, expected_history)
+    assert counts["current_ranked"] == 20 - expected_history - min(5, current_high)
+    assert selected.metrics["selected_by_preference"] == [4] * 5
+    assert selected.metrics["composition_limits_satisfied"]
+    for record in selected.records:
+        assert record["source_cycle"] == (0 if record["feedback_source"] == "historical" else 1)
+
+
+@pytest.mark.parametrize("at_cap", [False, True])
+def test_mixed_feedback_keeps_alternative_after_similarity_conflict(at_cap):
+    best = "AQIREFCSVLAAGDHPMYKTN"
+    current_sequence = "GQIREFCSVLAAGDHPMYKTN"
+    alternative = "FYPASAGKVTQILEMCDNRHA"
+    current, history = CandidatePool(), CandidatePool()
+    for sequence, value, pool in (
+        (best, 0.1, history), (current_sequence, 0.5, current),
+        (alternative, 0.9, history),
+    ):
+        record = _quality_record(sequence)
+        record["source_cycle"] = 0
+        record["robust_log10_hc50"] = 3.0 - value
+        for species in ("Staphylococcus aureus", "Escherichia coli", "Pseudomonas aeruginosa"):
+            record["robust_log10_MIC_" + species] = value
+        pool.add((sequence,), np.ones((1, 2)), (record,), [0], _tchebycheff())
+    selected = select_feedback_candidates(
+        merge_feedback_pools(current, history, cycle=1, excluded_sequences=set()),
+        quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=2, historical_feedback_count=1,
+            high_performance_feedback_count=1, species_resolved_high_performance=True,
+            feedback_composition_limits=True, diversity_identity_threshold=0.65,
+        ),
+        preference_count=1, rank_by_stch=True, proposal_budget_exhausted=at_cap,
+    )
+    assert selected.metrics["target_reached"]
+    assert set(selected.sequences) == {current_sequence, alternative}
+    assert selected.metrics["historical_feedback_selected_count"] == 1
+    assert selected.metrics["high_performance_selected_count"] == 1
+
+
+def test_history_merge_excludes_holdouts_and_rejects_future_sources():
+    history = _history_feedback_pool(518, 10, 3, 0)
+    current = _history_feedback_pool(518, 10, 3, 0)
+    excluded = {history.arrays()[0][0]}
+    combined = merge_feedback_pools(current, history, cycle=1, excluded_sequences=excluded)
+    sequences, _, records, _, _ = combined.arrays()
+    assert len(sequences) == 9
+    assert not excluded.intersection(sequences)
+    assert all(record["feedback_source"] == "historical" for record in records)
+    with pytest.raises(ValueError, match="earlier cycle"):
+        merge_feedback_pools(current, history, cycle=0, excluded_sequences=set())
+
+
+def test_species_resolved_quota_and_four_target_ranking():
+    pool = _species_feedback_pool()
+    config = CandidateGenerationConfig(
+        target_selected=10, high_performance_feedback_count=5,
+        species_resolved_high_performance=True,
+        feedback_composition_limits=True,
+        diversity_identity_threshold=1.0,
+    )
+    selected = select_feedback_candidates(
+        pool, quality_config=CandidateQualityConfig(),
+        generation_config=config, preference_count=5, rank_by_stch=True,
+    )
+    assert selected.metrics["target_reached"]
+    assert selected.metrics["high_performance_selected_count"] >= 5
+    assert selected.metrics["selected_by_preference"] == [2] * 5
+    assert selected.metrics["selection_method"] == "constrained_four_target_minimax"
+    assert {record["feedback_selection_role"] for record in selected.records} == {
+        "high_performance", "ranked_four_target"
+    }
+    assert all("feedback_four_target_score" in record for record in selected.records)
+
+
+@pytest.mark.parametrize("runtime_format", [False, True])
+@pytest.mark.parametrize("high_count", [0, 3, 5])
+@pytest.mark.parametrize("at_cap", [False, True])
+def test_species_feedback_backfills_only_at_proposal_cap(high_count, at_cap, runtime_format):
+    pool = _species_feedback_pool(high_count)
+    if runtime_format:
+        for record in pool.arrays()[2]:
+            prefix = "robust_log10_MIC_"
+            record["robust_log10_mic_by_species"] = {
+                name[len(prefix):]: record.pop(name)
+                for name in list(record) if name.startswith(prefix)
+            }
+    selected = select_feedback_candidates(
+        pool, quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=10, high_performance_feedback_count=5,
+            species_resolved_high_performance=True,
+            feedback_composition_limits=True, diversity_identity_threshold=0.65,
+        ),
+        preference_count=5, rank_by_stch=True, proposal_budget_exhausted=at_cap,
+    )
+    if not at_cap and high_count < 5:
+        assert not selected.sequences
+        assert not selected.metrics["target_reached"]
+        return
+    assert len(set(selected.sequences)) == 10
+    assert selected.metrics["target_reached"]
+    assert selected.metrics["selected_by_preference"] == [2] * 5
+    assert selected.metrics["high_performance_selected_count"] == high_count
+    assert selected.metrics["high_performance_effective_target"] == high_count
+    assert selected.metrics["high_performance_shortfall"] == 5 - high_count
+    assert selected.metrics["high_performance_quota_adapted"] is (high_count < 5)
+    assert selected.metrics["composition_limits_satisfied"]
+    # Lower-score candidates in each preference fill the remaining slots.
+    assert all(
+        (record["robust_log10_mic_by_species"]["Pseudomonas aeruginosa"]
+         if runtime_format else record["robust_log10_MIC_Pseudomonas aeruginosa"])
+        <= 1.4 + 1e-10
+        for record in selected.records
+    )
+
+
+@pytest.mark.parametrize("runtime_format", [False, True])
+def test_species_feedback_missing_mic_raises(runtime_format):
+    pool = _species_feedback_pool()
+    record = pool.arrays()[2][0]
+    if runtime_format:
+        record["robust_log10_mic_by_species"] = {"Escherichia coli": 0.9}
+    else:
+        del record["robust_log10_MIC_Staphylococcus aureus"]
+    with pytest.raises(ValueError, match="all three species"):
+        select_feedback_candidates(
+            pool, quality_config=CandidateQualityConfig(),
+            generation_config=CandidateGenerationConfig(
+                target_selected=10, high_performance_feedback_count=5,
+                species_resolved_high_performance=True,
+                feedback_composition_limits=True,
+            ),
+            preference_count=5, rank_by_stch=True, proposal_budget_exhausted=True,
+        )
+
+
+def test_species_feedback_adapts_quota_without_relaxing_composition():
+    kwargs = dict(
+        quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=10, high_performance_feedback_count=5,
+            species_resolved_high_performance=True,
+            feedback_composition_limits=True, diversity_identity_threshold=0.65,
+            feedback_max_trp_fraction=0.01,
+        ),
+        preference_count=5, rank_by_stch=True,
+    )
+    pool = _species_feedback_pool(high_trp=True)
+    assert not select_feedback_candidates(pool, **kwargs).sequences
+    selected = select_feedback_candidates(
+        pool, **kwargs, proposal_budget_exhausted=True,
+    )
+    assert selected.metrics["target_reached"]
+    assert selected.metrics["high_performance_eligible_count"] == 5
+    assert selected.metrics["high_performance_effective_target"] == 1
+    assert selected.metrics["high_performance_selected_count"] == 1
+    assert selected.metrics["feedback_trp_fraction"] <= 0.01 + 1e-10
+    assert selected.metrics["selected_by_preference"] == [2] * 5
+
+
+def test_species_feedback_reserves_high_performers_before_ranking_the_remainder():
+    sequences, objectives, records, preferences, _ = _species_feedback_pool(3).arrays()
+    for record in records:
+        if record["robust_log10_MIC_Pseudomonas aeruginosa"] < 1.0:
+            record.update({
+                "robust_log10_MIC_Staphylococcus aureus": 1.0,
+                "robust_log10_MIC_Escherichia coli": 1.0,
+                "robust_log10_MIC_Pseudomonas aeruginosa": 1.0,
+                "robust_log10_hc50": 2.0,
+            })
+        else:
+            # Very good other endpoints improve the mean term, but PA fails.
+            record.update({
+                "robust_log10_MIC_Staphylococcus aureus": -1.0,
+                "robust_log10_MIC_Escherichia coli": -1.0,
+                "robust_log10_MIC_Pseudomonas aeruginosa": 1.01,
+                "robust_log10_hc50": 3.0,
+            })
+    pool = CandidatePool()
+    pool.add(sequences, objectives, records, preferences, _tchebycheff())
+    selected = select_feedback_candidates(
+        pool, quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=10, high_performance_feedback_count=5,
+            species_resolved_high_performance=True,
+            feedback_composition_limits=True, diversity_identity_threshold=0.65,
+        ),
+        preference_count=5, rank_by_stch=True, proposal_budget_exhausted=True,
+    )
+    assert selected.metrics["target_reached"]
+    assert selected.metrics["high_performance_selected_count"] == 3
+
+
+def test_species_feedback_shortfall_does_not_relax_preference_quotas():
+    sequences, objectives, records, _, _ = _species_feedback_pool(3).arrays()
+    pool = CandidatePool()
+    pool.add(sequences, objectives, records, np.zeros(len(sequences)), _tchebycheff())
+    selected = select_feedback_candidates(
+        pool, quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=10, high_performance_feedback_count=5,
+            species_resolved_high_performance=True,
+            feedback_composition_limits=True, diversity_identity_threshold=0.65,
+        ),
+        preference_count=5, rank_by_stch=True, proposal_budget_exhausted=True,
+    )
+    assert not selected.sequences
+    assert not selected.metrics["target_reached"]
+    assert selected.metrics["solver_status"] == 2
+
+
+@pytest.mark.parametrize("failure", ["timeout", "fractional"])
+def test_species_feedback_keeps_verified_reservation_if_ranking_fails(monkeypatch, failure):
+    from types import SimpleNamespace
+    from stch_amp.generation import candidate_selection
+
+    real_milp = candidate_selection.milp
+    calls = 0
+
+    def fail_ranking(cost, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real_milp(cost, **kwargs)
+        return SimpleNamespace(
+            status=1, message="simulated ranking failure",
+            x=None if failure == "timeout" else np.full(len(cost), 0.5),
+        )
+
+    monkeypatch.setattr(candidate_selection, "milp", fail_ranking)
+    selected = select_feedback_candidates(
+        _species_feedback_pool(3), quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=10, high_performance_feedback_count=5,
+            species_resolved_high_performance=True,
+            feedback_composition_limits=True, diversity_identity_threshold=0.65,
+        ),
+        preference_count=5, rank_by_stch=True, proposal_budget_exhausted=True,
+    )
+    assert selected.metrics["target_reached"]
+    assert selected.metrics["high_performance_selected_count"] == 3
+    assert selected.metrics["selected_by_preference"] == [2] * 5
+    assert selected.metrics["solution_source"] == "high_performance_reservation"
+    assert selected.metrics["ranking_solver_status"] == 1
+
+
+def test_species_feedback_does_not_fill_with_invalid_or_duplicate_candidates():
+    selected = select_feedback_candidates(
+        _species_feedback_pool(3), quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=25, high_performance_feedback_count=5,
+            species_resolved_high_performance=True,
+            feedback_composition_limits=True, diversity_identity_threshold=0.65,
+        ),
+        preference_count=5, rank_by_stch=True, proposal_budget_exhausted=True,
+    )
+    assert not selected.sequences
+    assert not selected.metrics["target_reached"]
+
+
+@pytest.mark.parametrize("at_cap", [False, True])
+def test_species_resolved_quota_does_not_accept_missing_species_scores(at_cap):
+    rng = np.random.default_rng(313)
+    sequences = ["".join(rng.permutation(list("ACDEFGHIKLMNPQRSTVWY"))) for _ in range(10)]
+    pool = CandidatePool()
+    pool.add(sequences, np.full((10, 2), 0.5),
+             [_quality_record(sequence) for sequence in sequences],
+             [index // 2 for index in range(10)], _tchebycheff())
+    with pytest.raises(ValueError, match="all three species"):
+        select_feedback_candidates(
+            pool, quality_config=CandidateQualityConfig(),
+            generation_config=CandidateGenerationConfig(
+                target_selected=10, high_performance_feedback_count=5,
+                species_resolved_high_performance=True,
+                feedback_composition_limits=True,
+            ), preference_count=5, rank_by_stch=True, proposal_budget_exhausted=at_cap,
+        )
+
+
 def _fit_reference(
     sequences: tuple[str, ...],
     *,
@@ -164,6 +651,10 @@ def _fit_reference(
             "max_proposals": 20_000,
         },
         {"target_selected": 0},
+        {
+            "target_selected": 10,
+            "high_performance_feedback_count": 11,
+        },
         {"max_proposals": 9, "target_selected": 10},
         {"diversity_identity_threshold": -0.1},
         {"diversity_identity_threshold": 1.1},
@@ -205,6 +696,28 @@ def test_pool_deduplicates_and_keeps_first_occurrence():
     assert objectives.tolist() == [[0.2, 0.4]]
     assert "source" not in records[0]
     assert preferences.tolist() == [0]
+
+
+def test_pool_ranks_by_corrected_objectives_and_preserves_internal_score():
+    sequences = ("ACDEFGHIKLM", "LMKIHGFEDCA")
+    records = [
+        {**_quality_record(sequences[0]), "rank_corrected_F1": 2.0, "rank_corrected_F2": 2.0},
+        {**_quality_record(sequences[1]), "rank_corrected_F1": 0.0, "rank_corrected_F2": 0.0},
+    ]
+    pool = CandidatePool()
+    pool.add(
+        sequences,
+        np.asarray([[0.1, 0.1], [0.9, 0.9]]),
+        records,
+        np.asarray([0, 0]),
+        _tchebycheff(),
+    )
+
+    _, objectives, annotated, _, scores = pool.arrays()
+    assert objectives.tolist() == [[0.1, 0.1], [0.9, 0.9]]
+    assert scores[1] < scores[0]
+    assert annotated[0]["internal_tchebycheff_score"] < annotated[1]["internal_tchebycheff_score"]
+    assert all(record["tchebycheff_score_source"] == "rank_corrected" for record in annotated)
 
 
 def test_selection_filters_quality_and_balances_five_preferences():

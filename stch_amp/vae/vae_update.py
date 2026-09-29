@@ -50,6 +50,8 @@ class VAEUpdateConfig:
     no_history_current_candidate_fraction: float = 0.50
     # When set, use this many distinct current and replay sequences, no history.
     fixed_feedback_count: int | None = None
+    # In this mode fixed_feedback_count is the complete generated training set.
+    generated_feedback_only: bool = False
     min_training_size: int = 1024
     validation_fraction: float = 0.10
     seed: int = 23
@@ -60,6 +62,10 @@ class VAEUpdateConfig:
     show_progress: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.generated_feedback_only, bool):
+            raise TypeError("generated_feedback_only must be boolean.")
+        if self.generated_feedback_only and self.fixed_feedback_count is None:
+            raise ValueError("Generated-only feedback requires a fixed total count.")
         if self.fixed_feedback_count is not None and (
             isinstance(self.fixed_feedback_count, bool)
             or not isinstance(self.fixed_feedback_count, Integral)
@@ -155,7 +161,7 @@ class VAEUpdateConfig:
             raise ValueError(
                 "historical_candidate_fraction must be finite and non-negative."
             )
-        if current_fraction + historical_fraction >= 1.0:
+        if not self.generated_feedback_only and current_fraction + historical_fraction >= 1.0:
             raise ValueError(
                 "Current and historical candidate fractions must leave room "
                 "for short-peptide replay."
@@ -501,6 +507,18 @@ def _training_source_counts(
         raise ValueError("current_unique_count must be positive.")
     if historical_unique_count < 0:
         raise ValueError("historical_unique_count must be non-negative.")
+    if config.generated_feedback_only:
+        total = current_unique_count + historical_unique_count
+        if total != config.fixed_feedback_count:
+            raise ValueError(f"Generated feedback requires exactly {config.fixed_feedback_count} distinct sequences; received {total}.")
+        historical_target = int(round(total * config.historical_candidate_fraction))
+        if historical_unique_count > historical_target:
+            raise ValueError("Generated feedback exceeds its historical source quota.")
+        return _TrainingSourceCounts(
+            total=total, current=current_unique_count,
+            historical_target=historical_target, historical=historical_unique_count,
+            replay=0, history_fallback_applied=historical_unique_count < historical_target,
+        )
     if config.fixed_feedback_count is not None:
         count = config.fixed_feedback_count
         if current_unique_count != count:
@@ -756,6 +774,7 @@ def update_vae(
     current_preference_indices: Sequence[int] | np.ndarray,
     historical_sequences: Sequence[str] = (),
     historical_preference_indices: Sequence[int] | np.ndarray | None = None,
+    generated_validation_sequences: Sequence[str] = (),
     config: VAEUpdateConfig | None = None,
     guidance_config: TchebycheffConfig | None = None,
     strategy: object | None = None,
@@ -783,8 +802,8 @@ def update_vae(
         source_name="Current candidate",
     )
     historical, historical_preferences = _prepare_candidate_pool(
-        historical_sequences if config.fixed_feedback_count is None else (),
-        historical_preference_indices if config.fixed_feedback_count is None else None,
+        historical_sequences if config.fixed_feedback_count is None or config.generated_feedback_only else (),
+        historical_preference_indices if config.fixed_feedback_count is None or config.generated_feedback_only else None,
         max_length=config.feedback_max_length,
         preference_count=preference_count,
         source_name="Historical candidate",
@@ -816,7 +835,7 @@ def update_vae(
     independent_replay = [
         sequence for sequence in replay if sequence not in candidate_set
     ]
-    if len(independent_replay) < 2:
+    if not config.generated_feedback_only and len(independent_replay) < 2:
         raise ValueError(
             "At least two replay sequences disjoint from current and historical "
             "candidates are required."
@@ -830,10 +849,11 @@ def update_vae(
     )
     total = source_counts.total
     validation_count = max(1, int(round(total * config.validation_fraction)))
-    if len(independent_replay) <= validation_count:
+    if not config.generated_feedback_only and len(independent_replay) <= validation_count:
         raise ValueError("The short-peptide replay pool is too small for validation.")
     if (
         config.fixed_feedback_count is not None
+        and not config.generated_feedback_only
         and len(independent_replay) < validation_count + source_counts.replay
     ):
         raise ValueError(
@@ -847,6 +867,18 @@ def update_vae(
     replay_pool = [
         independent_replay[int(index)] for index in order[validation_count:]
     ]
+    if config.generated_feedback_only:
+        if replay_sequences:
+            raise ValueError("Generated-only feedback must not receive UniRef replay sequences.")
+        validation_sequences = [normalize_sequence(sequence) for sequence in generated_validation_sequences]
+        if (
+            len(validation_sequences) != validation_count
+            or len(set(validation_sequences)) != validation_count
+            or candidate_set.intersection(validation_sequences)
+            or any(not is_standard_sequence(sequence) or len(sequence) > config.feedback_max_length
+                   for sequence in validation_sequences)
+        ):
+            raise ValueError("Generated validation must have the exact held-out count, valid unique sequences, and no training overlap.")
     sampled_current, sampled_current_preferences = _sample_candidate_pool(
         current,
         current_preferences,
@@ -1030,6 +1062,9 @@ def update_vae(
         "training_replicas": replica_count,
         "accepted": not reasons,
         "training_examples": total,
+        "generated_feedback_only": config.generated_feedback_only,
+        "training_sequences": training_sequences if config.generated_feedback_only else None,
+        "validation_sequences": validation_sequences if config.generated_feedback_only else None,
         "validation_examples": len(validation_sequences),
         "unique_current_candidates_available": len(current),
         "unique_historical_candidates_available": len(historical),
@@ -1087,8 +1122,10 @@ def update_vae(
             "qualified, preference-balanced, diverse candidates from earlier "
             "cycles in the same run"
         ),
-        "short_peptide_replay_scope": "reconstruction and KL only",
+        "short_peptide_replay_scope": "disabled" if config.generated_feedback_only else "reconstruction and KL only",
         "validation_scope": (
+            "held-out generated candidates, excluded from every feedback set in this run"
+            if config.generated_feedback_only else
             "held out from this update's replay samples; not independent of "
             "the original VAE pretraining data"
         ),

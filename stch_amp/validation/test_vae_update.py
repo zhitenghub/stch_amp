@@ -580,7 +580,8 @@ def test_vae_update_defaults_disable_feedback_length_quotas():
     assert VAEUpdateConfig().feedback_length_bands == ()
 
 
-def test_fixed_feedback_uses_equal_distinct_sources_without_history(tmp_path):
+@pytest.mark.parametrize("mode", ["legacy", "generated_history", "generated_bootstrap"])
+def test_fixed_feedback_uses_exact_training_sources(tmp_path, mode):
     tf = pytest.importorskip("tensorflow")
 
     class FakePredictor:
@@ -616,18 +617,27 @@ def test_fixed_feedback_uses_equal_distinct_sources_without_history(tmp_path):
         "DEFGHI",
     ]
     output_dir = tmp_path / "candidate"
+    generated = mode != "legacy"
+    current = ["RRKLLA", "KWLFAA"]
+    history = ["ILKAFR", "TIKLAR"]
+    if mode == "generated_bootstrap":
+        current.extend(history)
+        history = []
     result = update_vae(
         encoder_path,
         decoder_path,
-        ["RRKLLA", "KWLFAA"],
-        replay,
+        current,
+        [] if generated else replay,
         FakePredictor(),
         output_dir,
-        current_preference_indices=np.asarray([0, 4]),
-        historical_sequences=["ILKAFR", "TIKLAR", "WRLKKI"],
-        historical_preference_indices=np.asarray([1, 2, 3]),
+        current_preference_indices=np.arange(len(current), dtype=np.int32),
+        historical_sequences=history,
+        historical_preference_indices=np.arange(len(history), dtype=np.int32),
+        generated_validation_sequences=["ACDEFG"] if generated else (),
         config=VAEUpdateConfig(
-            fixed_feedback_count=2,
+            fixed_feedback_count=4 if generated else 2,
+            generated_feedback_only=generated,
+            historical_candidate_fraction=0.5 if generated else 0.25,
             max_length=8,
             feedback_max_length=8,
             feedback_length_bands=((1, 8, 1.0),),
@@ -646,12 +656,16 @@ def test_fixed_feedback_uses_equal_distinct_sources_without_history(tmp_path):
     )
 
     assert result.metrics["training_examples"] == 4
-    assert result.metrics["current_candidate_training_examples"] == 2
-    assert result.metrics["unique_current_candidates_used"] == 2
-    assert result.metrics["historical_candidate_training_examples"] == 0
-    assert result.metrics["short_peptide_replay_training_examples"] == 2
-    assert result.metrics["unique_replay_sequences_used"] == 2
+    assert result.metrics["current_candidate_training_examples"] == len(current)
+    assert result.metrics["unique_current_candidates_used"] == len(current)
+    assert result.metrics["historical_candidate_training_examples"] == (len(history) if generated else 0)
+    assert result.metrics["short_peptide_replay_training_examples"] == (0 if generated else 2)
+    assert result.metrics["unique_replay_sequences_used"] == (0 if generated else 2)
     assert result.metrics["validation_examples"] == 1
+    if generated:
+        assert set(result.metrics["training_sequences"]) == set(current + history)
+        assert result.metrics["validation_sequences"] == ["ACDEFG"]
+        assert result.metrics["guided_training_fraction"] == 1.0
 
 
 @pytest.mark.parametrize("history", [0, 1000])
@@ -663,3 +677,29 @@ def test_fixed_feedback_counts_are_exact(history):
     )
     with pytest.raises(ValueError, match="exactly 1000"):
         _training_source_counts(999, history, config)
+
+
+@pytest.mark.parametrize("current,history", [(2000, 0), (1750, 250), (1000, 1000)])
+def test_generated_only_training_counts_keep_2000_and_zero_uniref(current, history):
+    config = VAEUpdateConfig(
+        fixed_feedback_count=2000, generated_feedback_only=True,
+        current_candidate_fraction=0.5, historical_candidate_fraction=0.5,
+    )
+    counts = _training_source_counts(current, history, config)
+    assert (counts.total, counts.current, counts.historical, counts.replay) == (2000, current, history, 0)
+    assert counts.historical_target == 1000
+    with pytest.raises(ValueError, match="exactly 2000"):
+        _training_source_counts(current - 1, history, config)
+
+
+@pytest.mark.parametrize("validation,replay", [(["RRKLLA"], []), ([], []), (["ACDEFG"], ["MNPQRS"])])
+def test_generated_only_rejects_validation_overlap_or_uniref(tmp_path, validation, replay):
+    with pytest.raises(ValueError, match="Generated"):
+        update_vae(
+            tmp_path / "absent_encoder.keras", tmp_path / "absent_decoder.keras",
+            ["RRKLLA"], replay, object(), tmp_path / "output",
+            current_preference_indices=[0], historical_sequences=["ILKAFR"],
+            historical_preference_indices=[1], generated_validation_sequences=validation,
+            config=VAEUpdateConfig(fixed_feedback_count=2, generated_feedback_only=True,
+                                   historical_candidate_fraction=0.5),
+        )

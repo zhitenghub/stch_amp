@@ -70,6 +70,46 @@ def test_population_result_requires_aligned_finite_latents():
         )
 
 
+@pytest.mark.parametrize("with_centres", [False, True])
+def test_sampling_origins_match_actual_latent_mixture(monkeypatch, with_centres):
+    class Encoder:
+        input_shape = (None, 10)
+
+        def predict(self, tokens, verbose=0):
+            return np.full((len(tokens), 4), 20.0), np.zeros((len(tokens), 4)), None
+
+    class Decoder:
+        input_shape = (None, 4)
+        output_shape = (None, 10, 21)
+
+        def predict(self, latents, verbose=0):
+            logits = np.zeros((len(latents), 10, 21))
+            logits[:, :, 0] = -1.0
+            return logits
+
+    monkeypatch.setattr(
+        pipeline, "sample_decoder",
+        lambda *args, **kwargs: ("ACDEFGHIKL", "MNPQRSTVWY", "LKIGHFEDCA", "VRYTWPQNMS"),
+    )
+    kwargs = dict(
+        property_predictor=None, guidance_config=TchebycheffConfig(enabled=False),
+        loaded_encoder=Encoder(), loaded_decoder=Decoder(),
+        latent_center_sequences=("ACDEFGHIKL",) if with_centres else (),
+        latent_center_origin_ids=("cycle=25:candidate=0",) if with_centres else (),
+        latent_dim=4, population_size=4, max_length=10, temperature=0.85,
+        oversample_factor=1, local_fraction=0.5, local_scale=0.35, max_batches=1, seed=31,
+    )
+    first = pipeline._generate_vae_population_result("unused.keras", **kwargs)
+    second = pipeline._generate_vae_population_result("unused.keras", **kwargs)
+    local = np.asarray([origin.startswith("local:") for origin in first.latent_origin_ids])
+    assert int(local.sum()) == (2 if with_centres else 0)
+    assert first.latent_guidance["local_proposal_count"] == int(local.sum())
+    assert first.latent_guidance["global_proposal_count"] == int((~local).sum())
+    np.testing.assert_array_equal(first.sampled_latents, second.sampled_latents)
+    assert np.all(first.sampled_latents[local] > 17.0)
+    assert np.all(np.abs(first.sampled_latents[~local]) < 4.0)
+
+
 def test_vae_population_generation_is_repeatable(tmp_path):
     path = tmp_path / "decoder.keras"
     _save_toy_decoder(path)

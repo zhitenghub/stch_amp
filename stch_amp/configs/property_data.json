@@ -2,14 +2,18 @@
   "project_root": "../..",
   "inputs": {
     "qmap_dir": "data/property_predictor/qmap",
-    "hemopi2_dir": "data/property_predictor/hemopi2"
+    "hemopi2_dir": "data/property_predictor/hemopi2",
+    "esampmic_dir": "data/property_predictor/esampmic"
   },
   "outputs": {
     "mic_csv": "data/property_predictor/labels/mic.csv",
     "hc50_csv": "data/property_predictor/labels/hc50.csv",
     "split_dir": "data/property_predictor/splits",
     "report_json": "data/property_predictor/reports/property_data.json",
-    "conflicts_csv": "data/property_predictor/reports/label_conflicts.csv"
+    "conflicts_csv": "data/property_predictor/reports/label_conflicts.csv",
+    "esampmic_mic_csv": "data/property_predictor/labels_esampmic/mic.csv",
+    "esampmic_split_manifest": "data/property_predictor/splits_esampmic/mic_official_split.csv",
+    "esampmic_report_json": "data/property_predictor/reports_esampmic/mic_data.json"
   },
   "filters": {
     "minimum_length": 5,

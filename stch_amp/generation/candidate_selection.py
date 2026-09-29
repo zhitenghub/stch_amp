@@ -5,12 +5,14 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from numbers import Integral
+from time import perf_counter
 from typing import Mapping, Sequence
 
 import numpy as np
 from rapidfuzz.distance import Levenshtein
 from scipy.cluster.vq import kmeans2, vq
 from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import coo_matrix
 
 from ..sequence.fasta_utils import AMINO_ACIDS
 from ..sequence.sequence_constraints import (
@@ -21,7 +23,12 @@ from ..sequence.sequence_constraints import (
     composition_limits_metrics,
 )
 from ..vae.tchebycheff import TchebycheffConfig
-from .candidate_quality import CandidateQualityConfig, candidate_quality_mask
+from .candidate_quality import (
+    CandidateQualityConfig,
+    candidate_quality_mask,
+    mic_uncertainty_quality_mask,
+    ood_quality_mask,
+)
 
 
 COMPOSITION_CLUSTER_FEATURE_NAMES = (
@@ -47,6 +54,9 @@ class CandidateGenerationConfig:
     guidance_batch_size: int = 128
     min_proposals_before_stop: int = 4096
     target_selected: int = 1000
+    high_performance_feedback_count: int = 0
+    historical_feedback_count: int = 0
+    species_resolved_high_performance: bool = False
     min_feasible_before_selection: int = 1
     feedback_selection_interval_batches: int = 1
     max_proposals: int = 20_000
@@ -65,6 +75,8 @@ class CandidateGenerationConfig:
     feedback_trp_tail_threshold: float = 0.10
     feedback_max_tail_fraction: float = 0.10
     feedback_solver_time_limit: float = 30.0
+    prefer_short_sequences: bool = False
+    preferred_max_length: int = 35
 
     def __post_init__(self) -> None:
         _positive_integer("recent_feedback_cycles", self.recent_feedback_cycles)
@@ -77,6 +89,9 @@ class CandidateGenerationConfig:
                 raise ValueError(f"{name} must be in [0, 1].")
         if not math.isfinite(self.feedback_solver_time_limit) or self.feedback_solver_time_limit <= 0:
             raise ValueError("feedback_solver_time_limit must be positive and finite.")
+        if not isinstance(self.prefer_short_sequences, bool):
+            raise TypeError("prefer_short_sequences must be boolean.")
+        _positive_integer("preferred_max_length", self.preferred_max_length)
         for name in (
             "proposal_batch_size",
             "guidance_batch_size",
@@ -86,6 +101,35 @@ class CandidateGenerationConfig:
             "max_proposals",
         ):
             _positive_integer(name, getattr(self, name))
+        if (
+            isinstance(self.high_performance_feedback_count, bool)
+            or not isinstance(self.high_performance_feedback_count, Integral)
+            or not 0 <= self.high_performance_feedback_count <= self.target_selected
+        ):
+            raise ValueError(
+                "high_performance_feedback_count must be in [0, target_selected]."
+            )
+        if not isinstance(self.species_resolved_high_performance, bool):
+            raise TypeError("species_resolved_high_performance must be boolean.")
+        if (
+            isinstance(self.historical_feedback_count, bool)
+            or not isinstance(self.historical_feedback_count, Integral)
+            or not 0 <= self.historical_feedback_count < self.target_selected
+        ):
+            raise ValueError("historical_feedback_count must be in [0, target_selected).")
+        if self.historical_feedback_count and (
+            not self.species_resolved_high_performance
+            or self.high_performance_feedback_count > self.target_selected - self.historical_feedback_count
+        ):
+            raise ValueError("Historical feedback requires species quotas fitting the current share.")
+        if self.species_resolved_high_performance and (
+            not self.feedback_composition_limits
+            or self.high_performance_feedback_count < 1
+        ):
+            raise ValueError(
+                "Species-resolved high-performance quotas require constrained "
+                "feedback and a positive high-performance target."
+            )
         if (
             isinstance(self.min_proposals_before_stop, bool)
             or not isinstance(self.min_proposals_before_stop, Integral)
@@ -207,25 +251,49 @@ class CandidatePool:
         ideal = np.asarray(tchebycheff.ideal_point, dtype=np.float64)
         if np.any(preferences < 0) or np.any(preferences >= len(vectors)):
             raise ValueError("preference index is outside configured vectors.")
-        scaled = vectors[preferences] * (values - ideal)
+        ranking_values = values.copy()
+        corrected = np.zeros(len(sequences), dtype=bool)
+        for index, record in enumerate(records):
+            has_mic = "rank_corrected_F1" in record
+            has_hc50 = "rank_corrected_F2" in record
+            if has_mic != has_hc50:
+                raise ValueError("Corrected ranking requires both objectives.")
+            if has_mic:
+                ranking_values[index] = (
+                    float(record["rank_corrected_F1"]),
+                    float(record["rank_corrected_F2"]),
+                )
+                corrected[index] = True
+        if not np.all(np.isfinite(ranking_values)):
+            raise ValueError("Corrected ranking objectives must be finite.")
+        scaled = vectors[preferences] * (ranking_values - ideal)
         temperature = float(tchebycheff.smooth_temperature)
         maxima = np.max(scaled / temperature, axis=1, keepdims=True)
         scores = temperature * (
             maxima[:, 0]
             + np.log(np.sum(np.exp(scaled / temperature - maxima), axis=1))
         )
-        for sequence, objective, record, preference, score in zip(
+        raw_scaled = vectors[preferences] * (values - ideal)
+        raw_maxima = np.max(raw_scaled / temperature, axis=1, keepdims=True)
+        raw_scores = temperature * (
+            raw_maxima[:, 0]
+            + np.log(np.sum(np.exp(raw_scaled / temperature - raw_maxima), axis=1))
+        )
+        for index, (sequence, objective, record, preference, score) in enumerate(zip(
             sequences,
             values,
             records,
             preferences,
             scores,
-        ):
+        )):
             normalized = str(sequence).strip().upper()
             if not normalized:
                 continue
             if normalized not in self._items:
                 annotated = dict(record)
+                if corrected[index]:
+                    annotated["internal_tchebycheff_score"] = float(raw_scores[index])
+                    annotated["tchebycheff_score_source"] = "rank_corrected"
                 annotated["tchebycheff_preference_index"] = int(preference)
                 annotated["tchebycheff_score"] = float(score)
                 self._items[normalized] = (
@@ -1181,17 +1249,115 @@ def select_candidates(
     )
 
 
+def _feedback_mic_values(record: Mapping[str, object]) -> np.ndarray:
+    """Read runtime species predictions or their exported CSV representation."""
+    species = (
+        "Staphylococcus aureus", "Escherichia coli", "Pseudomonas aeruginosa",
+    )
+    try:
+        if "robust_log10_mic_by_species" in record:
+            predictions = record["robust_log10_mic_by_species"]
+            if not isinstance(predictions, Mapping):
+                raise TypeError("Species predictions must be a mapping.")
+            values = [float(predictions[name]) for name in species]
+        else:
+            values = [float(record["robust_log10_MIC_" + name]) for name in species]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            "Feedback requires robust MIC predictions for all three species "
+            "in robust_log10_mic_by_species or exported robust_log10_MIC_* fields."
+        ) from exc
+    return np.asarray(values, dtype=np.float64)
+
+
+def _species_resolved_high_performance_mask(
+    records: Sequence[Mapping[str, object]],
+    quality_config: CandidateQualityConfig,
+) -> np.ndarray:
+    """Require all three MICs <= 10 and HC50 >= 100 uM (robust)."""
+    mask = np.zeros(len(records), dtype=bool)
+    uncertainty = mic_uncertainty_quality_mask(records, quality_config)
+    support = ood_quality_mask(records, quality_config)
+    for index, record in enumerate(records):
+        mic = _feedback_mic_values(record)
+        if not uncertainty[index] or not support[index]:
+            continue
+        try:
+            hc50 = float(record["robust_log10_hc50"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        mask[index] = bool(
+            np.all(np.isfinite(mic))
+            and np.isfinite(hc50)
+            and np.all(mic <= math.log10(10.0))
+            and hc50 >= math.log10(100.0)
+        )
+    return mask
+
+
+def _four_target_feedback_scores(
+    records: Sequence[Mapping[str, object]],
+    quality_config: CandidateQualityConfig,
+) -> np.ndarray:
+    """Rank reliable candidates by worst robust target gap, then overall gap."""
+    uncertainty = mic_uncertainty_quality_mask(records, quality_config)
+    support = ood_quality_mask(records, quality_config)
+    result = np.full(len(records), np.inf, dtype=np.float64)
+    for index, record in enumerate(records):
+        mic = _feedback_mic_values(record)
+        if not uncertainty[index] or not support[index]:
+            continue
+        try:
+            values = np.asarray(list(mic - 1.0)
+                                + [2.0 - float(record["robust_log10_hc50"])])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if np.all(np.isfinite(values)):
+            result[index] = float(np.max(values) + 0.05 * np.mean(values))
+    return result
+
+
+def merge_feedback_pools(
+    current: CandidatePool, history: CandidatePool, *, cycle: int,
+    excluded_sequences: set[str],
+) -> CandidatePool:
+    """Combine this run's earlier candidates and current proposals without duplicates."""
+    combined = CandidateArchive()
+    # A rediscovered sequence remains historical, never counts in both quotas.
+    for source, pool in (("historical", history), ("current", current)):
+        sequences, objectives, records, preferences, scores = pool.arrays()
+        indices = np.asarray([
+            i for i, sequence in enumerate(sequences) if sequence not in excluded_sequences
+        ], dtype=np.int32)
+        annotated = []
+        for i in indices:
+            source_cycle = int(records[i]["source_cycle"]) if source == "historical" else cycle
+            if source == "historical" and source_cycle >= cycle:
+                raise ValueError("Historical feedback must originate in an earlier cycle.")
+            annotated.append({**records[i], "feedback_source": source, "source_cycle": source_cycle})
+        combined.add_selection(CandidateSelection(
+            tuple(sequences[i] for i in indices), objectives[indices], tuple(annotated),
+            preferences[indices], scores[indices], {},
+        ))
+    return combined
+
+
 def _select_composition_constrained_feedback(
     pool: CandidatePool, *, config: CandidateGenerationConfig,
-    preference_count: int, constraints: ConstraintConfig,
+    quality_config: CandidateQualityConfig, preference_count: int,
+    constraints: ConstraintConfig,
     centroids: np.ndarray, cluster_cap_fraction: float,
     references: Sequence[str],
+    proposal_budget_exhausted: bool = False,
 ) -> CandidateSelection:
     """Minimize total STCH with exact quotas and whole-set composition bounds.
 
-    Diversity is enforced before solving. A time-limited feasible solution is
-    usable only after all linear constraints are checked again. Failure to find
-    a solution is not a proof that no alternative diversity shortlist exists.
+    In mixed feedback mode, diversity conflicts are added to the solver as
+    pairwise cuts until the selected set is valid. A time-limited feasible
+    solution is usable only after all constraints are checked again. Failure
+    to find a solution is not proof that no feasible selection exists.
+    At the proposal cap, the species-resolved quota may decrease to the number
+    supported by a feasible full feedback set; all other bounds stay enforced.
     """
     sequences, objectives, records, preferences, scores = pool.arrays()
     target = config.target_selected
@@ -1201,27 +1367,83 @@ def _select_composition_constrained_feedback(
     for sequence in references:
         diversity.add(sequence)
     eligible = []
-    for index in np.argsort(scores, kind="stable"):
+    ranking_scores = (
+        _four_target_feedback_scores(records, quality_config)
+        if config.species_resolved_high_performance
+        else scores
+    )
+    if config.species_resolved_high_performance:
+        high_performance_mask = _species_resolved_high_performance_mask(records, quality_config)
+    else:
+        _, high_performance_mask, _ = _candidate_quality_masks(objectives, records, quality_config)
+    history_mode = config.historical_feedback_count > 0
+    historical_mask = np.asarray([
+        record.get("feedback_source") == "historical" for record in records
+    ], dtype=bool)
+    if history_mode and any(record.get("feedback_source") not in {"current", "historical"} for record in records):
+        raise ValueError("Mixed feedback requires explicit current/historical source labels.")
+    # Raw counts are upper bounds: avoid expensive full-history diversity
+    # searches before the cap when either strict source quota is impossible.
+    raw_quotas_possible = (
+        np.count_nonzero(high_performance_mask & ~historical_mask) >= config.high_performance_feedback_count
+        and np.count_nonzero(high_performance_mask & historical_mask) >= config.historical_feedback_count
+    )
+    order = (
+        () if history_mode and not proposal_budget_exhausted and not raw_quotas_possible
+        else np.argsort(ranking_scores, kind="stable")
+    )
+    for index in order:
         sequence = sequences[index]
         if (not records[index].get("basic_feasible", False)
                 or not np.all(np.isfinite(objectives[index]))
                 or not np.isfinite(scores[index])
+                or not np.isfinite(ranking_scores[index])
                 or not evaluate_sequence(sequence, constraints).feasible
-                or not diversity.accepts(sequence)):
+                or (not history_mode and not diversity.accepts(sequence))):
             continue
         eligible.append(int(index))
-        diversity.add(sequence)
+        if not history_mode:
+            diversity.add(sequence)
     indices = np.asarray(eligible, dtype=np.int32)
+    high_performance = high_performance_mask[indices]
+    historical = historical_mask[indices]
+    current_high = high_performance & ~historical
+    historical_high = high_performance & historical
+    if history_mode:
+        high_performance = current_high
+    high_performance_target = config.high_performance_feedback_count
+    allow_shortfall = (
+        proposal_budget_exhausted and config.species_resolved_high_performance
+    )
     metrics: dict[str, object] = {
         "pool_size": len(sequences), "quality_count": len(indices),
         "target_selected": target, "target_reached": False,
         "selected_count": 0, "selected_by_preference": [0] * preference_count,
-        "selection_method": "constrained_total_stch",
+        "selection_method": (
+            "constrained_four_target_minimax"
+            if config.species_resolved_high_performance
+            else "constrained_total_stch"
+        ),
         "solver_status": "insufficient_candidates",
         "diversity_reference_count": len(references),
+        "high_performance_target": high_performance_target,
+        "high_performance_effective_target": high_performance_target,
+        "high_performance_quota_adapted": False,
+        "proposal_budget_exhausted": proposal_budget_exhausted,
+        "high_performance_rule": (
+            "all_three_mic_le_10_hc50_ge_100"
+            if config.species_resolved_high_performance
+            else "original_broad_mic_hc50"
+        ),
+        "high_performance_eligible_count": int(np.count_nonzero(high_performance)),
+        "high_performance_selected_count": 0,
     }
     kept = np.empty(0, dtype=np.int32)
-    if len(indices) >= target:
+    if len(indices) >= target and (
+        not high_performance_target
+        or np.count_nonzero(high_performance) >= high_performance_target
+        or allow_shortfall
+    ):
         chosen_sequences = [sequences[i] for i in indices]
         lengths = np.asarray([len(s) for s in chosen_sequences], dtype=float)
         composition = [composition_limits_metrics(s) for s in chosen_sequences]
@@ -1238,6 +1460,16 @@ def _select_composition_constrained_feedback(
         for preference in range(preference_count):
             bound((preferences[indices] == preference).astype(float),
                   target // preference_count, target // preference_count)
+        if high_performance_target:
+            bound(
+                high_performance.astype(float),
+                high_performance_target,
+                np.inf,
+            )
+        history_row = len(rows)
+        if history_mode:
+            bound(historical.astype(float), config.historical_feedback_count, config.historical_feedback_count)
+            bound(historical_high.astype(float), config.historical_feedback_count, np.inf)
         bound(lengths * (rkw - config.feedback_max_rkw_fraction), -np.inf, 0)
         bound(lengths * (trp - config.feedback_max_trp_fraction), -np.inf, 0)
         # More than half at/below the limit guarantees the usual even-N median.
@@ -1253,29 +1485,184 @@ def _select_composition_constrained_feedback(
         for cluster in range(len(centroids)):
             bound((labels == cluster).astype(float), 0, math.ceil(target * cluster_cap_fraction))
         matrix = np.asarray(rows)
-        result = milp(
-            scores[indices], integrality=np.ones(len(indices)),
-            bounds=Bounds(0, 1), constraints=LinearConstraint(matrix, lower, upper),
-            options={"time_limit": config.feedback_solver_time_limit},
-        )
-        metrics["solver_status"] = int(result.status)
-        metrics["solver_message"] = str(result.message)
-        if result.x is not None:
-            binary = np.rint(result.x)
-            actual = matrix @ binary
-            valid = (np.all(np.abs(result.x - binary) < 1e-5)
-                     and np.all((binary == 0) | (binary == 1))
-                     and np.all(actual >= np.asarray(lower) - 1e-8)
-                     and np.all(actual <= np.asarray(upper) + 1e-8))
-            if valid:
-                kept = indices[binary == 1]
+
+        if config.prefer_short_sequences:
+            short_mask = np.asarray(
+                [len(sequences[index]) <= config.preferred_max_length for index in indices],
+                dtype=float,
+            )
+            long_penalty = (
+                max(float(np.max(np.abs(ranking_scores[indices]))), 1.0)
+                * (target + 1.0)
+            )
+            ranking_cost = ranking_scores[indices] + (1.0 - short_mask) * long_penalty
+        else:
+            short_mask = np.asarray(
+                [len(sequences[index]) <= config.preferred_max_length for index in indices],
+                dtype=float,
+            )
+            ranking_cost = ranking_scores[indices]
+
+        def solve(cost: np.ndarray, *, prefix: str = "") -> np.ndarray | None:
+            started = perf_counter()
+            allowed = np.ones(len(indices))
+            conflict_pairs: set[tuple[int, int]] = set()
+            while True:
+                remaining = config.feedback_solver_time_limit - (perf_counter() - started)
+                if remaining <= 0:
+                    metrics[f"{prefix}solver_status"] = 1
+                    metrics[f"{prefix}solver_message"] = "Time limit during selected-set diversity refinement."
+                    return None
+                solver_constraints = [LinearConstraint(matrix, lower, upper)]
+                if conflict_pairs:
+                    pairs = np.asarray(sorted(conflict_pairs), dtype=np.int32)
+                    conflict_matrix = coo_matrix(
+                        (np.ones(pairs.size),
+                         (np.repeat(np.arange(len(pairs)), 2), pairs.ravel())),
+                        shape=(len(pairs), len(indices)),
+                    ).tocsc()
+                    solver_constraints.append(LinearConstraint(conflict_matrix, 0, 1))
+                result = milp(
+                    cost, integrality=np.ones(len(indices)), bounds=Bounds(0, allowed),
+                    constraints=solver_constraints,
+                    options={"time_limit": remaining},
+                )
+                metrics[f"{prefix}solver_status"] = int(result.status)
+                metrics[f"{prefix}solver_message"] = str(result.message)
+                if result.x is None:
+                    return None
+                rounded = np.rint(result.x)
+                actual = matrix @ rounded
+                valid = (np.all(np.abs(result.x - rounded) < 1e-5)
+                         and np.all((rounded == 0) | (rounded == 1))
+                         and np.all(rounded <= allowed)
+                         and all(rounded[left] + rounded[right] <= 1
+                                 for left, right in conflict_pairs)
+                         and np.all(actual >= np.asarray(lower) - 1e-8)
+                         and np.all(actual <= np.asarray(upper) + 1e-8))
+                if not valid:
+                    return None
+                if not history_mode:
+                    return rounded
+                # Add only discovered conflicts. Either candidate remains usable
+                # with a different partner, preserving feasible quota combinations.
+                selected_diversity = _DiversityIndex(config.diversity_identity_threshold)
+                reference_diversity = _DiversityIndex(config.diversity_identity_threshold)
+                for reference in references:
+                    selected_diversity.add(reference)
+                    reference_diversity.add(reference)
+                retained = []
+                conflicts = 0
+                for position in np.flatnonzero(rounded):
+                    sequence = sequences[indices[position]]
+                    if selected_diversity.accepts(sequence):
+                        selected_diversity.add(sequence)
+                        retained.append(int(position))
+                    else:
+                        conflicts += 1
+                        if not reference_diversity.accepts(sequence):
+                            # References are fixed, so this exclusion is unconditional.
+                            allowed[position] = 0
+                            continue
+                        for previous in retained:
+                            if _identity(sequence, sequences[indices[previous]]) >= config.diversity_identity_threshold:
+                                conflict_pairs.add((previous, int(position)))
+                                break
+                if not conflicts:
+                    return rounded
+                key = prefix + "diversity_conflicts_removed"
+                metrics[key] = int(metrics.get(key, 0)) + conflicts
+
+        binary = None
+        if np.count_nonzero(high_performance) >= high_performance_target:
+            binary = solve(ranking_cost)
+        if binary is None and allow_shortfall and history_mode:
+            # At the proposal cap: retain as much history as feasible, then
+            # reserve current and historical high performers, finally rank.
+            lower[preference_count] = 0
+            lower[history_row] = 0
+            lower[history_row + 1] = 0
+            reserved = None
+            for name, mask, row, quota in (
+                ("history", historical, history_row, config.historical_feedback_count),
+                ("current_high", current_high, preference_count, high_performance_target),
+                ("historical_high", historical_high, history_row + 1, config.historical_feedback_count),
+            ):
+                candidate = solve(-mask.astype(float), prefix=name + "_")
+                if candidate is None:
+                    # Preserve a verified solution if a later MILP times out.
+                    candidate = reserved
+                if candidate is None:
+                    break
+                reserved = candidate
+                lower[row] = min(quota, int(np.count_nonzero(mask[reserved == 1])))
+            if reserved is not None:
+                metrics["high_performance_effective_target"] = int(lower[preference_count])
+                metrics["high_performance_quota_adapted"] = lower[preference_count] < high_performance_target
+                binary = solve(ranking_cost)
+                if binary is None:
+                    binary = reserved
+                    metrics["solution_source"] = "verified_history_quota_reservation"
+        elif binary is None and allow_shortfall:
+            # The quota row follows the exact preference counts. First find a
+            # full feasible set retaining as many high performers as possible.
+            # A time-limited incumbent is usable, but is not a proven maximum.
+            lower[preference_count] = 0
+            reserved = solve(-high_performance.astype(float), prefix="quota_")
+            metrics["high_performance_reservation_optimal"] = bool(
+                reserved is not None and metrics["quota_solver_status"] == 0
+            )
+            if reserved is not None:
+                effective_target = min(
+                    high_performance_target,
+                    int(np.count_nonzero(high_performance[reserved == 1])),
+                )
+                lower[preference_count] = effective_target
+                metrics["high_performance_effective_target"] = effective_target
+                metrics["high_performance_quota_adapted"] = (
+                    effective_target < high_performance_target
+                )
+                binary = solve(ranking_cost)
+                if binary is None:
+                    # Retain the verified full set if ranking times out without
+                    # an incumbent; it already satisfies the effective quota.
+                    binary = reserved
+                    metrics["ranking_solver_status"] = metrics["solver_status"]
+                    metrics["ranking_solver_message"] = metrics["solver_message"]
+                    metrics["solver_status"] = metrics["quota_solver_status"]
+                    metrics["solver_message"] = metrics["quota_solver_message"]
+                    metrics["solution_source"] = "high_performance_reservation"
+            else:
+                metrics["solver_status"] = metrics["quota_solver_status"]
+                metrics["solver_message"] = metrics["quota_solver_message"]
+        if binary is not None:
+            kept = indices[binary == 1]
+    elif (
+        len(indices) >= target
+        and high_performance_target
+        and np.count_nonzero(high_performance) < high_performance_target
+    ):
+        metrics["solver_status"] = "insufficient_high_performance_candidates"
     selected_sequences = tuple(sequences[i] for i in kept)
     metrics.update({
         "selected_count": len(kept), "target_reached": len(kept) == target,
         "selected_by_preference": [int(np.sum(preferences[kept] == p)) for p in range(preference_count)],
         "composition_limits_satisfied": len(kept) == target,
+        "high_performance_selected_count": int(
+            np.count_nonzero(high_performance_mask[kept] & (~historical_mask[kept] if history_mode else True))
+        ),
+        "short_length_preference_enabled": config.prefer_short_sequences,
+        "preferred_max_length": config.preferred_max_length,
+        "selected_short_length_count": int(
+            np.count_nonzero(
+                np.asarray([len(sequences[index]) <= config.preferred_max_length for index in kept])
+            )
+        ),
         **sequence_composition_metrics(selected_sequences),
     })
+    metrics["high_performance_shortfall"] = max(
+        0, high_performance_target - metrics["high_performance_selected_count"]
+    )
     if selected_sequences:
         total_length = sum(map(len, selected_sequences))
         metrics["feedback_rkw_fraction"] = sum(sum(s.count(a) for a in "RKW") for s in selected_sequences) / total_length
@@ -1295,8 +1682,56 @@ def _select_composition_constrained_feedback(
         metrics["feedback_cluster_counts"] = [
             int(np.sum(labels[binary == 1] == cluster)) for cluster in range(len(centroids))
         ]
-    return CandidateSelection(selected_sequences, objectives[kept],
-                              tuple(records[i] for i in kept), preferences[kept], scores[kept], metrics)
+    roles: dict[int, str] = {}
+    if history_mode:
+        current_reserved = 0
+        for index in kept:
+            if historical_mask[index]:
+                roles[index] = "historical_high_performance" if high_performance_mask[index] else "historical_ranked"
+            elif high_performance_mask[index] and current_reserved < high_performance_target:
+                roles[index] = "current_high_performance"
+                current_reserved += 1
+            else:
+                roles[index] = "current_ranked"
+        role_counts = {role: sum(value == role for value in roles.values()) for role in (
+            "current_high_performance", "current_ranked", "historical_high_performance", "historical_ranked",
+        )}
+        history_count = int(np.count_nonzero(historical_mask[kept]))
+        metrics.update({
+            "selection_method": "current_and_historical_four_target_feedback",
+            "feedback_role_counts": role_counts,
+            "historical_feedback_target": config.historical_feedback_count,
+            "historical_feedback_selected_count": history_count,
+            "historical_high_performance_selected_count": role_counts["historical_high_performance"],
+            "historical_shortfall_reassigned_to_current": config.historical_feedback_count - history_count,
+            "uniref_training_count": 0,
+        })
+    selected_records = tuple(
+        {
+            **records[index],
+            "feedback_selection_role": roles[index] if history_mode else (
+                "high_performance"
+                if high_performance_mask[index]
+                else (
+                    "ranked_four_target"
+                    if config.species_resolved_high_performance
+                    else "stch"
+                )
+            ),
+            "feedback_is_high_performance": bool(high_performance_mask[index]),
+            **({"feedback_four_target_score": float(ranking_scores[index])}
+               if config.species_resolved_high_performance else {}),
+        }
+        for index in kept
+    )
+    return CandidateSelection(
+        selected_sequences,
+        objectives[kept],
+        selected_records,
+        preferences[kept],
+        scores[kept],
+        metrics,
+    )
 
 
 def _normalized_feedback_length_bands(
@@ -1374,12 +1809,15 @@ def select_feedback_candidates(
     composition_cluster_centroids: np.ndarray | None = None,
     cluster_cap_fraction: float = 1.0,
     rank_by_stch: bool = False,
+    proposal_budget_exhausted: bool = False,
 ) -> CandidateSelection:
     """Select feedback candidates with a global cluster cap.
 
     STCH mode ranks all hard-feasible candidates without property gates.
     Empty length_bands impose no length quotas. Explicit bands in legacy mode
     are supported for reproducing older experiments.
+    Exhausting the proposal budget permits a smaller species-resolved
+    high-performance quota, but never a smaller total feedback set.
     """
 
     constraints = constraint_config or ConstraintConfig()
@@ -1407,10 +1845,12 @@ def select_feedback_candidates(
             raise ValueError("STCH feedback ranking does not use length quotas.")
         if generation_config.feedback_composition_limits:
             return _select_composition_constrained_feedback(
-                pool, config=generation_config, preference_count=preference_count,
+                pool, config=generation_config, quality_config=quality_config,
+                preference_count=preference_count,
                 constraints=constraints, centroids=centroids,
                 cluster_cap_fraction=cluster_cap_fraction,
                 references=diversity_reference_sequences,
+                proposal_budget_exhausted=proposal_budget_exhausted,
             )
         selection = select_candidates(
             pool,

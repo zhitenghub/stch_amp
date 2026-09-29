@@ -93,7 +93,7 @@ def _emphasize_stch_amp_tick_labels(
 
 
 def _project_root() -> Path:
-    return Path(__file__).resolve().parents[7]
+    return Path(__file__).resolve().parents[5]
 
 
 def load_predictions(path: Path) -> pd.DataFrame:
@@ -780,11 +780,11 @@ def create_figure4_panels(
     predictions = predictions.loc[predictions.method.isin(method_order)].copy()
     font_manager.fontManager.addfont(str(_project_root() / "Arial.ttf"))
     font_manager.fontManager.addfont(str(_project_root() / "Arial Italic.ttf"))
-    labels = ["SCTH-AMP" if m == "OurMethod" else m for m in method_order]
+    labels = ["STCH-AMP" if m == "OurMethod" else m for m in method_order]
     style = {
-        "font.family": "Arial", "font.size": 15, "axes.labelsize": 19,
-        "axes.titlesize": 17, "xtick.labelsize": 15, "ytick.labelsize": 15,
-        "legend.fontsize": 12, "pdf.fonttype": 42, "ps.fonttype": 42,
+        "font.family": "Arial", "font.size": 14, "axes.labelsize": 18,
+        "axes.titlesize": 16, "xtick.labelsize": 14, "ytick.labelsize": 14,
+        "legend.fontsize": 14, "pdf.fonttype": 42, "ps.fonttype": 42,
         "mathtext.fontset": "custom", "mathtext.rm": "Arial",
         "mathtext.it": "Arial:italic", "mathtext.bf": "Arial:bold",
     }
@@ -903,18 +903,18 @@ def create_individual_pass_heatmap(
     font_manager.fontManager.addfont(str(_project_root() / "Arial.ttf"))
     font_manager.fontManager.addfont(str(_project_root() / "Arial Italic.ttf"))
     output_dir.mkdir(parents=True, exist_ok=True)
-    with plt.rc_context({"font.family": "Arial", "font.size": 15,
-                         "axes.labelsize": 19, "pdf.fonttype": 42,
+    with plt.rc_context({"font.family": "Arial", "font.size": 14,
+                         "axes.labelsize": 18, "pdf.fonttype": 42,
                          "mathtext.fontset": "custom", "mathtext.rm": "Arial",
                          "mathtext.it": "Arial:italic"}):
-        figure, axis = plt.subplots(figsize=(7.4, 5.5))
+        figure, axis = plt.subplots(figsize=(7.6, 6.0))
         mesh = axis.imshow(rates, cmap="Blues", vmin=0, vmax=100, aspect="auto")
         axis.set_xticks(range(4))
         axis.set_xticklabels([r"$\it{S.\ aureus}$", r"$\it{E.\ coli}$",
                               r"$\it{P.\ aeruginosa}$", "HC50"],
                              rotation=20, ha="right", rotation_mode="anchor")
         axis.set_yticks(range(len(method_order)))
-        axis.set_yticklabels(["SCTH-AMP" if m == "OurMethod" else m for m in method_order])
+        axis.set_yticklabels(["STCH-AMP" if m == "OurMethod" else m for m in method_order])
         for i in range(len(method_order)):
             for j in range(4):
                 axis.text(j, i, f"{rates[i, j]:.1f}", ha="center", va="center",
@@ -978,7 +978,7 @@ def create_hc50_joint_curve(
                              "n_joint_pass": count, "joint_pass_percent": percent})
             axis.plot(thresholds, curve, color=METHOD_COLOURS[method],
                       linewidth=2.5 if method == "OurMethod" else 1.6,
-                      label="SCTH-AMP" if method == "OurMethod" else method)
+                      label="STCH-AMP" if method == "OurMethod" else method)
         axis.set(xlim=(0, 300), ylim=(0, 100), xlabel="HC50 threshold (µM)",
                  ylabel="Joint pass rate (%)")
         axis.set_xticks(np.arange(0, 301, 50))

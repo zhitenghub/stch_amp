@@ -80,6 +80,57 @@ def _batched_indices(
     ]
 
 
+def _balanced_mic_batched_indices(
+    rows: pd.DataFrame,
+    batch_size: int,
+    *,
+    rng: np.random.Generator,
+) -> list[np.ndarray]:
+    """Sample equal-count species batches for MIC training with replacement."""
+
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive.")
+    if "Species" not in rows:
+        raise ValueError("Balanced MIC batches require a Species column.")
+    species = tuple(sorted(str(value) for value in rows["Species"].unique()))
+    if not species:
+        raise ValueError("Balanced MIC batches require at least one species.")
+    if batch_size < len(species):
+        raise ValueError("batch_size must be at least the number of MIC species.")
+
+    batches = math.ceil(len(rows) / batch_size)
+    base_count, remainder = divmod(batch_size, len(species))
+    per_species = {
+        name: base_count + int(index < remainder)
+        for index, name in enumerate(species)
+    }
+    sampled: dict[str, np.ndarray] = {}
+    for name in species:
+        indices = np.flatnonzero(rows["Species"].to_numpy() == name)
+        if not len(indices):
+            raise ValueError(f"Balanced MIC batches are missing species {name!r}.")
+        sampled[name] = rng.choice(
+            indices,
+            size=batches * per_species[name],
+            replace=True,
+        )
+
+    result: list[np.ndarray] = []
+    for batch_index in range(batches):
+        indices = np.concatenate(
+            [
+                sampled[name][
+                    batch_index * per_species[name] :
+                    (batch_index + 1) * per_species[name]
+                ]
+                for name in species
+            ]
+        )
+        rng.shuffle(indices)
+        result.append(indices.astype(np.int32, copy=False))
+    return result
+
+
 def _model_batch(
     rows: pd.DataFrame,
     indices: np.ndarray,
@@ -262,6 +313,7 @@ def train_regressor(
     verbose: int,
     soft_input_consistency_weight: float = 0.05,
     soft_input_consistency_epsilon: float = 0.05,
+    balanced_mic_batches: bool = False,
 ) -> list[dict[str, float | int]]:
     """Train one scalar regressor with early stopping."""
 
@@ -280,13 +332,21 @@ def train_regressor(
         )
     optimizer = keras.optimizers.Adam(learning_rate)
     rng = np.random.default_rng(seed)
+    use_balanced_batches = balanced_mic_batches and species_to_index is not None
+    if use_balanced_batches:
+        validation_rows = validation_rows.copy()
+        validation_rows["SampleWeight"] = 1.0
     best_validation = math.inf
     best_weights: list[np.ndarray] | None = None
     stale_epochs = 0
     history: list[dict[str, float | int]] = []
     for epoch in range(1, epochs + 1):
         batch_losses: list[tuple[float, float, float, float]] = []
-        batches = _batched_indices(len(train_rows), batch_size, rng=rng)
+        batches = (
+            _balanced_mic_batched_indices(train_rows, batch_size, rng=rng)
+            if use_balanced_batches
+            else _batched_indices(len(train_rows), batch_size, rng=rng)
+        )
         progress = (
             keras.utils.Progbar(len(batches), stateful_metrics=["loss"])
             if verbose
@@ -299,6 +359,8 @@ def train_regressor(
                 max_length=max_length,
                 species_to_index=species_to_index,
             )
+            if use_balanced_batches:
+                weights = tf.ones_like(weights)
             with tf.GradientTape() as tape:
                 losses = _regression_with_consistency(
                     model,
@@ -470,13 +532,17 @@ def _mic_metrics(
     rows: pd.DataFrame,
     *,
     species: Sequence[str],
+    model_species: Sequence[str] | None = None,
     means: np.ndarray,
     scales: np.ndarray,
     max_length: int,
     batch_size: int,
     include_stratified: bool = False,
 ) -> dict[str, object]:
-    species_to_index = {name: index for index, name in enumerate(species)}
+    prediction_species = tuple(model_species or species)
+    species_to_index = {
+        name: index for index, name in enumerate(prediction_species)
+    }
     standardized, standardized_uncertainty = _predict_standardized_ensemble(
         models,
         rows,
@@ -587,25 +653,191 @@ def _similarity_config(config: Mapping[str, object]) -> dict[str, float | int]:
     }
 
 
+def _official_mic_splits(
+    rows: pd.DataFrame,
+    *,
+    species: Sequence[str],
+    manifest: pd.DataFrame,
+) -> dict[str, pd.DataFrame]:
+    """Apply the fixed esAMPMIC strain-specific train/validation/test roles."""
+
+    required_columns = {"Sequence", "Species", "Role"}
+    missing = required_columns.difference(manifest.columns)
+    if missing:
+        raise ValueError(
+            f"esAMPMIC split manifest is missing columns: {sorted(missing)}"
+        )
+    if bool(manifest.duplicated(["Sequence", "Species"], keep=False).any()):
+        raise ValueError("esAMPMIC split manifest contains duplicate keys.")
+    allowed_roles = {"train", "validation", "test"}
+    observed_roles = set(manifest["Role"].astype(str))
+    if observed_roles != allowed_roles:
+        raise ValueError(
+            "esAMPMIC split manifest must contain train, validation, and test roles."
+        )
+    assigned = rows.merge(
+        manifest.loc[:, ["Sequence", "Species", "Role"]],
+        on=["Sequence", "Species"],
+        how="left",
+        validate="one_to_one",
+    )
+    if bool(assigned["Role"].isna().any()):
+        missing_count = int(assigned["Role"].isna().sum())
+        raise ValueError(
+            f"esAMPMIC split manifest is missing {missing_count} labeled rows."
+        )
+    sequence_to_group = {
+        sequence: index
+        for index, sequence in enumerate(sorted(assigned["Sequence"].unique()))
+    }
+    assigned["SimilarityGroup"] = assigned["Sequence"].map(sequence_to_group)
+    assigned["Split"] = assigned["Role"]
+    assigned = assigned.drop(columns="Role")
+    splits = {
+        role: assigned.loc[assigned["Split"] == role].reset_index(drop=True)
+        for role in ("train", "validation", "test")
+    }
+    required_species = set(str(value) for value in species)
+    for role, frame in splits.items():
+        missing_species = required_species.difference(frame["Species"].astype(str))
+        if missing_species:
+            raise ValueError(
+                f"esAMPMIC {role} split is missing species: {sorted(missing_species)}"
+            )
+    role_sequences = {
+        role: set(frame["Sequence"].astype(str)) for role, frame in splits.items()
+    }
+    splits["train"].attrs["benchmark"] = {
+        "method": "esAMPMIC official strain-specific train/validation/test splits",
+        "test_rows": int(len(splits["test"])),
+        "cross_species_exact_sequence_overlap": {
+            "train_validation": len(
+                role_sequences["train"].intersection(role_sequences["validation"])
+            ),
+            "train_test": len(
+                role_sequences["train"].intersection(role_sequences["test"])
+            ),
+            "validation_test": len(
+                role_sequences["validation"].intersection(role_sequences["test"])
+            ),
+        },
+        "interpretation": "strain-held-out; not strictly sequence-unseen",
+    }
+    return splits
+
+
 def _prepare_mic_splits(
     rows: pd.DataFrame,
     *,
     species: Sequence[str],
     benchmark_manifest: pd.DataFrame,
     split_config: Mapping[str, object],
+    auxiliary_rows: pd.DataFrame | None = None,
+    auxiliary_species: Sequence[str] = (),
+    auxiliary_total_weight: float = 0.0,
 ) -> dict[str, pd.DataFrame]:
-    splits = _benchmark_aware_splits(
-        rows,
-        benchmark_manifest=benchmark_manifest,
-        split_config=split_config,
-        required_column="Species",
-    )
-    means, scales = per_species_statistics(splits["train"], species)
-    species_to_index = {name: index for index, name in enumerate(species)}
+    """Prepare fixed target splits and optional development-only auxiliary rows."""
+
+    target_species = tuple(species)
+    auxiliary_species = tuple(auxiliary_species)
+    model_species = (*target_species, *auxiliary_species)
+    if len(model_species) != len(set(model_species)):
+        raise ValueError("Target and auxiliary MIC species must be unique.")
+    if auxiliary_rows is None and auxiliary_species:
+        raise ValueError("auxiliary_species requires auxiliary_rows.")
+    if auxiliary_rows is not None and not auxiliary_species:
+        raise ValueError("auxiliary_rows requires auxiliary_species.")
+    if auxiliary_rows is not None and not 0.0 < auxiliary_total_weight < 1.0:
+        raise ValueError(
+            "auxiliary_total_weight must be in (0, 1) when auxiliary rows are used."
+        )
+    manifest_roles = set(benchmark_manifest["Role"].astype(str))
+    if manifest_roles == {"train", "validation", "test"}:
+        if auxiliary_rows is not None:
+            raise ValueError(
+                "esAMPMIC official splits do not support auxiliary MIC rows."
+            )
+        splits = _official_mic_splits(
+            rows,
+            species=target_species,
+            manifest=benchmark_manifest,
+        )
+    else:
+        splits = _benchmark_aware_splits(
+            rows,
+            benchmark_manifest=benchmark_manifest,
+            split_config=split_config,
+            required_column="Species",
+        )
+    if auxiliary_rows is not None:
+        held_sequences = set(splits["validation"]["Sequence"]).union(
+            splits["test"]["Sequence"]
+        )
+        auxiliary_assigned = auxiliary_rows.merge(
+            benchmark_manifest.loc[:, ["Sequence", "Role"]],
+            on="Sequence",
+            how="left",
+            validate="many_to_one",
+        )
+        if bool(auxiliary_assigned["Role"].isna().any()):
+            missing_count = int(auxiliary_assigned["Role"].isna().sum())
+            raise ValueError(
+                "QMAP split manifest is missing "
+                f"{missing_count} auxiliary MIC rows."
+            )
+        auxiliary_train = auxiliary_assigned.loc[
+            auxiliary_assigned["Role"].eq("development")
+            & ~auxiliary_assigned["Sequence"].isin(held_sequences)
+        ].drop(columns="Role").copy()
+        if auxiliary_train.empty:
+            raise ValueError("No auxiliary MIC rows remain after leakage exclusion.")
+        missing_auxiliary_species = set(auxiliary_species).difference(
+            auxiliary_train["Species"].astype(str)
+        )
+        if missing_auxiliary_species:
+            raise ValueError(
+                "Auxiliary MIC training rows are missing species: "
+                f"{sorted(missing_auxiliary_species)}"
+            )
+        next_group = int(splits["train"]["SimilarityGroup"].max()) + 1
+        auxiliary_train["SimilarityGroup"] = np.arange(
+            next_group,
+            next_group + len(auxiliary_train),
+            dtype=np.int32,
+        )
+        auxiliary_train["Split"] = "train_auxiliary"
+        splits["train"] = _concat_without_attrs(
+            (splits["train"], auxiliary_train)
+        )
+        splits["train"].attrs["auxiliary_training"] = {
+            "method": (
+                "QMAP development-only auxiliary rows; exact target validation "
+                "and test sequence exclusion"
+            ),
+            "rows": int(len(auxiliary_train)),
+            "rows_by_species": {
+                name: int(np.count_nonzero(auxiliary_train["Species"] == name))
+                for name in auxiliary_species
+            },
+            "total_weight": float(auxiliary_total_weight),
+        }
+    means, scales = per_species_statistics(splits["train"], model_species)
+    species_to_index = {name: index for index, name in enumerate(model_species)}
     training_counts = splits["train"]["Species"].value_counts()
-    unscaled_weights = {
-        name: 1.0 / float(training_counts[name]) for name in species
-    }
+    if auxiliary_rows is None:
+        unscaled_weights = {
+            name: 1.0 / float(training_counts[name]) for name in model_species
+        }
+    else:
+        target_total_weight = 1.0 - auxiliary_total_weight
+        unscaled_weights = {
+            name: (
+                target_total_weight / len(target_species)
+                if name in target_species
+                else auxiliary_total_weight / len(auxiliary_species)
+            ) / float(training_counts[name])
+            for name in model_species
+        }
     normalization = sum(
         unscaled_weights[str(value)] for value in splits["train"]["Species"]
     ) / len(splits["train"])
@@ -623,6 +855,7 @@ def _prepare_mic_splits(
         frame["SampleWeight"] = frame["Species"].map(species_weights).astype(float)
     splits["train"].attrs["normalization"] = (means, scales)
     splits["train"].attrs["species_weights"] = species_weights
+    splits["train"].attrs["model_species"] = model_species
     return splits
 
 
@@ -1045,7 +1278,119 @@ def _training_arguments(config: Mapping[str, object]) -> dict[str, object]:
         "soft_input_consistency_epsilon": float(
             config.get("soft_input_consistency_epsilon", 0.05)
         ),
+        "balanced_mic_batches": bool(config.get("balanced_mic_batches", False)),
     }
+
+
+def _initialize_trainable_weights(
+    target_model: keras.Model,
+    source_path: Path,
+) -> dict[str, object]:
+    """Initialize trainable variables while retaining target data statistics."""
+
+    source_model = keras.models.load_model(source_path, compile=False)
+    copied_variables = 0
+    for target_layer in target_model.layers:
+        target_variables = target_layer.trainable_weights
+        if not target_variables:
+            continue
+        try:
+            source_layer = source_model.get_layer(target_layer.name)
+        except ValueError as error:
+            raise ValueError(
+                f"Initialization model lacks layer {target_layer.name!r}: "
+                f"{source_path}"
+            ) from error
+        source_variables = source_layer.trainable_weights
+        if len(source_variables) != len(target_variables):
+            raise ValueError(
+                f"Layer {target_layer.name!r} has incompatible trainable "
+                f"variable counts in {source_path}."
+            )
+        for source_variable, target_variable in zip(
+            source_variables,
+            target_variables,
+            strict=True,
+        ):
+            if source_variable.shape != target_variable.shape:
+                raise ValueError(
+                    f"Layer {target_layer.name!r} has incompatible variable "
+                    f"shapes in {source_path}: {source_variable.shape} versus "
+                    f"{target_variable.shape}."
+                )
+            target_variable.assign(source_variable)
+            copied_variables += 1
+    if copied_variables == 0:
+        raise ValueError(f"No trainable variables were copied from {source_path}.")
+    return {
+        "source_model": str(source_path),
+        "source_sha256": _sha256_file(source_path),
+        "copied_trainable_variables": copied_variables,
+        "retained_target_non_trainable_variables": True,
+    }
+
+
+def _qmap_pretraining_splits(
+    config: Mapping[str, object], base_dir: Path,
+) -> dict[str, pd.DataFrame]:
+    """Prepare QMAP splits excluding exact downstream held-out sequences."""
+    model_config = config["model"]
+    source = model_config["mic_pretraining"]
+    species = tuple(config["data"].get("species", DEFAULT_SPECIES))
+    rows = load_mic_rows(
+        resolve_path(base_dir, source["mic_csv"]), species,
+        max_length=int(model_config["max_length"]),
+    )
+    downstream = pd.read_csv(resolve_path(base_dir, config["data"]["split_manifest"]))
+    if set(downstream["Role"].astype(str)) != {"train", "validation", "test"}:
+        raise ValueError("QMAP pretraining requires the downstream official MIC split.")
+    held_out = set(downstream.loc[
+        downstream["Role"].isin(["validation", "test"]), "Sequence"
+    ].astype(str).str.strip().str.upper())
+    rows = rows.loc[~rows["Sequence"].isin(held_out)].copy()
+    manifest = pd.read_csv(resolve_path(base_dir, source["split_manifest"]))
+    return _prepare_mic_splits(
+        rows, species=species, benchmark_manifest=manifest,
+        split_config=config["split"]["mic"],
+    )
+
+
+def _pretrain_qmap_member(
+    config: Mapping[str, object], base_dir: Path, seed: int, output_path: Path,
+) -> None:
+    """Train a fresh QMAP MIC member before downstream fine-tuning."""
+    output_root = resolve_path(base_dir, config["training"]["output_dir"])
+    if not output_path.resolve().is_relative_to(output_root.resolve()):
+        raise ValueError("Fresh QMAP weights must be saved inside this run's property output.")
+    if output_path.exists():
+        raise FileExistsError(f"Refusing to overwrite QMAP pretraining weights: {output_path}")
+    splits = _qmap_pretraining_splits(config, base_dir)
+    model_config = config["model"]
+    training = config["training"]
+    max_length = int(model_config["max_length"])
+    species = tuple(config["data"].get("species", DEFAULT_SPECIES))
+    statistics = _mic_physicochemical_statistics(splits["train"], max_length=max_length)
+    model = build_mic_model(
+        max_length=max_length, species_count=len(species), pretrained_encoder=None,
+        physicochemical_mean=statistics["mean"],
+        physicochemical_variance=statistics["variance"], **model_config["mic"],
+    )
+    train_rows = splits["train"]
+    if training.get("bootstrap_similarity_groups", True):
+        train_rows = _bootstrap_similarity_groups(train_rows, seed=seed, required_column="Species")
+    arguments = _training_arguments(training)
+    arguments["seed"] = seed
+    print(f"Training QMAP MIC seed={seed} from random initialization", flush=True)
+    history = train_regressor(
+        model, train_rows, splits["validation"], max_length=max_length,
+        species_to_index={name: index for index, name in enumerate(species)}, **arguments,
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    model.save(output_path)
+    _write_history(output_path.parent / f"mic_training_log_seed_{seed}.csv", history)
+    _concat_without_attrs(tuple(splits.values())).to_csv(
+        output_path.parent / f"mic_split_manifest_seed_{seed}.csv", index=False,
+    )
 
 
 def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed: int) -> None:
@@ -1063,30 +1408,69 @@ def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed:
     training = config["training"]
     max_length = int(model_config["max_length"])
     species = tuple(data.get("species", DEFAULT_SPECIES))
+    auxiliary_species = tuple(data.get("auxiliary_species", ()))
+    model_species = (*species, *auxiliary_species)
     pretrained = model_config.get("pretrained_encoder_path")
     encoder = (
         load_pretrained_property_encoder(resolve_path(base_dir, pretrained), max_length=max_length)
         if pretrained else None
     )
     if kind == "mic":
+        if model_config.get("mic_pretraining") is not None:
+            initial_path = resolve_path(base_dir, model_config["mic_initial_model_paths"][str(seed)])
+            _pretrain_qmap_member(config, base_dir, seed, initial_path)
+            set_global_determinism(seed, tf)
         manifest = pd.read_csv(resolve_path(base_dir, data["split_manifest"]))
         rows = load_mic_rows(
             resolve_path(base_dir, data["mic_csv"]), species, max_length=max_length,
         )
+        auxiliary_rows = (
+            load_mic_rows(
+                resolve_path(base_dir, data["mic_csv"]),
+                auxiliary_species,
+                max_length=max_length,
+            )
+            if auxiliary_species
+            else None
+        )
         splits = _prepare_mic_splits(
             rows, species=species, benchmark_manifest=manifest,
             split_config=config["split"]["mic"],
+            auxiliary_rows=auxiliary_rows,
+            auxiliary_species=auxiliary_species,
+            auxiliary_total_weight=float(data.get("auxiliary_total_weight", 0.0)),
         )
         statistics = _mic_physicochemical_statistics(splits["train"], max_length=max_length)
         model = build_mic_model(
             max_length=max_length,
-            species_count=len(species),
+            species_count=len(model_species),
             pretrained_encoder=encoder,
             physicochemical_mean=statistics["mean"],
             physicochemical_variance=statistics["variance"],
             **model_config["mic"],
         )
-        species_to_index = {name: index for index, name in enumerate(species)}
+        initialization_paths = model_config.get("mic_initial_model_paths", {})
+        if not isinstance(initialization_paths, Mapping):
+            raise ValueError("model.mic_initial_model_paths must be an object.")
+        initialization_value = initialization_paths.get(str(seed))
+        if not isinstance(initialization_value, str) or not initialization_value.strip():
+            raise ValueError(
+                f"No QMAP MIC initialization model is configured for seed {seed}."
+            )
+        initialization_path = resolve_path(base_dir, initialization_value)
+        if not initialization_path.is_file():
+            raise FileNotFoundError(
+                f"QMAP MIC initialization model was not found: {initialization_path}"
+            )
+        initialization = _initialize_trainable_weights(model, initialization_path)
+        print(
+            f"Initialized MIC seed={seed} from {initialization_path}; "
+            f"copied {initialization['copied_trainable_variables']} trainable variables",
+            flush=True,
+        )
+        species_to_index = {
+            name: index for index, name in enumerate(model_species)
+        }
     else:
         rows = load_hc50_rows(resolve_path(base_dir, data["hc50_csv"]), max_length=max_length)
         splits = _prepare_hc50_splits(
@@ -1211,6 +1595,10 @@ def main() -> None:
     ):
         raise ValueError("Broad-spectrum aggregation weights must sum to one.")
     species = tuple(data_config.get("species", DEFAULT_SPECIES))
+    auxiliary_species = tuple(data_config.get("auxiliary_species", ()))
+    model_species = (*species, *auxiliary_species)
+    if len(model_species) != len(set(model_species)):
+        raise ValueError("Target and auxiliary MIC species must be unique.")
     objective_species = tuple(
         str(value) for value in aggregation.get("objective_species", species)
     )
@@ -1266,6 +1654,35 @@ def main() -> None:
             ),
             "supervised_training": "encoder and property-specific head are fine-tuned",
         }
+    mic_initial_model_values = model_config.get("mic_initial_model_paths", {})
+    if not isinstance(mic_initial_model_values, Mapping):
+        raise ValueError("model.mic_initial_model_paths must be an object.")
+    mic_seeds = tuple(
+        int(value)
+        for value in training_config.get("mic_ensemble_seeds", [seed])
+    )
+    expected_initialization_keys = {str(value) for value in mic_seeds}
+    if set(mic_initial_model_values) != expected_initialization_keys:
+        raise ValueError(
+            "model.mic_initial_model_paths must contain exactly the configured "
+            f"MIC ensemble seeds: {sorted(expected_initialization_keys)}."
+        )
+    mic_initialization_record = {}
+    for member_seed in mic_seeds:
+        initialization_value = mic_initial_model_values[str(member_seed)]
+        if not isinstance(initialization_value, str) or not initialization_value.strip():
+            raise ValueError(
+                f"MIC initialization path for seed {member_seed} must be a string."
+            )
+        initialization_path = resolve_path(base_dir, initialization_value)
+        if not initialization_path.is_file():
+            raise FileNotFoundError(
+                f"QMAP MIC initialization model was not found: {initialization_path}"
+            )
+        mic_initialization_record[str(member_seed)] = {
+            "model_file": str(initialization_path),
+            "model_sha256": _sha256_file(initialization_path),
+        }
     output_dir = resolve_path(base_dir, training_config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1275,7 +1692,7 @@ def main() -> None:
     )
     if not benchmark_manifest_path.is_file():
         raise FileNotFoundError(
-            f"QMAP split manifest was not found: {benchmark_manifest_path}. "
+            f"MIC split manifest was not found: {benchmark_manifest_path}. "
             "Run property-data preparation first."
         )
     benchmark_manifest = pd.read_csv(benchmark_manifest_path)
@@ -1283,6 +1700,15 @@ def main() -> None:
         resolve_path(base_dir, data_config["mic_csv"]),
         species,
         max_length=max_length,
+    )
+    auxiliary_mic_rows = (
+        load_mic_rows(
+            resolve_path(base_dir, data_config["mic_csv"]),
+            auxiliary_species,
+            max_length=max_length,
+        )
+        if auxiliary_species
+        else None
     )
     mic_excluded_over_max_length = int(
         mic_rows.attrs.get("excluded_over_max_length", 0)
@@ -1292,17 +1718,16 @@ def main() -> None:
         species=species,
         benchmark_manifest=benchmark_manifest,
         split_config=split_config["mic"],
+        auxiliary_rows=auxiliary_mic_rows,
+        auxiliary_species=auxiliary_species,
+        auxiliary_total_weight=float(data_config.get("auxiliary_total_weight", 0.0)),
     )
     mic_means, mic_scales = mic_splits["train"].attrs["normalization"]
     mic_descriptor_statistics = _mic_physicochemical_statistics(
         mic_splits["train"], max_length=max_length,
     )
     mic_species_weights = mic_splits["train"].attrs["species_weights"]
-    species_to_index = {name: index for index, name in enumerate(species)}
-    mic_seeds = tuple(
-        int(value)
-        for value in training_config.get("mic_ensemble_seeds", [seed])
-    )
+    species_to_index = {name: index for index, name in enumerate(model_species)}
     if not mic_seeds or len(mic_seeds) != len(set(mic_seeds)):
         raise ValueError("mic_ensemble_seeds must contain unique integer seeds.")
     mic_models: list[keras.Model] = []
@@ -1346,6 +1771,7 @@ def main() -> None:
             mic_models,
             frame,
             species=species,
+            model_species=model_species,
             means=mic_means,
             scales=mic_scales,
             max_length=max_length,
@@ -1367,10 +1793,16 @@ def main() -> None:
             "species_conditioned_differentiable_transformer_ensemble"
         ),
         "pretrained_encoder": pretrained_encoder_record,
+        "qmap_initialization": {
+            "members": mic_initialization_record,
+            "transfer": "trainable variables only",
+            "normalization": "refit on esAMPMIC train split",
+            "fine_tuning": "esAMPMIC train with validation early stopping",
+        },
         "target": "log10(MIC_uM)",
         "target_conversion": "log10 of explicit MIC in micromolar",
         "target_direction": "lower is stronger",
-        "species_order": list(species),
+        "species_order": list(model_species),
         "objective_species": list(objective_species),
         "max_length": max_length,
         "normalization": {
@@ -1388,11 +1820,20 @@ def main() -> None:
         },
         "data": {
             "source_csv": str(resolve_path(base_dir, data_config["mic_csv"])),
-            "rows": int(len(mic_rows)),
+            "rows": int(len(mic_rows)) + (
+                0 if auxiliary_mic_rows is None else int(len(auxiliary_mic_rows))
+            ),
             "excluded_over_max_length": mic_excluded_over_max_length,
             "rows_by_species": {
-                name: int(np.count_nonzero(mic_rows["Species"] == name))
-                for name in species
+                name: int(
+                    np.count_nonzero(mic_rows["Species"] == name)
+                    + (
+                        0
+                        if auxiliary_mic_rows is None
+                        else np.count_nonzero(auxiliary_mic_rows["Species"] == name)
+                    )
+                )
+                for name in model_species
             },
             "mic_um_range": [
                 float(mic_rows["MIC_uM"].min()),
@@ -1438,11 +1879,23 @@ def main() -> None:
                 "soft-input consistency"
             ),
             "species_balance": {
-                "method": "inverse training-row count, normalized to mean one",
+                "method": (
+                    "equal-count species batches with unit sample weights"
+                    if training_config.get("balanced_mic_batches", False)
+                    else "inverse training-row count, normalized to mean one"
+                ),
                 "sample_weight_by_species": {
-                    name: float(mic_species_weights[name]) for name in species
+                    name: (
+                        1.0
+                        if training_config.get("balanced_mic_batches", False)
+                        else float(mic_species_weights[name])
+                    )
+                    for name in model_species
                 },
             },
+            "auxiliary_training": dict(
+                mic_splits["train"].attrs.get("auxiliary_training", {})
+            ),
             "ranking_weight": float(training_config["ranking_weight"]),
             "soft_input_consistency_weight": float(
                 training_config.get("soft_input_consistency_weight", 0.05)
@@ -1646,6 +2099,7 @@ def main() -> None:
         "hc50_metadata": str(output_dir / "hc50_metadata.json"),
         "support_artifact": str(support_path),
         "pretrained_property_encoder": pretrained_encoder_record,
+        "qmap_mic_initialization": mic_initialization_record,
         "cnn_audit_enabled": False,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
     }

@@ -52,11 +52,18 @@ class RobustObjectiveConfig:
     mic_scale: float = 1.0
     hc50_scale: float = 1.0
     target_softplus_temperature: float = 0.2
+    mic_guidance_aggregation: str = "mean_weakest"
+    mic_worst_temperature: float = 0.05
 
     def __post_init__(self) -> None:
+        if self.mic_guidance_aggregation not in {"mean_weakest", "smooth_worst"}:
+            raise ValueError(
+                "mic_guidance_aggregation must be 'mean_weakest' or 'smooth_worst'."
+            )
         for name in (
             "mic_target_um", "hc50_target_um", "mic_scale", "hc50_scale",
             "target_softplus_temperature",
+            "mic_worst_temperature",
         ):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0.0:
@@ -78,6 +85,16 @@ def smooth_target_loss(log_gap: tf.Tensor, *, scale: float, temperature: float) 
     gap = tf.convert_to_tensor(log_gap)
     tau = tf.cast(temperature, gap.dtype)
     return tau * tf.nn.softplus(gap / tf.cast(scale, gap.dtype) / tau)
+
+
+def smooth_worst_log_gap(gaps: tf.Tensor, *, temperature: float) -> tf.Tensor:
+    """Smooth the worst of S log10 MIC target gaps; equal gaps stay unchanged."""
+    values = tf.convert_to_tensor(gaps)
+    tau = tf.cast(temperature, values.dtype)
+    species_count = tf.cast(tf.shape(values)[1], values.dtype)
+    return tau * (
+        tf.reduce_logsumexp(values / tau, axis=1) - tf.math.log(species_count)
+    )
 
 
 def _sha256_file(path: Path) -> str:
@@ -1481,8 +1498,14 @@ class DifferentiablePropertyPredictor:
             math.log10(self.objective_config.hc50_target_um),
             hc50_log.dtype,
         )
+        mic_gap = robust_broad_mic - mic_target
+        if self.objective_config.mic_guidance_aggregation == "smooth_worst":
+            mic_gap = smooth_worst_log_gap(
+                objective_robust_mic_log - mic_target,
+                temperature=self.objective_config.mic_worst_temperature,
+            )
         mic_target_loss = smooth_target_loss(
-            robust_broad_mic - mic_target,
+            mic_gap,
             scale=self.objective_config.mic_scale,
             temperature=self.objective_config.target_softplus_temperature,
         )
@@ -1575,8 +1598,8 @@ class DifferentiablePropertyPredictor:
     ) -> dict[str, object]:
         """Fit once on validation sequences, before tracing or candidate caching.
 
-        Each objective uses its own validation split. Any sequence present in
-        either test split is excluded; no test labels or predictions are used.
+        Each objective uses its own validation split. Sequences present in
+        either test split or the same objective's training split are excluded.
         """
         if getattr(self, "objective_calibration", None) is not None:
             raise RuntimeError("Objective scales are frozen after calibration.")
@@ -1588,9 +1611,13 @@ class DifferentiablePropertyPredictor:
         }
         tables = {}
         for name, path in paths.items():
-            table = pd.read_csv(path, usecols=["Sequence", "Split"])
+            columns = pd.read_csv(path, nrows=0).columns
+            selected_columns = ["Sequence", "Split"]
+            if name == "mic" and "Species" in columns:
+                selected_columns.append("Species")
+            table = pd.read_csv(path, usecols=selected_columns)
             if table.isna().any().any():
-                raise ValueError(f"Missing sequence or split in {path}.")
+                raise ValueError(f"Missing calibration manifest values in {path}.")
             table["Sequence"] = table["Sequence"].map(normalize_sequence)
             if not set(table["Split"]).issubset({"train", "validation", "test"}):
                 raise ValueError(f"Unexpected split labels in {path}.")
@@ -1604,9 +1631,18 @@ class DifferentiablePropertyPredictor:
         for name, table in tables.items():
             validation = set(table.loc[table["Split"] == "validation", "Sequence"])
             train = set(table.loc[table["Split"] == "train", "Sequence"])
-            if validation & train:
+            if name == "mic" and "Species" in table:
+                training_pairs = set(table.loc[
+                    table["Split"] == "train", ["Sequence", "Species"]
+                ].itertuples(index=False, name=None))
+                validation_pairs = set(table.loc[
+                    table["Split"] == "validation", ["Sequence", "Species"]
+                ].itertuples(index=False, name=None))
+                if training_pairs & validation_pairs:
+                    raise ValueError("mic validation Sequence+Species pairs overlap training.")
+            elif validation & train:
                 raise ValueError(f"{name} validation sequences overlap its training split.")
-            eligible = validation - test_sequences
+            eligible = validation - test_sequences - train
             sequences = sorted(
                 sequence for sequence in eligible
                 if is_standard_sequence(sequence) and 0 < len(sequence) <= self.max_length
@@ -1628,6 +1664,7 @@ class DifferentiablePropertyPredictor:
                 "manifest_sha256": _sha256_file(paths[name]),
                 "validation_unique_count": len(validation),
                 "excluded_test_overlap": len(validation & test_sequences),
+                "excluded_train_overlap": len((validation - test_sequences) & train),
                 "excluded_invalid_or_length": len(eligible) - len(sequences),
                 "calibration_count": len(sequences),
                 "sequence_sha256": sha256("\n".join(sequences).encode()).hexdigest(),

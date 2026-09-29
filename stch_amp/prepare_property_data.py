@@ -42,6 +42,17 @@ SPECIES_BY_ALIAS = {
     "ES": "Staphylococcus epidermidis",
 }
 
+ESAMPMIC_SPECIES = {
+    "EC": "Escherichia coli",
+    "SA": "Staphylococcus aureus",
+    "PA": "Pseudomonas aeruginosa",
+}
+ESAMPMIC_SPLITS = {
+    "train": "train",
+    "val": "validation",
+    "test": "test",
+}
+
 
 @dataclass(frozen=True)
 class QMAPFile:
@@ -217,6 +228,169 @@ def _json_payload(value: Mapping[str, Any]) -> bytes:
         allow_nan=False,
     )
     return f"{text}\n".encode("utf-8")
+
+
+def build_esampmic_mic_data(
+    *,
+    esampmic_dir: str | Path,
+    mic_output: str | Path,
+    split_output: str | Path,
+    report_output: str | Path,
+    minimum_length: int = 5,
+    maximum_length: int = 40,
+) -> dict[str, Any]:
+    """Build strain-specific MIC labels from the official esAMPMIC splits."""
+
+    if minimum_length <= 0 or maximum_length < minimum_length:
+        raise ValueError("The configured peptide length range is invalid.")
+    source_dir = Path(esampmic_dir).resolve()
+    data_dir = source_dir / "data"
+    _require_directory(data_dir, "esAMPMIC data")
+    destinations = (
+        Path(mic_output).resolve(),
+        Path(split_output).resolve(),
+        Path(report_output).resolve(),
+    )
+    _check_no_outputs(destinations)
+
+    mic_rows: list[dict[str, Any]] = []
+    split_rows: list[dict[str, str]] = []
+    files: dict[str, dict[str, Any]] = {}
+    role_sequences: dict[str, set[str]] = {
+        role: set() for role in ESAMPMIC_SPLITS.values()
+    }
+    observed_keys: set[tuple[str, str]] = set()
+    excluded = 0
+    for alias, species in ESAMPMIC_SPECIES.items():
+        for filename_role, role in ESAMPMIC_SPLITS.items():
+            filename = f"{alias}_X_{filename_role}_40.csv"
+            path = data_dir / filename
+            if not path.is_file():
+                raise FileNotFoundError(f"Required esAMPMIC table is missing: {path}")
+            accepted = 0
+            with path.open("r", encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                columns = _column_lookup(reader.fieldnames, path)
+                sequence_column = _required_column(columns, ("sequence",), path)
+                target_column = _required_column(
+                    columns,
+                    ("new-concentration",),
+                    path,
+                )
+                identifier_column = _required_column(columns, ("id",), path)
+                for row_number, row in enumerate(reader, start=2):
+                    sequence = row.get(sequence_column, "").strip().upper()
+                    if not _plain_sequence_supported(
+                        sequence,
+                        minimum_length=minimum_length,
+                        maximum_length=maximum_length,
+                    ):
+                        excluded += 1
+                        continue
+                    try:
+                        log10_mic = float(row.get(target_column, ""))
+                    except ValueError as error:
+                        raise ValueError(
+                            f"Invalid esAMPMIC target at {path}:{row_number}."
+                        ) from error
+                    if not math.isfinite(log10_mic):
+                        raise ValueError(
+                            f"Non-finite esAMPMIC target at {path}:{row_number}."
+                        )
+                    mic_um = 10.0 ** log10_mic
+                    if not math.isfinite(mic_um) or mic_um <= 0.0:
+                        raise ValueError(
+                            f"Invalid converted MIC at {path}:{row_number}."
+                        )
+                    key = (sequence, species)
+                    if key in observed_keys:
+                        raise ValueError(
+                            "esAMPMIC repeats a Sequence+Species key across official "
+                            f"splits: {sequence} / {species}."
+                        )
+                    observed_keys.add(key)
+                    source_id = row.get(identifier_column, "").strip()
+                    mic_rows.append(
+                        {
+                            "Sequence": sequence,
+                            "Species": species,
+                            "MIC_uM": mic_um,
+                            "Source": "esAMPMIC",
+                            "Source_IDs": source_id,
+                            "SourceRows": 1,
+                        }
+                    )
+                    split_rows.append(
+                        {
+                            "Sequence": sequence,
+                            "Species": species,
+                            "Role": role,
+                            "StrainAlias": alias,
+                            "SourceSplit": filename_role,
+                        }
+                    )
+                    role_sequences[role].add(sequence)
+                    accepted += 1
+            files[filename] = {
+                "accepted_rows": accepted,
+                "bytes": path.stat().st_size,
+                "sha256": _sha256(path),
+            }
+
+    mic_rows.sort(key=lambda row: (str(row["Species"]), str(row["Sequence"])))
+    split_rows.sort(
+        key=lambda row: (
+            row["Species"],
+            row["Role"],
+            row["Sequence"],
+        )
+    )
+    overlap = {
+        "train_validation": len(
+            role_sequences["train"].intersection(role_sequences["validation"])
+        ),
+        "train_test": len(
+            role_sequences["train"].intersection(role_sequences["test"])
+        ),
+        "validation_test": len(
+            role_sequences["validation"].intersection(role_sequences["test"])
+        ),
+    }
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "source": "esAMPMIC official train/validation/test tables",
+        "label_scale_in_source": "log10(MIC_uM)",
+        "output_scale": "MIC_uM",
+        "species": ESAMPMIC_SPECIES,
+        "files": files,
+        "rows": len(mic_rows),
+        "rows_by_role": dict(
+            sorted(Counter(row["Role"] for row in split_rows).items())
+        ),
+        "rows_by_species": dict(
+            sorted(Counter(row["Species"] for row in mic_rows).items())
+        ),
+        "excluded_outside_model_support": excluded,
+        "cross_species_exact_sequence_overlap_by_role": overlap,
+        "test_policy": (
+            "Official test rows are evaluation-only. The same peptide may occur "
+            "under another species in a development split; report this benchmark "
+            "as strain-held-out, not strictly sequence-unseen."
+        ),
+    }
+    payloads = {
+        destinations[0]: _csv_payload(
+            ("Sequence", "Species", "MIC_uM", "Source", "Source_IDs", "SourceRows"),
+            mic_rows,
+        ),
+        destinations[1]: _csv_payload(
+            ("Sequence", "Species", "Role", "StrainAlias", "SourceSplit"),
+            split_rows,
+        ),
+        destinations[2]: _json_payload(report),
+    }
+    _commit_payloads(payloads)
+    return report
 
 
 def download_qmap(
@@ -945,12 +1119,33 @@ def _run_build(config_path: str | Path) -> dict[str, Any]:
     )
 
 
+def _run_build_esampmic(config_path: str | Path) -> dict[str, Any]:
+    config, base_dir = load_config(config_path)
+    inputs = _require_mapping(config.get("inputs"), "inputs")
+    outputs = _require_mapping(config.get("outputs"), "outputs")
+    filters = _require_mapping(config.get("filters"), "filters")
+    return build_esampmic_mic_data(
+        esampmic_dir=resolve_path(base_dir, str(inputs["esampmic_dir"])),
+        mic_output=resolve_path(base_dir, str(outputs["esampmic_mic_csv"])),
+        split_output=resolve_path(
+            base_dir,
+            str(outputs["esampmic_split_manifest"]),
+        ),
+        report_output=resolve_path(
+            base_dir,
+            str(outputs["esampmic_report_json"]),
+        ),
+        minimum_length=int(filters.get("minimum_length", 5)),
+        maximum_length=min(int(filters.get("maximum_length", 40)), 40),
+    )
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Download pinned QMAP data or build unified property tables."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    for command in ("download", "build"):
+    for command in ("download", "build", "build-esampmic"):
         subparser = subparsers.add_parser(command)
         subparser.add_argument(
             "--config",
@@ -964,6 +1159,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     if args.command == "download":
         result = _run_download(args.config)
+    elif args.command == "build-esampmic":
+        result = _run_build_esampmic(args.config)
     else:
         result = _run_build(args.config)
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
