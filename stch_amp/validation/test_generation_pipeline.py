@@ -45,7 +45,7 @@ def test_species_feedback_pilot_continues_until_quota_or_proposal_cap():
     assert generation.max_proposals == 50000
     assert config["vae_update"]["generated_feedback_only"] is True
     assert config["vae_update"]["fixed_feedback_count"] == 2000
-    assert generation.high_performance_feedback_count == 500
+    assert generation.high_performance_feedback_count == 1000
     assert generation.min_feasible_before_selection == 10000
     assert _should_generate_more(12288, 0, generation)
     assert _should_generate_more(12288, 1000, generation)
@@ -78,6 +78,23 @@ def test_updated_monitor_rejects_no_feasible_samples():
     )
     assert not accepted
     assert metrics["monitor_rejection"] == "no_finite_feasible_monitor_samples"
+
+
+def test_whole_batch_monitor_keeps_infeasible_rows_in_the_denominator():
+    objectives = np.asarray([[0.4, 0.5], [0.4, 0.5], [0.4, 0.5]])
+    metrics = _monitor_tchebycheff_metrics(
+        objectives, [True, False, False], TchebycheffConfig(),
+        monitor_mode="whole_batch",
+    )
+    assert metrics["monitor_sample_count"] == 3
+    assert metrics["monitor_scored_sample_count"] == 1
+    assert metrics["monitor_tchebycheff_loss"] > 2.0 / 3.0
+    all_invalid = _monitor_tchebycheff_metrics(
+        objectives, [False, False, False], TchebycheffConfig(),
+        monitor_mode="whole_batch",
+    )
+    assert all_invalid["monitor_tchebycheff_loss"] == 1.0
+    assert all_invalid["monitor_mean_mic_objective"] is None
 
 
 def test_repository_generation_config_matches_candidate_schema():
@@ -332,8 +349,9 @@ def test_harvest_source_freezes_paths_and_rejects_changed_predictors(frozen_harv
 
 
 @pytest.mark.parametrize("mode", ["global", "mixed"])
+@pytest.mark.parametrize("overrides", [{}, {"target_count": 5000, "seed": 8419, "max_proposals": 40000}])
 def test_harvest_only_reuses_best_cycle_and_recent_history_without_training(
-    frozen_harvest_source, tmp_path, monkeypatch, mode,
+    frozen_harvest_source, tmp_path, monkeypatch, mode, overrides,
 ):
     output = tmp_path / mode
     calls = []
@@ -346,7 +364,7 @@ def test_harvest_only_reuses_best_cycle_and_recent_history_without_training(
 
     def collect(**kwargs):
         calls.append(kwargs)
-        return {"accepted_candidate_count": 10000, "raw_decoded_count": 20000}
+        return {"accepted_candidate_count": kwargs["config"].target_candidates, "raw_decoded_count": 20000}
 
     def unexpected_training(*args, **kwargs):
         pytest.fail("Harvest-only mode must never train or enter the outer loop.")
@@ -360,16 +378,19 @@ def test_harvest_only_reuses_best_cycle_and_recent_history_without_training(
     monkeypatch.setattr(pipeline, "run_pipeline", unexpected_training)
     monkeypatch.setattr(pipeline, "update_vae", unexpected_training)
     monkeypatch.setattr(pipeline, "VAEUpdateTrainer", unexpected_training)
-    result = pipeline.run_final_harvest(frozen_harvest_source, output, sampling_mode=mode)
+    result = pipeline.run_final_harvest(frozen_harvest_source, output, sampling_mode=mode, **overrides)
     assert result["vae_updated"] is False
     assert closed == [True]
     assert len(calls) == 1
     assert calls[0]["feedback_cycle"] == 25
     assert calls[0]["config"].sampling_mode == mode
-    assert calls[0]["config"].target_candidates == 10000
+    assert calls[0]["config"].target_candidates == overrides.get("target_count", 10000)
+    if overrides:
+        assert calls[0]["config"].max_proposals == overrides["max_proposals"]
+        assert calls[0]["generation_config"].seed == overrides["seed"]
     assert calls[0]["recent_feedback_sequences"] == ["MNPQRSTVWY", "VRYTWPQNMS"]
     assert calls[0]["history_sequences"] == {"ACDEFGHIKL", "MNPQRSTVWY", "VRYTWPQNMS"}
-    assert json.loads((output / "run_summary.json").read_text())["accepted_candidate_count"] == 10000
+    assert json.loads((output / "run_summary.json").read_text())["accepted_candidate_count"] == overrides.get("target_count", 10000)
     saved_config = json.loads((output / "resolved_config.json").read_text())
     assert saved_config["run_mode"] == "final_harvest_only"
     assert saved_config["pipeline"]["update_vae"] is False
@@ -432,6 +453,12 @@ def test_generation_requires_a_learned_length_checkpoint(tmp_path):
             decoder_path,
             expected_training_max_length_limit=19,
         )
+    updated_decoder = tmp_path / "cycle_032" / "decoder.keras"
+    _validate_decoder_length_mode(
+        updated_decoder,
+        metadata_path=metadata_path,
+        expected_training_max_length_limit=20,
+    )
 
 
 def test_raw_length_summary_exposes_long_output_drift():
@@ -722,3 +749,482 @@ def test_feedback_selection_waits_for_feasible_pool_and_rerank_interval(
         feedback_selection_interval_batches=4,
     )
     assert _feedback_selection_due(feasible, batches, last, generated, config) is expected
+
+
+def test_external_gate_requires_every_paired_sample_and_retains_duplicates():
+    from analysis.stch_activity_objective_pilot import _paired_gate
+    config = json.loads((PROJECT_DIR / 'configs/measured_activity.json').read_text())
+    config['experiment']['bootstrap_iterations'] = 100
+    rows = pd.DataFrame({
+        'sample_id': [f'{seed}:{row}' for seed in range(3) for row in range(4)],
+        'seed': np.repeat(np.arange(3), 4),
+        'sequence': [f'SEQ{i}' for i in range(12)],
+        'scored': True,
+        'mic_sa_um': 30., 'mic_ec_um': 8., 'mic_pa_um': 25., 'hc50_um': 120.,
+    })
+    treatment = rows.copy()
+    treatment['mic_sa_um'] = 20.
+    treatment['mic_pa_um'] = 15.
+    assert _paired_gate({'config': config}, rows, treatment, count=4)['passed']
+    assert not _paired_gate({'config': config}, rows, treatment.iloc[:-1], count=4)['passed']
+    duplicated = treatment.copy()
+    duplicated.loc[1, 'sample_id'] = duplicated.loc[0, 'sample_id']
+    assert not _paired_gate({'config': config}, rows, duplicated, count=4)['passed']
+    unscored = treatment.copy()
+    unscored.loc[0, 'scored'] = False
+    assert not _paired_gate({'config': config}, rows, unscored, count=4)['passed']
+
+
+def test_external_scoring_backfills_duplicate_sequences_and_retains_invalid_rows(monkeypatch):
+    from analysis import stch_activity_objective_pilot as trial
+    def query(context, sequences, *, kind, purpose):
+        unique = sorted(set(sequences))
+        values = pd.DataFrame({'sequence': unique})
+        for column in (trial.SCORE_COLUMNS[:3] if kind == 'mic' else ('hc50_um',)):
+            values[column] = 5. if kind == 'mic' else 120.
+        return values
+    monkeypatch.setattr(trial, '_external_query', query)
+    rows = pd.DataFrame({'sample_id': ['a', 'b', 'c', 'd'], 'sequence': ['ACDE', 'ACDE', 'FGHI', 'R']})
+    scored = trial._external_score_rows({}, rows, 'synthetic')
+    assert scored['sample_id'].tolist() == rows['sample_id'].tolist()
+    assert len(scored) == 4
+    assert scored['scored'].tolist() == [True, True, True, False]
+    assert scored.loc[0, 'mic_sa_um'] == scored.loc[1, 'mic_sa_um']
+
+
+def test_harvest_source_rejects_changed_vae_independently_of_predictors(frozen_harvest_source):
+    import hashlib
+    weights = frozen_harvest_source / 'vae_only.keras'
+    weights.write_bytes(b'frozen-vae')
+    summary_path = frozen_harvest_source / 'generation/run_summary.json'
+    summary = json.loads(summary_path.read_text())
+    for kind in ('encoder', 'decoder'):
+        summary['best_checkpoint'][kind] = str(weights)
+        summary['best_checkpoint'][f'{kind}_sha256'] = hashlib.sha256(weights.read_bytes()).hexdigest()
+    summary_path.write_text(json.dumps(summary))
+    pipeline._load_final_harvest_source(frozen_harvest_source)
+    weights.write_bytes(b'changed-vae')
+    with pytest.raises(ValueError, match='VAE.*weights differ'):
+        pipeline._load_final_harvest_source(frozen_harvest_source)
+
+
+def test_iteration_audit_rejects_training_stage(monkeypatch):
+    import sys
+    from analysis import stch_activity_objective_pilot as trial
+    monkeypatch.setattr(sys,'argv',['trial','--trial','iteration_audit','--stage','feedback'])
+    with pytest.raises(SystemExit) as error:
+        trial.main()
+    assert error.value.code == 2
+
+
+def test_iteration_scoring_uses_unique_query_ids_and_keeps_all_pairing_rows(monkeypatch):
+    from analysis import stch_activity_objective_pilot as trial
+    rows=pd.DataFrame({'arm':['raw','guided','raw','guided'],'sample_id':['a','a','b','b'],
+        'sequence':['AAK','AAK','LLK','RRK']})
+    def score(context,queries,purpose):
+        assert queries.sample_id.is_unique
+        assert len(queries)==4 and queries.sequence.tolist()==rows.sequence.tolist()
+        return queries.assign(scored=True)
+    monkeypatch.setattr(trial,'_external_score_rows',score)
+    result=trial._score_cohorts({},rows)
+    assert result.sample_id.tolist()==rows.sample_id.tolist()
+    assert result.arm.tolist()==rows.arm.tolist()
+    assert result.scored.all()
+
+
+def test_measured_generator_cli_uses_current_data_branch_and_cannot_expand(tmp_path,monkeypatch,capsys):
+    import sys
+    from analysis import stch_activity_objective_pilot as trial
+    calls=[]
+    def execute(output,stage,**kwargs):
+        calls.append(kwargs);return {'status':'complete','full_10000_run':False}
+    monkeypatch.setattr(trial,'_measured_activity_trial',execute)
+    monkeypatch.setattr(sys,'argv',['trial','--trial','measured_activity_generator','--stage','all','--output-dir',str(tmp_path)])
+    trial.main()
+    assert calls==[{'gentle_activity':False}]
+    monkeypatch.setattr(sys,'argv',['trial','--trial','measured_activity_generator','--stage','full_10000'])
+    with pytest.raises(SystemExit): trial.main()
+
+
+def test_all_species_gate_requires_ec_gain_instead_of_only_protection():
+    from analysis import stch_activity_objective_pilot as trial
+    n=1536
+    control=pd.DataFrame({'sample_id':[f's{i}' for i in range(n)],'seed':np.repeat([3201,3202,3203],512),
+        'sequence':[f'seq{i}' for i in range(n)],'scored':True,'mic_sa_um':20.,'mic_ec_um':8.,'mic_pa_um':20.,'hc50_um':120.})
+    treatment=control.copy();treatment['mic_sa_um']=15.;treatment['mic_pa_um']=15.
+    context={'config':{'acceptance':{'ec_median_ratio_max':1.05,'hc50_median_ratio_min':.95,'sa_pa_median_ratio_max':.9},'experiment':{'bootstrap_iterations':20}}}
+    assert trial._paired_gate(context,control,treatment,count=512)['passed']
+    assert not trial._paired_gate(context,control,treatment,count=512,all_species_improvement=True)['passed']
+    treatment['mic_ec_um']=6.
+    gate=trial._paired_gate(context,control,treatment,count=512,all_species_improvement=True)
+    assert gate['passed'] and gate['paired_mean_log10_bootstrap']['mic_ec_um']['upper_below_zero']
+
+
+def test_hc50_target_gate_accepts_goal_without_relative_reward_and_keeps_joint_guard():
+    from analysis import stch_activity_objective_pilot as trial
+    n=1536
+    c=pd.DataFrame({'sample_id':[f's{i}' for i in range(n)],'seed':np.repeat([3201,3202,3203],512),
+        'sequence':[f'seq{i}' for i in range(n)],'scored':True,'mic_sa_um':8.,'mic_ec_um':8.,'mic_pa_um':8.,'hc50_um':150.})
+    t=c.copy();t[['mic_sa_um','mic_ec_um','mic_pa_um']]=6.;t['hc50_um']=101.
+    ctx={'config':{'acceptance':{'ec_median_ratio_max':1.05,'hc50_median_ratio_min':.95,'sa_pa_median_ratio_max':.9},'experiment':{'bootstrap_iterations':20}}}
+    assert not trial._paired_gate(ctx,c,t,count=512,all_species_improvement=True)['passed']
+    assert trial._paired_gate(ctx,c,t,count=512,all_species_improvement=True,hc50_median_min_um=100.)['passed']
+    t.loc[:300,'hc50_um']=99.
+    # Median still meets the goal, but many individual outputs lose joint success.
+    assert t.hc50_um.median()==101.
+    assert not trial._paired_gate(ctx,c,t,count=512,all_species_improvement=True,hc50_median_min_um=100.)['passed']
+
+
+def test_tradeoff_cli_selects_explicit_goal_mode_and_rejects_expansion(tmp_path,monkeypatch):
+    import sys
+    from analysis import stch_activity_objective_pilot as trial
+    calls=[]
+    monkeypatch.setattr(trial,'_measured_activity_trial',lambda output,stage,**kwargs:calls.append(kwargs) or {'status':'complete'})
+    monkeypatch.setattr(sys,'argv',['trial','--trial','measured_activity_tradeoff','--stage','prepare','--output-dir',str(tmp_path)])
+    trial.main();assert calls==[{'gentle_activity':True}]
+    monkeypatch.setattr(sys,'argv',['trial','--trial','measured_activity_tradeoff','--stage','full_10000'])
+    with pytest.raises(SystemExit):trial.main()
+
+
+def test_frozen_full_batch_cli_keeps_hashes_in_file_and_rejects_training(tmp_path, monkeypatch, capsys):
+    import sys
+    from analysis import stch_activity_objective_pilot as trial
+
+    calls = []
+
+    def evaluate(output, stage, *, seed):
+        calls.append((output, stage, seed))
+        return {"status": "complete", "n_scored": 10000, "vae_updates": 0,
+                "generation": {"proposal_artifacts": {"outputs.csv": "hash"}}}
+
+    monkeypatch.setattr(trial, "_activity_charge_full_batch", evaluate)
+    monkeypatch.setattr(sys, "argv", ["trial", "--trial", "activity_charge_full_batch",
+        "--stage", "all", "--output-dir", str(tmp_path), "--final-seed", "194297"])
+    trial.main()
+    assert calls == [(tmp_path, "all", 194297)]
+    result = json.loads(capsys.readouterr().out)
+    assert result["n_scored"] == 10000 and result["vae_updates"] == 0
+    assert "generation" not in result and "proposal_artifacts" not in result
+    monkeypatch.setattr(sys, "argv", ["trial", "--trial", "activity_charge_full_batch", "--stage", "train"])
+    with pytest.raises(SystemExit):
+        trial.main()
+    assert len(calls) == 1
+
+
+def test_integrated_activity_excludes_cross_target_heldout_families(tmp_path, monkeypatch):
+    from analysis import stch_activity_objective_pilot as trial
+    from stch_amp.generation import pipeline as generation
+
+    properties = tmp_path / "training/properties"
+    properties.mkdir(parents=True)
+    pd.DataFrame({"Sequence": ["ACDEFG", "KKLLAA", "RRWWVV", "PPGGTT", "AARRLL"],
+        "Split": ["train"] * 5, "Species": ["Staphylococcus aureus", "Staphylococcus aureus",
+        "Escherichia coli", "Pseudomonas aeruginosa", "Escherichia coli"],
+        "MIC_uM": [1., 5., 7., 8., 40.]}).to_csv(properties / "mic_split_manifest.csv", index=False)
+    pd.DataFrame({"Sequence": ["ACDEFG", "NQMNQM"], "Split": ["test", "train"]}).to_csv(
+        properties / "hc50_split_manifest.csv", index=False)
+    feedback = tmp_path / "feedback.csv"
+    feedback.write_text("sequence\nQQMMNN\n", encoding="utf-8")
+    monkeypatch.setattr(trial, "_generation_source", lambda context: (
+        {"candidate_selection": {}, "generation": {"diversity_identity_threshold": .8}},
+        {"cycle": 2, "feedback_candidates_csv": str(feedback)}))
+    monkeypatch.setattr(generation, "_select_final_harvest_centres", lambda *args, **kwargs:
+        pd.DataFrame({"sequence": ["ACDEFG", "QQMMNN"], "latent_origin_id": ["a", "b"]}))
+    reference = tmp_path / "reference"
+    trial._prepare_pipeline_references({"source_dir": tmp_path, "reference_dir": reference})
+    active = pd.read_csv(reference / "activity_centers.csv")
+    centers = pd.read_csv(reference / "control_centers.csv")
+    assert set(active.Sequence) == {"KKLLAA", "RRWWVV", "PPGGTT"}
+    assert set(active.eligible_species) == {"SA", "EC", "PA"}
+    assert centers.sequence.tolist() == ["QQMMNN"]
+    assert "ACDEFG" not in active.Sequence.tolist()
+
+
+@pytest.mark.parametrize("passed", [False, True])
+def test_integrated_activity_scores_this_runs_weights_and_promotes_only_after_gate(tmp_path, monkeypatch, passed):
+    from analysis import stch_activity_objective_pilot as trial
+
+    experiment = tmp_path / "experiment_90"
+    root = experiment / "training/measured_activity"
+    reference = root / "reference"
+    reference.mkdir(parents=True)
+    model_root = root / "models/activity"
+    model = model_root / "checkpoints/epoch_006"
+    model.mkdir(parents=True)
+    original = experiment / "iteration_weights"
+    original.mkdir()
+    for directory in (original, model):
+        for kind in ("encoder", "decoder"):
+            (directory / f"{kind}.keras").write_bytes(directory.name.encode())
+    feedback = experiment / "feedback.csv"
+    feedback.write_text("sequence\nKKLLAA\n", encoding="utf-8")
+    best = {"cycle": 2, "encoder": str(original / "encoder.keras"), "decoder": str(original / "decoder.keras"),
+            "feedback_candidates_csv": str(feedback)}
+    best_path = experiment / "generation/best_checkpoint.json"
+    trial._write_json(best_path, best)
+    original_best = best_path.read_bytes()
+    for name in ("pretrain_vae.json", "iterative_generation.json"):
+        trial._write_json(experiment / "intermediate/reproducibility/input_configs" / name, {})
+    for name in ("mic_split_manifest.csv", "hc50_split_manifest.csv"):
+        path = experiment / "training/properties" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("Sequence,Split\nKKLLAA,train\n", encoding="utf-8")
+    data = root / "fixed_data.csv"
+    data.write_text("sequence,Split\nKKLLAA,train\n", encoding="utf-8")
+    training_config = root / "configs/activity.json"
+    trial._write_json(training_config, {})
+    trial._write_json(root / "prepare.json", {"data": str(data), "data_sha256": trial._file_digest(data),
+        "configs": {"activity": str(training_config)}, "config_hashes": {"activity": trial._file_digest(training_config)},
+        "resampling_hashes": {}})
+    trial._write_json(model_root / "completed.json", {"artifacts": {str(p): trial._file_digest(p) for p in model.glob("*.keras")}})
+    assets = tmp_path / "external_assets.json"
+    trial._write_json(assets, {"fingerprint": "same"})
+    config = {"external_evaluation": {"reference_assets": str(assets), "reference_caches": {}}}
+    monkeypatch.setattr(trial, "load_config", lambda path: (config, tmp_path))
+    monkeypatch.setattr(trial, "_external_assets", lambda *args, **kwargs: {"fingerprint": "same"})
+    monkeypatch.setattr(trial, "_generation_source", lambda context: (
+        {"vae": {"latent_dim": 64, "local_fraction": .5, "local_scale": .35}}, best))
+    conda = tmp_path / "bin/conda"
+    conda.parent.mkdir()
+    conda.touch()
+    python = tmp_path / "envs/mic_hc50/bin/python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    monkeypatch.setenv("CONDA_EXE", str(conda))
+    monkeypatch.setattr(trial, "_external_command", lambda *args, **kwargs: pytest.fail("Completed model must not retrain"))
+    calls = []
+
+    def score(output, stage, *, seed, context):
+        calls.append(context)
+        assert context["source_dir"] == experiment
+        assert context["model_dir"] == model
+        assert context["reference_dir"] == reference
+        return {"status": "complete", "n_scored": 10000, "passed": passed, "vae_updates": 0}
+
+    monkeypatch.setattr(trial, "_activity_charge_full_batch", score)
+    result = trial._measured_activity_pipeline(experiment, "report", seed=194297)
+    assert result["promoted"] is passed and len(calls) == 1
+    assert best_path.read_bytes() == original_best
+    promoted = experiment / "generation/measured_activity_checkpoint.json"
+    assert promoted.exists() is passed
+    acceptance = trial._read_json(experiment / "analysis/measured_activity/acceptance.json")
+    assert acceptance["passed"] is passed and acceptance["candidate_checkpoint"]["encoder"] == str(model / "encoder.keras")
+
+
+@pytest.fixture
+def factorial_fixture(tmp_path, monkeypatch):
+    from analysis import stch_activity_objective_pilot as trial
+
+    experiment = tmp_path / "experiment_90"
+    reference = experiment / "training/measured_activity"
+    centers = reference / "reference"
+    centers.mkdir(parents=True)
+    records = []
+    for i, sequence in enumerate(["AAKK", "CCRR", "DDLL", "EEWW", "FFGG", "HHII"]):
+        records.append({"sequence": sequence, "Split": "train", "pool": "measured_active",
+                        "eligible_species": ["SA", "EC", "PA"][i % 3], "SimilarityGroup": i})
+    for i, sequence in enumerate(["KKLL", "MMNN", "PPQQ"]):
+        records.append({"sequence": sequence, "Split": "train", "pool": "ordinary_amp",
+                        "eligible_species": "", "SimilarityGroup": 10 + i})
+    records.append({"sequence": "RRSS", "Split": "validation", "pool": "measured_active",
+                    "eligible_species": "SA", "SimilarityGroup": 99})
+    data = reference / "fixed_data.csv"
+    pd.DataFrame(records).to_csv(data, index=False)
+    plan = reference / "activity_resampling.csv"
+    pd.DataFrame({"sequence": ["AAKK"] * 2000 + ["KKLL"] * 2000}).to_csv(plan, index=False)
+    pd.DataFrame({"sequence": ["AAKK"]}).to_csv(centers / "control_centers.csv", index=False)
+    pd.DataFrame({"Sequence": ["RRSS"], "is_heldout": [True]}).to_csv(centers / "measured_references.csv", index=False)
+    initial = experiment / "initial"
+    initial.mkdir()
+    for name in ("encoder.keras", "decoder.keras"):
+        (initial / name).write_bytes(b"original")
+    best = {"encoder": str(initial / "encoder.keras"), "decoder": str(initial / "decoder.keras")}
+    trial._write_json(experiment / "generation/best_checkpoint.json", best)
+    source = {"vae": {"latent_dim": 64, "local_fraction": .5, "local_scale": .35}, "constraints": {"max_length": 40}}
+    trial._write_json(experiment / "intermediate/reproducibility/input_configs/iterative_generation.json", source)
+    baseline = reference / "models/activity"
+    cfg = {"data": {"pretrain_csv": str(data), "fixed_split_path": str(data), "training_resampling_path": str(plan)},
+           "model": {"beta": .05}, "training": {"epochs": 6, "seed": 7733, "learning_rate": 3e-5,
+           "initial_encoder_path": best["encoder"], "initial_decoder_path": best["decoder"], "output_dir": str(baseline)}}
+    cfg_path = reference / "configs/activity.json"
+    trial._write_json(cfg_path, cfg)
+    trial._write_json(baseline / "completed.json", {"artifacts": {}})
+    trial._write_json(baseline / "vae_metadata.json", {"config_sha256": trial._file_digest(cfg_path)})
+    trial._write_json(reference / "prepare.json", {"data_sha256": trial._file_digest(data),
+        "config_hashes": {"activity": trial._file_digest(cfg_path)}, "resampling_hashes": {str(plan): trial._file_digest(plan)}})
+    monkeypatch.setattr(trial, "_external_assets", lambda context: {"fingerprint": "same"})
+    result = trial._activity_sampling_factorial(experiment, tmp_path / "trial", "prepare")
+    return {"trial": trial, "experiment": experiment, "cfg": cfg, "records": records, "result": result, "output": tmp_path / "trial"}
+
+
+def test_factorial_prepare_uses_only_active_training_and_preserves_all_other_settings(factorial_fixture):
+    trial = factorial_fixture["trial"]
+    experiment = factorial_fixture["experiment"]
+    cfg = factorial_fixture["cfg"]
+    records = factorial_fixture["records"]
+    result = factorial_fixture["result"]
+    actual = pd.read_csv(result["plan"])
+    assert len(actual) == 4000
+    assert set(actual.sequence) <= {row["sequence"] for row in records if row["pool"] == "measured_active" and row["Split"] == "train"}
+    assert "RRSS" not in set(actual.sequence)
+    updated = trial._read_json(Path(result["config"]))
+    updated["data"]["training_resampling_path"] = cfg["data"]["training_resampling_path"]
+    updated["training"]["output_dir"] = cfg["training"]["output_dir"]
+    assert updated == cfg
+    assert result["baseline_reused"] and result["new_training_jobs"] == 1
+    assert sum(result["species_draw_quotas"].values()) == 4000
+    assert trial._activity_sampling_factorial(experiment, factorial_fixture["output"], "prepare")["plan_sha256"] == result["plan_sha256"]
+
+
+def test_factorial_cli_dispatches_without_changing_main_route(tmp_path, monkeypatch):
+    import sys
+    from analysis import stch_activity_objective_pilot as trial
+
+    calls = []
+    monkeypatch.setattr(trial, "_activity_sampling_factorial", lambda *args: calls.append(args) or {"status": "ready"})
+    monkeypatch.setattr(trial, "_measured_activity_pipeline", lambda *args, **kwargs: pytest.fail("Factorial must not run the main route"))
+    monkeypatch.setattr(sys, "argv", ["trial", "--trial", "activity_sampling_factorial", "--stage", "prepare",
+        "--experiment-dir", str(tmp_path / "experiment_90"), "--output-dir", str(tmp_path / "trial")])
+    trial.main()
+    assert calls == [(tmp_path / "experiment_90", tmp_path / "trial", "prepare")]
+
+
+def test_factorial_complete_generation_retains_all_rows_and_rejects_changed_queue(factorial_fixture, monkeypatch):
+    from stch_amp import gen_iter
+
+    trial = factorial_fixture["trial"]
+    output = factorial_fixture["output"]
+    experiment = factorial_fixture["experiment"]
+    model_root = output / "models/high100"
+    model = model_root / "checkpoints/epoch_006"
+    model.mkdir(parents=True)
+    for kind in ("encoder", "decoder"):
+        (model / f"{kind}.keras").write_bytes(b"fixture weights")
+    trial._write_json(model_root / "completed.json", {"artifacts": {str(p): trial._file_digest(p) for p in model.glob("*.keras")}})
+
+    class Encoder:
+        def predict(self, tokens, **kwargs):
+            return np.zeros((len(tokens), 64)), np.zeros((len(tokens), 64)), np.zeros((len(tokens), 64))
+
+    monkeypatch.setattr(gen_iter, "_load_vae_models", lambda *args, **kwargs: (Encoder(), None))
+
+    def decode(context, queue_path, **kwargs):
+        with np.load(queue_path, allow_pickle=False) as q:
+            arrays = {name: q[name] for name in q.files}
+        alphabet = "ACDEFGHIKLMNPQRSTVWY"
+        sequences = ["ACDEFG" + alphabet[int(abs(value) * 100) % 20] for value in arrays["latents"][:, 0]]
+        return pd.DataFrame({"sample_id": arrays["sample_id"], "seed": arrays["seed"], "sequence": sequences,
+            "scored_sequence": sequences, "row_seed": arrays["row_seeds"]})
+
+    monkeypatch.setattr(trial, "_decode_queue", decode)
+    trial._activity_sampling_factorial(experiment, output, "generate")
+    cohorts = pd.read_csv(output / "cohorts.csv")
+    assert len(cohorts) == 6144
+    assert cohorts.groupby(["arm", "seed"]).size().eq(512).all()
+    assert cohorts.groupby("arm").sampling_scope.apply(lambda x: int(x.eq("global").sum())).to_dict() == {
+        "high50_mixed": 768, "high50_global": 1536, "high100_mixed": 768, "high100_global": 1536}
+    queue = output / "generation/high100_global/seed_5301_queue.npz"
+    with np.load(queue, allow_pickle=False) as q:
+        arrays = {name: q[name] for name in q.files}
+    arrays["latents"][0, 0] += 1
+    np.savez_compressed(queue, **arrays)
+    with pytest.raises(ValueError, match="latent queue changed"):
+        trial._activity_sampling_factorial(experiment, output, "score")
+
+
+def test_custom_frozen_checkpoint_cli_uses_explicit_weights_and_source(tmp_path, monkeypatch):
+    import sys
+    from analysis import stch_activity_objective_pilot as trial
+
+    calls = []
+    def evaluate(output, stage, *, seed, context):
+        calls.append((output, stage, seed, context))
+        return {"status": "ready", "vae_updates": 0}
+    monkeypatch.setattr(trial, "_activity_charge_full_batch", evaluate)
+    monkeypatch.setattr(sys, "argv", ["trial", "--trial", "activity_charge_full_batch", "--stage", "prepare",
+        "--experiment-dir", str(tmp_path / "experiment_90"), "--checkpoint-dir", str(tmp_path / "high100"),
+        "--output-dir", str(tmp_path / "full"), "--final-seed", "204297"])
+    trial.main()
+    output, stage, seed, context = calls[0]
+    assert output == tmp_path / "full" and stage == "prepare" and seed == 204297
+    assert context["model_dir"] == tmp_path / "high100"
+    assert context["source_dir"] == tmp_path / "experiment_90"
+    assert context["reference_dir"] == tmp_path / "experiment_90/training/measured_activity/reference"
+    monkeypatch.setattr(sys, "argv", ["trial", "--trial", "activity_charge_full_batch", "--checkpoint-dir", str(tmp_path / "high100")])
+    with pytest.raises(SystemExit):
+        trial.main()
+    assert len(calls) == 1
+
+
+def test_checkpoint_audit_preserves_duplicates_and_rejects_changed_pairing(tmp_path):
+    from analysis import stch_activity_objective_pilot as trial
+
+    arms = ("cycle32_current", "cycle28_rejected", "cycle35_rejected")
+    seeds = (6401, 6402, 6403)
+    for arm in arms:
+        for seed in seeds:
+            folder = tmp_path / "generation" / arm
+            folder.mkdir(parents=True, exist_ok=True)
+            ids = np.asarray([f"checkpoint:{seed}:{i}" for i in range(512)])
+            data = pd.DataFrame({"sample_id": ids, "seed": seed, "sequence": "ACDEFG",
+                                 "scored_sequence": "ACDEFG", "arm": arm})
+            csv = folder / f"seed_{seed}.csv"
+            queue = folder / f"seed_{seed}_queue.npz"
+            data.to_csv(csv, index=False)
+            np.savez_compressed(queue, sample_id=ids, row_seeds=np.arange(512), latents=np.zeros((512, 64)),
+                                center_ids=np.zeros(256), local_noise=np.zeros((256, 64)))
+            trial._write_json(folder / f"seed_{seed}_record.json", {"csv": trial._file_digest(csv), "queue": trial._file_digest(queue)})
+    result = trial._checkpoint_audit_cohorts(tmp_path, arms, seeds)
+    assert len(result) == 4608 and result.sequence.nunique() == 1
+    queue = tmp_path / "generation/cycle35_rejected/seed_6401_queue.npz"
+    with np.load(queue, allow_pickle=False) as saved:
+        arrays = {name: saved[name] for name in saved.files}
+    arrays["row_seeds"][0] = 999
+    np.savez_compressed(queue, **arrays)
+    record = queue.parent / "seed_6401_record.json"
+    trial._write_json(record, {"csv": trial._file_digest(queue.parent / "seed_6401.csv"), "queue": trial._file_digest(queue)})
+    with pytest.raises(ValueError, match="pairing differs"):
+        trial._checkpoint_audit_cohorts(tmp_path, arms, seeds)
+
+
+def test_checkpoint_audit_cli_prohibits_training_and_dispatches_separate_output(tmp_path, monkeypatch):
+    import sys
+    from analysis import stch_activity_objective_pilot as trial
+
+    calls = []
+    monkeypatch.setattr(trial, "_checkpoint_acceptance_audit", lambda *args: calls.append(args) or {"status": "ready", "training_run": False})
+    monkeypatch.setattr(sys, "argv", ["trial", "--trial", "checkpoint_acceptance_audit", "--stage", "prepare",
+        "--experiment-dir", str(tmp_path / "experiment_90"), "--output-dir", str(tmp_path / "audit")])
+    trial.main()
+    assert calls == [(tmp_path / "experiment_90", tmp_path / "audit", "prepare")]
+    monkeypatch.setattr(sys, "argv", ["trial", "--trial", "checkpoint_acceptance_audit", "--stage", "train"])
+    with pytest.raises(SystemExit):
+        trial.main()
+    assert len(calls) == 1
+
+
+def test_length_penalty_pilot_cli_is_separate_from_main_pipeline(tmp_path, monkeypatch):
+    import sys
+    from analysis import stch_activity_objective_pilot as trial
+
+    calls = []
+    monkeypatch.setattr(trial, "_feedback_length_penalty_pilot", lambda *args: calls.append(args) or {"status": "ready"})
+    monkeypatch.setattr(trial, "_measured_activity_pipeline", lambda *args, **kwargs: pytest.fail("Ablation must not modify the main route"))
+    monkeypatch.setattr(sys, "argv", ["trial", "--trial", "feedback_length_penalty", "--stage", "prepare",
+        "--experiment-dir", str(tmp_path / "experiment_90"), "--output-dir", str(tmp_path / "pilot")])
+    trial.main()
+    assert calls == [(tmp_path / "experiment_90", tmp_path / "pilot", "prepare")]
+
+
+def test_property_ablation_cli_changes_only_feedback_property_variant(tmp_path, monkeypatch):
+    import sys
+    from analysis import stch_activity_objective_pilot as trial
+    calls = []
+    def run(experiment, output, stage, **kwargs):
+        calls.append((experiment, output, stage, kwargs))
+        return {"status": "ready"}
+    monkeypatch.setattr(trial, "_feedback_length_penalty_pilot", run)
+    monkeypatch.setattr(sys, "argv", ["trial", "--trial", "feedback_property_ablation", "--stage", "prepare",
+        "--experiment-dir", str(tmp_path / "experiment_90"), "--output-dir", str(tmp_path / "ablation")])
+    trial.main()
+    assert calls == [(tmp_path / "experiment_90", tmp_path / "ablation", "prepare", {"property_ablation": True})]

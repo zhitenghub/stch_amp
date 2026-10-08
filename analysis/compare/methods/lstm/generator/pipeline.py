@@ -353,7 +353,15 @@ def run_lstm_pipeline(
     output_dir = output_dir.resolve()
     work_dir = output_dir / "work"
     if work_dir.exists() and any(work_dir.iterdir()):
-        raise FileExistsError(f"LSTM work directory is not empty: {work_dir}")
+        if not overwrite:
+            raise FileExistsError(f"LSTM work directory is not empty: {work_dir}")
+        retry_index = 1
+        while True:
+            retry_dir = output_dir / f"work_retry_{retry_index}"
+            if not retry_dir.exists():
+                work_dir = retry_dir
+                break
+            retry_index += 1
     work_dir.mkdir(parents=True, exist_ok=True)
 
     os.environ["CUDA_VISIBLE_DEVICES"] = ""

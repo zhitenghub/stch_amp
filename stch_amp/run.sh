@@ -9,6 +9,7 @@ VAE_CONFIG="${SCRIPT_DIR}/configs/pretrain_vae.json"
 PROPERTY_DATA_CONFIG="${SCRIPT_DIR}/configs/property_data.json"
 PROPERTY_CONFIG="${SCRIPT_DIR}/configs/property_model.json"
 GENERATION_CONFIG="${SCRIPT_DIR}/configs/iterative_generation_species_feedback_pilot.json"
+ACTIVITY_CONFIG="${SCRIPT_DIR}/configs/measured_activity.json"
 RAW_UNIREF="${PROJECT_DIR}/data/pretraining/uniref-cropped.csv"
 QMAP_DIR="${PROJECT_DIR}/data/property_predictor/qmap"
 PROPERTY_MIC="${PROJECT_DIR}/data/property_predictor/labels/mic.csv"
@@ -31,7 +32,8 @@ usage() {
     "" \
     "Prepares short-peptide, esAMPMIC, and HemoPI2 property data; trains the VAE and" \
     "MIC/HC50 models, then" \
-    "runs iterative Tchebycheff-guided generation. Without --experiment, the" \
+    "runs iterative Tchebycheff-guided generation, measured-activity fine-tuning," \
+    "and frozen 10000-output external evaluation. Without --experiment, the" \
     "next experiment_NN is selected."
 }
 
@@ -222,6 +224,7 @@ for required in \
   "${PROPERTY_DATA_CONFIG}" \
   "${PROPERTY_CONFIG}" \
   "${GENERATION_CONFIG}" \
+  "${ACTIVITY_CONFIG}" \
   "${ESAMPMIC_DIR}/data/EC_X_train_40.csv" \
   "${ESAMPMIC_DIR}/data/EC_X_val_40.csv" \
   "${ESAMPMIC_DIR}/data/EC_X_test_40.csv" \
@@ -251,7 +254,7 @@ expected = {
     "generation": {
         "target_selected": 2000,
         "historical_feedback_count": 1000,
-        "high_performance_feedback_count": 500,
+        "high_performance_feedback_count": 1000,
         "species_resolved_high_performance": True,
         "feedback_composition_limits": True,
         "min_feasible_before_selection": 10000,
@@ -286,7 +289,7 @@ print(
 )
 print(
     "Feedback policy verified: 2000 unique generated training peptides; "
-    "targets 500 current high performers + 500 current ranked + 1000 historical high performers. "
+    "targets 1000 current high performers + 1000 historical high performers. "
     "At 50000 proposals, fill current gaps from current ranking, historical gaps from historical ranking, "
     "then remaining history shortage from current ranking. UniRef iterative training count: 0.",
     flush=True,
@@ -384,6 +387,8 @@ if ((DRY_RUN == 0)); then
     stch_amp/configs/property_data.json
     stch_amp/configs/property_model.json
     "${GENERATION_CONFIG}"
+    "${ACTIVITY_CONFIG}"
+    analysis/stch_activity_objective_pilot.py
     data/pretraining/uniref-cropped.csv
     data/property_predictor/labels_esampmic/mic.csv
     data/property_predictor/labels/hc50.csv
@@ -410,8 +415,12 @@ if ((DRY_RUN == 0)); then
   cp "${PROPERTY_CONFIG}" "${config_snapshot_dir}/property_model.json"
   cp "${GENERATION_CONFIG}" \
     "${config_snapshot_dir}/iterative_generation.json"
+  cp "${ACTIVITY_CONFIG}" "${config_snapshot_dir}/measured_activity.json"
   cd "${REPOSITORY_DIR}"
 fi
+
+run_command python -m analysis.stch_activity_objective_pilot \
+  --trial measured_activity_pipeline --stage check --experiment-dir "${OUTPUT_ROOT}"
 
 run_command python -m stch_amp.train \
   --config "${VAE_CONFIG}"
@@ -422,8 +431,13 @@ run_command python -m stch_amp.train_properties \
 run_command python -m stch_amp.gen_iter \
   --config "${GENERATION_CONFIG}"
 
+run_command python -m analysis.stch_activity_objective_pilot \
+  --trial measured_activity_pipeline --stage all --experiment-dir "${OUTPUT_ROOT}" \
+  --final-seed 194297
+
 if ((DRY_RUN == 1)); then
   printf 'Dry run completed; no training command was executed.\n'
 else
   printf 'Full reproduction completed: %s\n' "${OUTPUT_ROOT}"
+  printf 'Performance acceptance: %s\n' "${OUTPUT_ROOT}/analysis/measured_activity/acceptance.json"
 fi

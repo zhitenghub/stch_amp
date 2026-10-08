@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import tensorflow as tf
@@ -234,23 +235,39 @@ class SequenceVAE(keras.Model):
         encoder: keras.Model,
         decoder: keras.Model,
         beta: float = 0.02,
+        residue_weight: float = 0.5,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.encoder = encoder
         self.decoder = decoder
         self.beta = float(beta)
+        self.residue_weight = float(residue_weight)
+        if not math.isfinite(self.beta) or self.beta < 0.:
+            raise ValueError("beta must be finite and non-negative.")
+        if not math.isfinite(self.residue_weight) or not 0. < self.residue_weight < 1.:
+            raise ValueError("residue_weight must lie strictly between zero and one.")
         self.total_loss_tracker = keras.metrics.Mean(name="loss")
         self.reconstruction_loss_tracker = keras.metrics.Mean(
             name="reconstruction_loss"
         )
         self.kl_loss_tracker = keras.metrics.Mean(name="kl_loss")
+        self.content_trackers = {
+            name: keras.metrics.Mean(name=name)
+            for name in ("residue_loss", "terminal_loss", "residue_accuracy", "terminal_accuracy")
+        }
 
-    def call(self, tokens: tf.Tensor, training: bool = False) -> tf.Tensor:
+    def call(self, tokens: tf.Tensor | dict[str, tf.Tensor], training: bool = False) -> tf.Tensor:
         """Build and evaluate reconstruction logits, including under distribution."""
 
+        conditions = tokens.get("conditions") if isinstance(tokens, dict) else None
+        tokens = tokens["tokens"] if isinstance(tokens, dict) else tokens
         z_mean, _, z = self.encoder(tokens, training=training)
-        return self.decoder(z if training else z_mean, training=training)
+        latent = z if training else z_mean
+        inputs = [latent, conditions] if len(self.decoder.inputs) == 2 else latent
+        if len(self.decoder.inputs) == 2 and conditions is None:
+            raise ValueError("Conditional VAE requires explicit conditions.")
+        return self.decoder(inputs, training=training)
 
     @property
     def metrics(self) -> list[keras.metrics.Metric]:
@@ -258,6 +275,7 @@ class SequenceVAE(keras.Model):
             self.total_loss_tracker,
             self.reconstruction_loss_tracker,
             self.kl_loss_tracker,
+            *self.content_trackers.values(),
         ]
 
     def _compute_losses(
@@ -266,10 +284,24 @@ class SequenceVAE(keras.Model):
         *,
         training: bool,
     ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor]:
+        conditions = data.get("conditions") if isinstance(data, dict) else None
+        data = data["tokens"] if isinstance(data, dict) else data
         z_mean, z_log_var, z = self.encoder(data, training=training)
         decoder_latent = z if training else z_mean
-        logits = self.decoder(decoder_latent, training=training)
-        reconstruction_loss = masked_sparse_ce(data, logits)
+        inputs = [decoder_latent, conditions] if len(self.decoder.inputs) == 2 else decoder_latent
+        if len(self.decoder.inputs) == 2 and conditions is None:
+            raise ValueError("Conditional VAE requires explicit conditions.")
+        logits = self.decoder(inputs, training=training)
+        residue_loss, terminal_loss, terminal_present, residue_accuracy, terminal_accuracy = reconstruction_terms(data, logits)
+        reconstruction_loss = tf.reduce_mean(tf.where(
+            terminal_present,
+            self.residue_weight * residue_loss + (1. - self.residue_weight) * terminal_loss,
+            residue_loss,
+        ))
+        self.content_trackers["residue_loss"].update_state(residue_loss)
+        self.content_trackers["terminal_loss"].update_state(terminal_loss, sample_weight=tf.cast(terminal_present, tf.float32))
+        self.content_trackers["residue_accuracy"].update_state(residue_accuracy)
+        self.content_trackers["terminal_accuracy"].update_state(terminal_accuracy, sample_weight=tf.cast(terminal_present, tf.float32))
         kl_loss = kl_divergence(z_mean, z_log_var)
         total_loss = reconstruction_loss + self.beta * kl_loss
         return total_loss, reconstruction_loss, kl_loss
@@ -282,7 +314,8 @@ class SequenceVAE(keras.Model):
                 data,
                 training=True,
             )
-            local_count = tf.cast(tf.shape(data)[0], tf.float32)
+            tokens = data["tokens"] if isinstance(data, dict) else data
+            local_count = tf.cast(tf.shape(tokens)[0], tf.float32)
             replica = tf.distribute.get_replica_context()
             global_count = (
                 replica.all_reduce("sum", local_count)
@@ -311,7 +344,8 @@ class SequenceVAE(keras.Model):
             data,
             training=False,
         )
-        count = tf.cast(tf.shape(data)[0], tf.float32)
+        tokens = data["tokens"] if isinstance(data, dict) else data
+        count = tf.cast(tf.shape(tokens)[0], tf.float32)
         self.total_loss_tracker.update_state(total_loss, sample_weight=count)
         self.reconstruction_loss_tracker.update_state(
             reconstruction_loss, sample_weight=count,
@@ -320,7 +354,24 @@ class SequenceVAE(keras.Model):
         return {metric.name: metric.result() for metric in self.metrics}
 
 
-def masked_sparse_ce(tokens: tf.Tensor, logits: tf.Tensor) -> tf.Tensor:
+def reconstruction_terms(tokens: tf.Tensor, logits: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
+    """Return separate per-sequence residue/terminal CE and token accuracies."""
+    residue_mask = tf.cast(tf.not_equal(tokens, PAD_TOKEN), tf.float32)
+    terminal_mask = 1. - residue_mask
+    per_token = keras.losses.sparse_categorical_crossentropy(tokens, logits, from_logits=True)
+    residue_count = tf.reduce_sum(residue_mask, axis=1)
+    terminal_count = tf.reduce_sum(terminal_mask, axis=1)
+    correct = tf.cast(tf.equal(tf.argmax(logits, axis=-1, output_type=tf.int32), tf.cast(tokens, tf.int32)), tf.float32)
+    return (
+        tf.math.divide_no_nan(tf.reduce_sum(per_token * residue_mask, axis=1), residue_count),
+        tf.math.divide_no_nan(tf.reduce_sum(per_token * terminal_mask, axis=1), terminal_count),
+        terminal_count > 0.,
+        tf.math.divide_no_nan(tf.reduce_sum(correct * residue_mask, axis=1), residue_count),
+        tf.math.divide_no_nan(tf.reduce_sum(correct * terminal_mask, axis=1), terminal_count),
+    )
+
+
+def masked_sparse_ce(tokens: tf.Tensor, logits: tf.Tensor, *, residue_weight: float = 0.5) -> tf.Tensor:
     """Balanced residue and terminal-region reconstruction loss.
 
     Padding positions teach the non-autoregressive Decoder where a peptide
@@ -328,26 +379,12 @@ def masked_sparse_ce(tokens: tf.Tensor, logits: tf.Tensor) -> tf.Tensor:
     short peptides do not make the terminal class dominate training.
     """
 
-    residue_mask = tf.cast(tf.not_equal(tokens, PAD_TOKEN), tf.float32)
-    terminal_mask = 1.0 - residue_mask
-    per_token = keras.losses.sparse_categorical_crossentropy(
-        tokens,
-        logits,
-        from_logits=True,
-    )
-    residue_count = tf.reduce_sum(residue_mask, axis=1)
-    terminal_count = tf.reduce_sum(terminal_mask, axis=1)
-    residue_loss = tf.reduce_sum(per_token * residue_mask, axis=1) / tf.maximum(
-        residue_count,
-        1.0,
-    )
-    terminal_loss = tf.reduce_sum(
-        per_token * terminal_mask,
-        axis=1,
-    ) / tf.maximum(terminal_count, 1.0)
+    if not math.isfinite(residue_weight) or not 0. < residue_weight < 1.:
+        raise ValueError("residue_weight must lie strictly between zero and one.")
+    residue_loss, terminal_loss, terminal_present, _, _ = reconstruction_terms(tokens, logits)
     per_sequence = tf.where(
-        terminal_count > 0.0,
-        0.5 * (residue_loss + terminal_loss),
+        terminal_present,
+        residue_weight * residue_loss + (1. - residue_weight) * terminal_loss,
         residue_loss,
     )
     return tf.math.divide_no_nan(
@@ -376,6 +413,8 @@ def build_sequence_vae(
     num_decoder_blocks: int = 2,
     beta: float = 0.02,
     dropout: float = 0.1,
+    residue_weight: float = 0.5,
+    condition_dim: int = 0,
 ) -> tuple[SequenceVAE, keras.Model, keras.Model]:
     """Build a compact Transformer encoder and non-autoregressive decoder."""
 
@@ -417,12 +456,22 @@ def build_sequence_vae(
         name="transformer_encoder",
     )
 
+    if condition_dim not in (0, 6):
+        raise ValueError("condition_dim must be 0 or 6 (SA/EC/PA flags and masks).")
     latent_inputs = keras.Input(shape=(latent_dim,), name="z_sampling")
+    decoder_inputs = latent_inputs
+    conditioned_latent = latent_inputs
+    if condition_dim:
+        condition_inputs = keras.Input(shape=(condition_dim,), name="activity_conditions")
+        shift = layers.Dense(latent_dim, use_bias=False, kernel_initializer="zeros",
+                             name="condition_shift")(condition_inputs)
+        conditioned_latent = layers.Add(name="conditioned_latent")([latent_inputs, shift])
+        decoder_inputs = [latent_inputs, condition_inputs]
     states = layers.Dense(
         max_length * model_dim,
         activation="gelu",
         name="decoder_seed",
-    )(latent_inputs)
+    )(conditioned_latent)
     states = layers.Reshape((max_length, model_dim), name="decoder_reshape")(
         states
     )
@@ -445,10 +494,24 @@ def build_sequence_vae(
         name="decoder_output_norm",
     )(states)
     decoder_outputs = layers.Dense(VOCAB_SIZE, name="token_logits")(states)
-    decoder = keras.Model(latent_inputs, decoder_outputs, name="transformer_decoder")
+    decoder = keras.Model(decoder_inputs, decoder_outputs, name="transformer_decoder")
 
-    vae = SequenceVAE(encoder, decoder, beta=beta, name="transformer_sequence_vae")
+    vae = SequenceVAE(encoder, decoder, beta=beta, residue_weight=residue_weight, name="transformer_sequence_vae")
     return vae, encoder, decoder
+
+
+def inherit_decoder_weights(target: keras.Model, source: keras.Model) -> None:
+    """Copy existing decoder layers; only a new zero-initialized shift may be absent."""
+    source_layers = {layer.name: layer for layer in source.layers}
+    for layer in target.layers:
+        if not layer.weights:
+            continue
+        original = source_layers.get(layer.name)
+        if original is None:
+            if layer.name != "condition_shift":
+                raise ValueError(f"Missing pretrained decoder layer: {layer.name}")
+            continue
+        layer.set_weights(original.get_weights())
 
 
 def load_encoder(path: str) -> keras.Model:
@@ -471,4 +534,5 @@ __all__ = [
     "load_decoder",
     "load_encoder",
     "masked_sparse_ce",
+    "reconstruction_terms",
 ]

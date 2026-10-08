@@ -98,8 +98,10 @@ def _prepare_candidates(
     count: int,
     ranking_column: str,
     maximum_length: int,
+    use_all_eligible: bool = False,
+    minimum_length: int = 1,
 ) -> Tuple[List[Dict[str, str]], Dict[str, object]]:
-    """Filter, deduplicate, and select one fixed-size comparison cohort."""
+    """Filter a cohort, retaining all eligible rows when explicitly configured."""
 
     if not path.is_file():
         raise FileNotFoundError(f"Candidate file does not exist: {path}")
@@ -123,6 +125,7 @@ def _prepare_candidates(
     seen_sequences: set[str] = set()
     excluded_invalid = 0
     excluded_length = 0
+    excluded_short = 0
     excluded_duplicate = 0
     for row in source_rows:
         sequence = str(row["sequence"]).strip().upper()
@@ -130,17 +133,23 @@ def _prepare_candidates(
             excluded_invalid += 1
         elif len(sequence) > maximum_length:
             excluded_length += 1
+        elif len(sequence) < minimum_length:
+            excluded_short += 1
         elif sequence in seen_sequences:
             excluded_duplicate += 1
         else:
             seen_sequences.add(sequence)
             eligible_rows.append({"method": method, "sequence": sequence})
-    if len(eligible_rows) < count:
+    if use_all_eligible and len(source_rows) != count:
+        raise ValueError(f"{method} has {len(source_rows)} input rows; expected {count}.")
+    if not eligible_rows:
+        raise ValueError(f"{method} has no eligible candidates.")
+    if not use_all_eligible and len(eligible_rows) < count:
         raise ValueError(
             f"{method} supplies {len(eligible_rows)} unique eligible candidates; "
             f"{count} are required."
         )
-    selected = eligible_rows[:count]
+    selected = eligible_rows if use_all_eligible else eligible_rows[:count]
     report = {
         "method": method,
         "input": str(path),
@@ -148,6 +157,7 @@ def _prepare_candidates(
         "eligible_unique": len(eligible_rows),
         "selected": len(selected),
         "excluded_over_40aa": excluded_length,
+        "excluded_below_minimum_length": excluded_short,
         "excluded_invalid": excluded_invalid,
         "excluded_duplicate": excluded_duplicate,
         "unused_eligible": len(eligible_rows) - len(selected),
@@ -198,6 +208,8 @@ def load_comparison_cohorts(
             count=count,
             ranking_column=ranking_column,
             maximum_length=maximum_length,
+            use_all_eligible=bool(config.get("use_all_eligible", False)),
+            minimum_length=int(config.get("minimum_length", 1)),
         )
         eligible.extend(selected)
         report["input"] = str(path.relative_to(root))
@@ -323,7 +335,7 @@ def _run_esampmic_stage(arguments: Sequence[str], *, root: Path) -> None:
     environment = os.environ.copy()
     if arguments[0] == "predict":
         environment.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
-    subprocess.run(command, cwd=root, check=True, env=environment)
+    subprocess.run(command, cwd=root.parent, check=True, env=environment)
 
 
 def _read_mic_rows(path: Path) -> Dict[str, Dict[str, str]]:
@@ -454,6 +466,7 @@ def _score_missing_sequences(
             sequences,
             hemopi2_root=hemopi2_root,
             python_executable=Path(sys.executable),
+            preserve_work_files=bool(config.get("preserve_work_files", False)),
         )
         predictions: Dict[str, Dict[str, str]] = {}
         for sequence in sequences:
@@ -467,11 +480,14 @@ def _score_missing_sequences(
             }
         return predictions, validation_report
     finally:
-        for path in (sequence_path, embedding_path, mic_path):
-            if path.is_file():
-                path.unlink()
-        if work_dir.is_dir():
-            work_dir.rmdir()
+        if bool(config.get("preserve_work_files", False)):
+            print(f"Preserved external scoring work directory: {work_dir}")
+        else:
+            for path in (sequence_path, embedding_path, mic_path):
+                if path.is_file():
+                    path.unlink()
+            if work_dir.is_dir():
+                work_dir.rmdir()
 
 
 def _package_versions() -> Dict[str, str]:

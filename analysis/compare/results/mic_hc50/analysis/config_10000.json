@@ -1,0 +1,67 @@
+{
+  "default_experiment": "experiment_05",
+  "comparison_count": 10000,
+  "maximum_length": 40,
+  "batch_size": 64,
+  "our_method": {
+    "method": "OurMethod",
+    "path_template": "<redacted-local-path>",
+    "ranking_column": ""
+  },
+  "baselines": [
+    {
+      "method": "Random",
+      "path": "<redacted-local-path>",
+      "show_in_figures": true
+    },
+    {
+      "method": "LSTM",
+      "path": "<redacted-local-path>",
+      "show_in_figures": true
+    },
+    {
+      "method": "PepGAN",
+      "path": "<redacted-local-path>",
+      "show_in_figures": true
+    },
+    {
+      "method": "HydrAMP",
+      "path": "<redacted-local-path>",
+      "show_in_figures": true
+    },
+    {
+      "method": "PepCVAE",
+      "path": "<redacted-local-path>",
+      "show_in_figures": true
+    },
+    {
+      "method": "BasicCVAE",
+      "path": "<redacted-local-path>",
+      "show_in_figures": true
+    },
+    {
+      "method": "MOFormer",
+      "path": "<redacted-local-path>",
+      "show_in_figures": true
+    },
+    {
+      "method": "PepZOO",
+      "path": "<redacted-local-path>",
+      "show_in_figures": true
+    }
+  ],
+  "assets": {
+    "esampmic_root": "<redacted-local-path>",
+    "hemopi2_root": "<redacted-local-path>",
+    "prott5_root": "<redacted-local-path>",
+    "prott5_revision": "94a6abc029ae13029317b140b7424e012bf8dfbf"
+  },
+  "validation": {
+    "minimum_embedding_cosine": 0.999,
+    "maximum_embedding_mean_absolute_error": 0.02
+  },
+  "cache_path": "<redacted-local-path>",
+  "output_root": "<redacted-local-path>",
+  "use_all_eligible": true,
+  "minimum_length": 3
+}

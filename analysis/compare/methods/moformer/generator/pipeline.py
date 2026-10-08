@@ -1,4 +1,4 @@
-"""Reproduce MOFormer and build a native Pareto-ranked comparison set.
+"""Reproduce MOFormer and select random or native Pareto-ranked candidates.
 
 The released MOFormer repository contains property checkpoints but omits their
 inference class.  The adapter reconstructs the checkpoint-compatible ESM-2 +
@@ -16,6 +16,7 @@ import json
 import math
 import os
 import platform
+import random
 import subprocess
 import sys
 from bisect import bisect_right
@@ -613,7 +614,7 @@ def generate_moformer(
                 raise FileExistsError(
                     f"MOFormer raw output already exists: {output_path}"
                 )
-            output_path.unlink()
+            output_path.write_text("", encoding="utf-8")
         command = (
             sys.executable,
             str(source_root / "inference.py"),
@@ -954,14 +955,35 @@ def select_moformer(
     revision: str,
     resume: bool,
     overwrite: bool,
+    selection_mode: str = "pareto",
+    selection_seed: int = 42,
 ) -> dict[str, object]:
-    """Validate native predictors, score raw candidates, and select 2D fronts."""
+    """Select filtered candidates by random sampling or validated native fronts."""
+
+    if selection_mode not in {"random", "pareto"}:
+        raise ValueError(f"Unknown MOFormer selection mode: {selection_mode!r}")
+    if comparison_count < 1:
+        raise ValueError("MOFormer comparison_count must be positive.")
 
     candidate_path = output_dir / "candidate_pool.csv"
     final_path = output_dir / "final_sequences.csv"
     metadata_path = output_dir / "metadata.json"
     if resume and final_path.is_file() and metadata_path.is_file():
-        return {"status": "resumed", "final_count": _line_count(final_path) - 1}
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        final_count = _line_count(final_path) - 1
+        if (
+            final_count != comparison_count
+            or metadata.get("selection_mode", "pareto") != selection_mode
+            or (
+                selection_mode == "random"
+                and metadata.get("selection_seed") != selection_seed
+            )
+        ):
+            raise ValueError(
+                "Existing MOFormer selection does not match the requested count, "
+                "mode, or random seed. Use --overwrite."
+            )
+        return {"status": "resumed", "final_count": final_count}
     existing = [path for path in (candidate_path, final_path, metadata_path) if path.exists()]
     if existing and not overwrite:
         raise FileExistsError(
@@ -983,8 +1005,44 @@ def select_moformer(
     if len(rows) < comparison_count:
         raise ValueError(
             f"MOFormer yielded only {len(rows)} unique canonical sequences no "
-            f"longer than {maximum_length} aa; {comparison_count} are required."
+            f"longer than {maximum_length} aa; {comparison_count} are required. "
+            f"Candidate filter: {candidate_filter}"
         )
+    if selection_mode == "random":
+        selected_rows = random.Random(selection_seed).sample(rows, comparison_count)
+        _write_csv(
+            final_path,
+            ({"sequence": row["sequence"]} for row in selected_rows),
+            ("sequence",),
+            overwrite=overwrite,
+        )
+        metadata = {
+            "method": "MOFormer",
+            "source_mode": "method_reproduction_from_released_training_data",
+            "source_revision": revision,
+            "source_root": str(source_root),
+            "native_final_definition": (
+                "Uniform random sampling without replacement from globally unique "
+                f"canonical generated sequences of {minimum_length}-{maximum_length} aa."
+            ),
+            "selection_mode": selection_mode,
+            "selection_seed": selection_seed,
+            "candidate_filter": candidate_filter,
+            "candidate_count": len(rows),
+            "final_count": comparison_count,
+            "native_scoring_applied_during_selection": False,
+            "common_evaluation_applied_during_selection": False,
+            "software": {"python": platform.python_version()},
+        }
+        write_json(metadata_path, metadata, overwrite=overwrite)
+        return {
+            "status": "completed",
+            "selection_mode": selection_mode,
+            "selection_seed": selection_seed,
+            "candidate_count": len(rows),
+            "final_count": comparison_count,
+            "candidate_filter": candidate_filter,
+        }
     base_model_id = str(native_config.get("base_model_id", "")).strip()
     if not base_model_id:
         raise ValueError("MOFormer native_scoring.base_model_id must not be empty.")
@@ -1080,6 +1138,7 @@ def select_moformer(
         metadata_path,
         {
             "method": "MOFormer",
+            "selection_mode": selection_mode,
             "source_mode": "method_reproduction_from_released_training_data",
             "source_revision": revision,
             "source_root": str(source_root),
@@ -1206,6 +1265,8 @@ def run_moformer(
             revision=expected_revision,
             resume=resume,
             overwrite=overwrite,
+            selection_mode=str(moformer.get("selection_mode", "pareto")),
+            selection_seed=int(moformer.get("selection_seed", 42)),
         )
     return result
 

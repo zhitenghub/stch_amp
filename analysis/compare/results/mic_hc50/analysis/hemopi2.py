@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import argparse
 import os
 import subprocess
 from pathlib import Path
@@ -15,6 +16,8 @@ def predict_hc50(
     *,
     hemopi2_root: Path,
     python_executable: Path,
+    preserve_work_files: bool = False,
+    working_directory: Path | None = None,
 ) -> Dict[str, float]:
     """Predict HC50 in micromolar and verify exact sequence/order preservation."""
 
@@ -27,7 +30,8 @@ def predict_hc50(
             f"HemoPI2 regression script or model is missing from {hemopi2_root}."
         )
 
-    work_dir = Path(mkdtemp(prefix="mic_hc50_hemopi2_"))
+    work_dir = Path(mkdtemp(prefix="mic_hc50_hemopi2_")) if working_directory is None else working_directory
+    work_dir.mkdir(parents=True, exist_ok=True)
     generated_paths = [
         work_dir / "input.fasta",
         work_dir / "out_len",
@@ -61,6 +65,8 @@ def predict_hc50(
         environment["PATH"] = (
             f"{python_executable.parent}{os.pathsep}{environment.get('PATH', '')}"
         )
+        if preserve_work_files:
+            environment["HEMOPI2_KEEP_WORK"] = "1"
         completed = subprocess.run(
             command,
             cwd=hemopi2_root,
@@ -80,11 +86,14 @@ def predict_hc50(
         with output_path.open("r", encoding="utf-8", newline="") as handle:
             rows = list(csv.DictReader(handle))
     finally:
-        for generated_path in generated_paths:
-            if generated_path.is_file():
-                generated_path.unlink()
-        if work_dir.is_dir():
-            work_dir.rmdir()
+        if preserve_work_files:
+            print(f"Preserved HemoPI2 working directory: {work_dir}")
+        else:
+            for generated_path in generated_paths:
+                if generated_path.is_file():
+                    generated_path.unlink()
+            if work_dir.is_dir():
+                work_dir.rmdir()
 
     if len(rows) != len(sequences):
         raise RuntimeError(
@@ -103,3 +112,27 @@ def predict_hc50(
 
 
 __all__ = ["predict_hc50"]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--work-dir", type=Path, required=True)
+    args = parser.parse_args()
+    with args.input.open(encoding="utf-8", newline="") as handle:
+        sequences = [row["sequence"] for row in csv.DictReader(handle)]
+    import sys
+    predictions = predict_hc50(
+        sequences, hemopi2_root=args.root, python_executable=Path(sys.executable),
+        preserve_work_files=True, working_directory=args.work_dir,
+    )
+    with args.output.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["sequence", "hc50_um"])
+        writer.writeheader()
+        writer.writerows({"sequence": sequence, "hc50_um": predictions[sequence]} for sequence in sequences)
+
+
+if __name__ == "__main__":
+    main()

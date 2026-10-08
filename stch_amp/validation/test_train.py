@@ -70,6 +70,18 @@ def test_stopping_restores_small_improvements_when_epoch_budget_ends():
     assert model.get_weights()[0].item() == 3
 
 
+def test_residue_checkpoint_metric_selects_content_instead_of_total_loss():
+    from tensorflow import keras
+    model=keras.Sequential([keras.Input((1,)),keras.layers.Dense(1,use_bias=False)])
+    callbacks=pretraining_stopping_callbacks(minimum_epochs=3,epochs=3,patience=3,min_delta=0.,monitor='val_residue_loss')
+    for callback in callbacks: callback.set_model(model);callback.on_train_begin()
+    for epoch,(total,content) in enumerate([(1.,2.),(.8,1.5),(.6,1.8)]):
+        model.set_weights([np.array([[epoch]],np.float32)])
+        for callback in callbacks:callback.on_epoch_end(epoch,{'val_loss':total,'val_residue_loss':content})
+    for callback in callbacks:callback.on_train_end()
+    assert model.get_weights()[0].item()==1
+
+
 @pytest.mark.parametrize("minimum,epochs,patience,delta", [
     (-1, 20, 8, 0.001), (21, 20, 8, 0.001), (0, 0, 8, 0.001),
     (0, 20, -1, 0.001), (0, 20, 8, float("nan")),

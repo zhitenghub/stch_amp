@@ -43,6 +43,11 @@ wandb/
 # Generated model files
 *.keras
 *.ckpt
+*.ckpt.*
+*.h5
+*.hdf5
+*.onnx
+*.safetensors
 *.pt
 *.pth
 *.pkl
@@ -95,7 +100,11 @@ compare/mic_hc50/cache/
 # Analysis: retain scripts and configuration, exclude generated figures and caches
 /analysis/compare/assets/
 /analysis/compare/runs/
-/analysis/compare/methods/*/work/
+/analysis/compare/methods/*/work*/
+# Comparison cohorts and metadata are retained; training workspaces stay local.
+/analysis/compare/outputs_*/*/work*/
+/analysis/compare/outputs_*/*_smoke/
+/analysis/compare/outputs_*/*_retry_check/
 /analysis/**/output/
 /analysis/**/figures/
 /analysis/**/cache/

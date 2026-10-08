@@ -33,6 +33,11 @@ def _parser() -> argparse.ArgumentParser:
         default="all",
     )
     parser.add_argument("--skip-hmamp", action="store_true")
+    parser.add_argument(
+        "--skip-softprompt",
+        action="store_true",
+        help="Skip the SoftPrompt-MCLAMP pipeline while still allowing HMAMP to run.",
+    )
     parser.add_argument("--skip-download", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(
@@ -61,6 +66,7 @@ def run_phase3(
     stage: str,
     hmamp_stage: str,
     skip_hmamp: bool,
+    skip_softprompt: bool,
     skip_download: bool,
     overwrite: bool,
     evaluate: bool,
@@ -86,83 +92,86 @@ def run_phase3(
         phase3.get("softprompt_mclamp"),
         "phase3.softprompt_mclamp",
     )
-    generator_dir = (
-        Path(__file__).parent / "methods" / "softprompt_mclamp" / "generator"
-    )
-    base_dir = _configured_path(project_root, soft, "base_model_dir")
-    esm_dir = _configured_path(project_root, soft, "esm_model_dir")
-    if not skip_download:
-        _run(
-            (
-                "conda",
-                "run",
-                "--no-capture-output",
-                "-n",
-                environment,
-                "python",
-                str(generator_dir / "download_assets.py"),
-                "--base-model-id",
-                str(soft.get("base_model_id")),
-                "--base-model-dir",
-                str(base_dir),
-                "--esm-model-id",
-                str(soft.get("esm_model_id")),
-                "--esm-model-dir",
-                str(esm_dir),
-            )
+    result: dict[str, object] = {}
+    if not skip_softprompt:
+        generator_dir = (
+            Path(__file__).parent / "methods" / "softprompt_mclamp" / "generator"
         )
-    command = [
-        "conda",
-        "run",
-        "--no-capture-output",
-        "-n",
-        environment,
-        "python",
-        str(generator_dir / "generate.py"),
-        "--base-model-dir",
-        str(base_dir),
-        "--adapter-dir",
-        str(_configured_path(project_root, soft, "adapter_dir")),
-        "--esm-model-dir",
-        str(esm_dir),
-        "--classifier-path",
-        str(_configured_path(project_root, soft, "classifier_path")),
-        "--output-dir",
-        str(_configured_path(project_root, soft, "output_dir")),
-        "--stage",
-        stage,
-        "--raw-count",
-        str(int(soft.get("raw_count", 30000))),
-        "--final-count",
-        str(comparison_candidate_count),
-        "--native-reported-count",
-        str(int(soft.get("native_reported_count", 9))),
-        "--generation-batch-size",
-        str(int(soft.get("generation_batch_size", 50))),
-        "--scoring-batch-size",
-        str(int(soft.get("scoring_batch_size", 16))),
-        "--seed",
-        str(int(soft.get("seed", 42))),
-        "--generation-max-length",
-        str(int(soft.get("generation_max_length", 8))),
-        "--top-k",
-        str(int(soft.get("top_k", 500))),
-        "--repetition-penalty",
-        str(float(soft.get("repetition_penalty", 1.2))),
-        "--min-peptide-length",
-        str(int(soft.get("min_peptide_length", 10))),
-        "--max-peptide-length",
-        str(int(soft.get("max_peptide_length", 30))),
-        "--embedding-length",
-        str(int(soft.get("embedding_length", 30))),
-        "--device",
-        str(soft.get("device", "cpu")),
-    ]
-    if overwrite:
-        command.append("--overwrite")
-    _run(command)
-
-    result: dict[str, object] = {"softprompt_mclamp": "completed"}
+        base_dir = _configured_path(project_root, soft, "base_model_dir")
+        esm_dir = _configured_path(project_root, soft, "esm_model_dir")
+        if not skip_download:
+            _run(
+                (
+                    "conda",
+                    "run",
+                    "--no-capture-output",
+                    "-n",
+                    environment,
+                    "python",
+                    str(generator_dir / "download_assets.py"),
+                    "--base-model-id",
+                    str(soft.get("base_model_id")),
+                    "--base-model-dir",
+                    str(base_dir),
+                    "--esm-model-id",
+                    str(soft.get("esm_model_id")),
+                    "--esm-model-dir",
+                    str(esm_dir),
+                )
+            )
+        command = [
+            "conda",
+            "run",
+            "--no-capture-output",
+            "-n",
+            environment,
+            "python",
+            str(generator_dir / "generate.py"),
+            "--base-model-dir",
+            str(base_dir),
+            "--adapter-dir",
+            str(_configured_path(project_root, soft, "adapter_dir")),
+            "--esm-model-dir",
+            str(esm_dir),
+            "--classifier-path",
+            str(_configured_path(project_root, soft, "classifier_path")),
+            "--output-dir",
+            str(_configured_path(project_root, soft, "output_dir")),
+            "--stage",
+            stage,
+            "--raw-count",
+            str(int(soft.get("raw_count", 30000))),
+            "--final-count",
+            str(comparison_candidate_count),
+            "--native-reported-count",
+            str(int(soft.get("native_reported_count", 9))),
+            "--generation-batch-size",
+            str(int(soft.get("generation_batch_size", 50))),
+            "--scoring-batch-size",
+            str(int(soft.get("scoring_batch_size", 16))),
+            "--seed",
+            str(int(soft.get("seed", 42))),
+            "--generation-max-length",
+            str(int(soft.get("generation_max_length", 8))),
+            "--top-k",
+            str(int(soft.get("top_k", 500))),
+            "--repetition-penalty",
+            str(float(soft.get("repetition_penalty", 1.2))),
+            "--min-peptide-length",
+            str(int(soft.get("min_peptide_length", 10))),
+            "--max-peptide-length",
+            str(int(soft.get("max_peptide_length", 30))),
+            "--embedding-length",
+            str(int(soft.get("embedding_length", 30))),
+            "--device",
+            str(soft.get("device", "cpu")),
+        ]
+        if overwrite:
+            command.append("--overwrite")
+        _run(command)
+        result["softprompt_mclamp"] = "completed"
+    else:
+        result["softprompt_mclamp"] = "skipped"
     if not skip_hmamp:
         hmamp = require_mapping(phase3.get("hmamp"), "phase3.hmamp")
         hmamp_environment = str(hmamp.get("environment", "AMPGen")).strip()
@@ -200,6 +209,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         stage=args.stage,
         hmamp_stage=args.hmamp_stage,
         skip_hmamp=bool(args.skip_hmamp),
+        skip_softprompt=bool(args.skip_softprompt),
         skip_download=bool(args.skip_download),
         overwrite=bool(args.overwrite),
         evaluate=bool(args.evaluate),

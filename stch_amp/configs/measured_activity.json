@@ -1,0 +1,26 @@
+{
+  "project_root": "../..",
+  "external_evaluation": {
+    "esampmic_model_dir": "external/esampmic/model_max_40",
+    "prott5_weights_path": "external/esampmic/prot_t5_xl_half_uniref50_enc/pytorch_model.bin",
+    "prott5_tokenizer_path": "external/esampmic/prot_t5_xl_half_uniref50_enc/spiece.model",
+    "hemopi2_model_path": "external/hemopi2/upstream/Model/HemoPI2_reg.sav",
+    "query_batch_size": 512,
+    "reference_assets": "outputs/stch_measured_activity_assets/external_assets.json",
+    "reference_caches": {
+      "external_mic_cache.csv": "outputs/stch_measured_activity_assets/external_mic_cache.csv",
+      "external_hc50_cache.csv": "outputs/stch_measured_activity_assets/external_hc50_cache.csv"
+    }
+  },
+  "experiment": {
+    "activity_fraction": 1.0,
+    "source_config": "outputs/experiment_05/intermediate/reproducibility/input_configs/iterative_generation.json",
+    "best_checkpoint": "outputs/experiment_05/generation/best_checkpoint.json",
+    "bootstrap_iterations": 10000
+  },
+  "acceptance": {
+    "sa_pa_median_ratio_max": 0.9,
+    "ec_median_ratio_max": 1.05,
+    "hc50_median_ratio_min": 0.95
+  }
+}

@@ -29,15 +29,8 @@
   "model": {
     "max_length": 40,
     "pretrained_encoder_path": null,
-    "mic_initial_model_paths": {
-      "29": "${AMP_OUTPUT_ROOT}/training/properties/qmap_pretraining/mic_model_seed_29.keras",
-      "47": "${AMP_OUTPUT_ROOT}/training/properties/qmap_pretraining/mic_model_seed_47.keras",
-      "71": "${AMP_OUTPUT_ROOT}/training/properties/qmap_pretraining/mic_model_seed_71.keras"
-    },
-    "mic_pretraining": {
-      "mic_csv": "data/property_predictor/labels/mic.csv",
-      "split_manifest": "data/property_predictor/splits/qmap_split_0.csv"
-    },
+    "mic_initial_model_paths": {},
+    "mic_pretraining": null,
     "mic": {
       "model_dim": 64,
       "num_heads": 4,

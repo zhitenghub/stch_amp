@@ -5,6 +5,77 @@ import pytest
 from stch_amp.vae.seq_vae import build_sequence_vae, masked_sparse_ce
 
 
+def test_conditional_decoder_inherits_weights_and_preserves_zero_shift(tmp_path):
+    import numpy as np
+    import tensorflow as tf
+    from stch_amp.vae.seq_vae import inherit_decoder_weights, load_decoder
+    options = dict(max_length=6, latent_dim=3, model_dim=8, num_heads=2,
+                   feed_forward_dim=12, num_encoder_blocks=1, num_decoder_blocks=1, dropout=0.)
+    _, _, original = build_sequence_vae(**options)
+    _, _, conditional = build_sequence_vae(**options, condition_dim=6)
+    inherit_decoder_weights(conditional, original)
+    z = tf.constant([[.1, .2, -.3]], tf.float32)
+    for c in (tf.zeros((1, 6)), tf.ones((1, 6))):
+        np.testing.assert_allclose(conditional([z, c]).numpy(), original(z).numpy(), atol=1e-6)
+    path = tmp_path / "conditional.keras"
+    conditional.save(path)
+    restored = load_decoder(str(path))
+    with tf.GradientTape() as tape:
+        tape.watch(z)
+        loss = tf.reduce_sum(tf.square(restored([z, tf.ones((1, 6))])))
+    gradient = tape.gradient(loss, z)
+    assert gradient is not None and bool(tf.reduce_all(tf.math.is_finite(gradient)))
+    np.testing.assert_allclose(restored([z, tf.ones((1, 6))]).numpy(), original(z).numpy(), atol=1e-6)
+
+
+def test_conditional_training_updates_condition_branch_and_requires_conditions():
+    import numpy as np
+    import tensorflow as tf
+    vae, _, decoder = build_sequence_vae(max_length=4, latent_dim=2, model_dim=8, num_heads=2,
+        feed_forward_dim=12, num_encoder_blocks=1, num_decoder_blocks=1, dropout=0., condition_dim=6)
+    vae.compile(optimizer=tf.keras.optimizers.Adam(.001))
+    tokens = tf.constant([[1, 2, 0, 0], [3, 4, 5, 0]], tf.int32)
+    before = decoder.get_layer("condition_shift").get_weights()[0].copy()
+    metrics = vae.train_step({"tokens": tokens, "conditions": tf.constant([[1., 0., 0., 1., 0., 0.], [0., 1., 0., 0., 1., 0.]])})
+    assert all(bool(tf.math.is_finite(v)) for v in metrics.values())
+    assert not np.array_equal(before, decoder.get_layer("condition_shift").get_weights()[0])
+    with pytest.raises(ValueError, match="requires explicit conditions"):
+        vae(tokens)
+
+
+def test_conditional_sampling_rejects_unknown_positive_labels():
+    import numpy as np
+    from stch_amp.vae.decoder_utils import sample_decoder
+    _, _, decoder = build_sequence_vae(max_length=4, latent_dim=2, model_dim=8, num_heads=2,
+        feed_forward_dim=12, num_encoder_blocks=1, num_decoder_blocks=1, dropout=0., condition_dim=6)
+    with pytest.raises(ValueError, match="requires explicit"):
+        sample_decoder(decoder, np.zeros((1, 2)))
+    with pytest.raises(ValueError, match="flags and observation masks"):
+        sample_decoder(decoder, np.zeros((1, 2)), conditions=np.asarray([[1, 0, 0, 0, 0, 0]]))
+
+
+def test_residue_priority_does_not_hide_wrong_amino_acids_behind_correct_terminal():
+    import tensorflow as tf
+    from stch_amp.vae.seq_vae import reconstruction_terms
+    tokens = tf.constant([[1, 2, 0, 0], [1, 2, 3, 4]], tf.int32)
+    predicted = tf.constant([[5, 5, 0, 0], [5, 5, 5, 5]], tf.int32)
+    logits = 10. * tf.one_hot(predicted, 21)
+    residue, terminal, has_terminal, accuracy, terminal_accuracy = reconstruction_terms(tokens, logits)
+    assert float(tf.reduce_mean(residue)) > 9.
+    assert float(terminal[0]) < .01 and bool(has_terminal[0]) and not bool(has_terminal[1])
+    assert float(tf.reduce_sum(accuracy)) == 0. and float(terminal_accuracy[0]) == 1.
+    assert float(masked_sparse_ce(tokens, logits, residue_weight=.9)) > float(masked_sparse_ce(tokens, logits))
+
+
+def test_vae_validation_exposes_content_and_terminal_metrics():
+    import tensorflow as tf
+    vae,_,_ = build_sequence_vae(max_length=4,latent_dim=2,model_dim=8,num_heads=2,
+        feed_forward_dim=12,num_encoder_blocks=1,num_decoder_blocks=1,dropout=0.,residue_weight=.9,beta=.001)
+    result = vae.test_step(tf.constant([[1,2,0,0],[3,4,5,6]],tf.int32))
+    assert {'residue_loss','terminal_loss','residue_accuracy','terminal_accuracy','kl_loss'} <= set(result)
+    assert all(bool(tf.math.is_finite(value)) for value in result.values())
+
+
 def test_validation_loss_uses_deterministic_latent_mean():
     tf = pytest.importorskip("tensorflow")
     vae, _, _ = build_sequence_vae(

@@ -17,12 +17,15 @@ from stch_amp.generation.candidate_quality import (
 from stch_amp.vae.seq_vae import build_sequence_vae
 from stch_amp.vae.tchebycheff import TchebycheffConfig
 from stch_amp.vae.vae_update import (
+    EmpiricalActivityReplay,
     VAEUpdateConfig,
     VAEUpdateTrainer,
     _normalized_edit_distance,
     _prepare_candidate_pool,
     _sample_candidate_pool,
     _training_source_counts,
+    load_empirical_activity_replay,
+    sample_empirical_activity_sequences,
     sample_replay_sequences,
     sequence_set_metrics,
     update_vae,
@@ -39,6 +42,96 @@ def _reference_edit_distance(left: str, right: str) -> float:
                                previous[column - 1] + (residue != other)))
         previous = current
     return previous[-1] / max(len(left), len(right), 1)
+
+
+def test_empirical_activity_replay_uses_training_rows_and_isolates_similarity_groups(tmp_path):
+    manifest = tmp_path / "mic_split_manifest.csv"
+    sequences = ("ACDEFG", "HIKLMN", "PQRSTV", "WYACDE", "FGHIKL", "MNPQRS")
+    species = (
+        "Escherichia coli",
+        "Pseudomonas aeruginosa",
+        "Staphylococcus aureus",
+    )
+    with manifest.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=("Sequence", "Species", "MIC_uM", "Split"),
+        )
+        writer.writeheader()
+        for species_name in species:
+            for sequence in sequences:
+                writer.writerow({
+                    "Sequence": sequence,
+                    "Species": species_name,
+                    "MIC_uM": 5,
+                    "Split": "train",
+                })
+        writer.writerow({
+            "Sequence": sequences[0],
+            "Species": species[0],
+            "MIC_uM": 5,
+            "Split": "test",
+        })
+        writer.writerow({
+            "Sequence": "TVWYAC",
+            "Species": species[0],
+            "MIC_uM": 11,
+            "Split": "train",
+        })
+
+    pool = load_empirical_activity_replay(
+        manifest,
+        species=species,
+        mic_max_um=10,
+        max_length=40,
+        validation_fraction=0.2,
+        kmer_size=3,
+        jaccard_threshold=1.0,
+        seed=31,
+    )
+
+    assert sequences[0] not in {
+        sequence
+        for values in pool.training_by_species.values()
+        for sequence, _ in values
+    }
+    assert all(
+        sequence not in pool.validation_sequences
+        for values in pool.training_by_species.values()
+        for sequence, _ in values
+    )
+    assert all(
+        pool.metrics["species"][species_name]["training_unique_sequences"] > 0
+        for species_name in species
+    )
+    assert pool.metrics["excluded_active_sequences_overlapping_nontraining_splits"] == 1
+
+
+def test_empirical_activity_sampler_balances_species_and_similarity_groups():
+    by_species = {
+        "ec": (("AAAAAA", 0), ("CCCCCC", 1)),
+        "pa": (("DDDDDD", 2), ("EEEEEE", 3)),
+        "sa": (("FFFFFF", 4), ("GGGGGG", 5)),
+    }
+    species_by_sequence = {
+        sequence: species_name
+        for species_name, values in by_species.items()
+        for sequence, _ in values
+    }
+
+    sampled = sample_empirical_activity_sequences(
+        by_species,
+        count=300,
+        excluded_sequences=(),
+        seed=11,
+    )
+
+    assert len(sampled) == 300
+    assert len(set(sampled)) < len(sampled)
+    assert {
+        species_name: sum(species_by_sequence[sequence] == species_name for sequence in sampled)
+        for species_name in by_species
+    } == {"ec": 100, "pa": 100, "sa": 100}
 
 
 def test_fast_edit_distance_matches_reference_and_diagnostic_metrics(monkeypatch):

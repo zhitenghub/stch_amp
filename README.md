@@ -1,6 +1,6 @@
 > 当前流程不训练、不加载、不调用 CNN 审计模型。正常早停后，流程从最佳已接受检查点收集 10,000 条合规候选至 `generation/final_harvest/`，不自动指定湿实验名单。支持通过 `CUDA_VISIBLE_DEVICES=0,1,2,3` 使用四卡训练与潜空间优化。
 
-> 当前迭代反馈为 2,000 条生成肽：本轮高性能目标 500 条、本轮排序 500 条、历史高性能目标 1,000 条，按下文规则补缺。迭代更新不使用 UniRef 回放；UniRef 仍用于初始 VAE 预训练。旧 AMPSphere CSV 和预训练配置已归档到 `backup/ampsphere_property_pretraining_20260917/`。下文涉及旧来源的描述仅供历史参考。
+> 当前迭代反馈为 2,000 条生成肽：本轮高性能目标 1,000 条、历史高性能目标 1,000 条，按下文规则补缺。迭代更新不使用 UniRef 回放；UniRef 仍用于初始 VAE 预训练。旧 AMPSphere CSV 和预训练配置已归档到 `backup/ampsphere_property_pretraining_20260917/`。下文涉及旧来源的描述仅供历史参考。
 
 # STCH-AMP
 
@@ -44,6 +44,49 @@ HC50 保持可微 Transformer + 理化特征回归结构、3 个集成成员和�
 | `external/` | 外部评价器及其冻结资源；不参与当前生成器的梯度优化。 |
 | `backup/` | 历史代码、旧筛选流程、APEX 预测器和整理前说明，仅供追溯。 |
 | `stch_amp/run.sh` | 当前方案的运行入口：从预训练开始训练三菌种 MIC、HC50 和生成器。旧的 `run_generation.sh` 已移至 `backup/`，仅供追溯。 |
+
+## 实测活性改进与外部比较
+
+当前保留原实测 MIC／HC50 回归预测器、STCH 潜空间优化和反馈迭代接口。主入口在迭代结束后自动执行实测活性微调，并评价冻结权重的万条输出。
+生成器改进入口为 `analysis/stch_activity_objective_pilot.py`，配置为
+`stch_amp/configs/measured_activity.json`，保留以下入口：
+
+- `measured_activity_pipeline`：主入口自动调用，从本次实验最佳权重微调，并进行冻结万条外部验收。
+- `measured_activity_generator`：从 experiment_05 冻结权重出发，对实测高活性 AMP 与普通 AMP 进行平衡微调，并评价全部配对输出。
+- `measured_activity_tradeoff`：保留温和微调对照，用于检验活性与安全性的取舍。
+- `activity_charge_full_batch`：不训练，复用已保存的第6轮活性微调权重；50% 全局与50%局部采样，按其余基础规则收集万条输出。净电荷>8只记录，不按外部预测挑选。
+
+esAMPMIC 与 HemoPI2 仅用于外部预测验收。当前源码已移除学生训练、软桥接、特征蒸馏及旧诊断试验入口。
+历史数据、权重、报告以及清理前源码保存在 `outputs/`，不作为当前训练分支。
+新配置保存外部评分资产和缓存来源，当前运行不依赖旧试验配置。
+
+重新生成并评价现有改进权重的万条输出：
+
+```bash
+conda run --no-capture-output -n iter python -m analysis.stch_activity_objective_pilot \
+  --trial activity_charge_full_batch --stage all --final-seed 194297 \
+  --output-dir outputs/stch_activity_charge_full_10000_clean_20261007
+```
+
+同一种子用于检查代码清理后的复现；若检查新种子的稳定性，应预先固定其他种子并使用独立输出目录。
+整批通过条件仍为：三菌 MIC 中位数均优于各自最佳第三方，HC50 中位数≥100 µM，联合达标率与唯一率不低于基线。
+既有万条结果已改善 EC／PA，但 SA 与 HC50 尚未同时达到目标，清理代码不代表性能验收通过。
+
+如需重跑实测活性微调小试，使用 `--trial measured_activity_generator --stage all`，
+并指定新输出目录；它会重训两个对照组。万条分支默认仍使用已记录的第6轮权重，不会自动选用新训练权重。
+`stch_amp/run.sh` 已将实测活性微调接入主流程：预训练→实测回归训练→STCH反馈迭代→从本次最佳权重进行实测活性微调→冻结万条采样→外部验收。
+代码及缓存签名已变化，不应使用清理后的入口继续写入旧试验目录。
+
+主流程新增阶段可独立执行：
+
+```bash
+conda run --no-capture-output -n iter python -m analysis.stch_activity_objective_pilot \
+  --trial measured_activity_pipeline --stage all --experiment-dir outputs/experiment_NN
+```
+
+该阶段读取指定实验自身的训练划分、最佳迭代权重和反馈中心。排除MIC／HC50留出家族后，末端微调现采用100%实测高活性序列，每轮4000次曝光，按三菌与家族平衡采样；不加入普通AMP训练曝光，原训练/验证划分保留。比例由measured_activity.json中的experiment.activity_fraction控制。小学习率微调6轮，保存第1／3／6轮权重，预先固定第6轮用于整批外部验收，不按外部分数逐条挑选，也不在微调后继续反馈更新。
+
+微调前后记录在 `training/measured_activity/before_fine_tuning.json` 和 `after_fine_tuning.json`；万条结果位于 `analysis/measured_activity/full_10000/`。验收结论位于 `analysis/measured_activity/acceptance.json`，只有通过才写入 `generation/measured_activity_checkpoint.json`。原迭代最佳检查点保留；流程完成不等于性能门槛通过。新阶段默认启用，不再需要另行运行历史微调小试。
 
 ## 当前生成器
 
@@ -104,7 +147,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 bash stch_amp/run.sh --experiment experiment_01 --d
 
 四卡运行方式：VAE 预训练与每轮微调使用同步数据并行；3 个 MIC 和 3 个 HC50 模型作为独立进程调度到可见 GPU，每卡最多一个训练任务，空闲卡接下一任务。各模型的训练日志位于 `training/properties/{mic,hc50}_worker_seed_*.log`。潜空间优化每批 1,024 条，按 256 条分片，4 个分片分配到四张 GPU，每卡处理一个分片。批量配置保持全局含义，不自动扩大四倍；预训练全局批量须能被卡数整除。
 
-默认完整运行从头训练 VAE、MIC 和 HC50，不依赖历史实验权重。每个 MIC 成员先从随机初始化进行 QMAP 预训练，将模型、训练日志和数据划分保存到本次实验的 `training/properties/qmap_pretraining/`，再迁移可训练参数并在 esAMPMIC 官方训练集微调；性质归一化使用 esAMPMIC 训练集重新拟合。QMAP 预训练排除与 esAMPMIC 官方验证、测试集完全相同的序列，并遵守 QMAP 自身的数据划分。HC50 从随机初始化训练。重新运行须使用新的实验输出目录。
+默认完整运行从头训练 VAE、MIC 和 HC50，不依赖历史实验权重。MIC 模型保持原有结构，但现在不执行 QMAP 预训练、也不加载 QMAP 权重；三个成员分别从随机权重开始，使用 esAMPMIC 实验 MIC 标签训练，性质归一化仅由训练集拟合。HC50 仍从随机初始化训练，生成与反馈设置不变。运行脚本仍保留历史 QMAP 数据准备及输入校验，但 QMAP 标签不参与本次 MIC 模型训练。重新运行须使用新的实验输出目录。
 
 VAE 微调全局批量为 256，四卡完整批次每卡处理 64 条；末批可能较小。批量增大后，在训练样本数和 epoch 数不变时，每轮参数更新次数会减少。当前尚未实测此配置的加速比和微调效果；配置在下次启动时生效。
 
@@ -121,7 +164,7 @@ VAE 预训练的全局批量为 8192，四卡各处理 2048 条。配置在启�
 微调重参数采样使用由本轮种子、训练步和 GPU 编号决定的无状态正态噪声，保持分布及可复现性，但不保证与旧版随机轨迹逐值相同。指导分片从 128 增至 256 也会改变分片级早停结果。首次仍需建图，正式任务的总加速比和峰值显存需运行后测量；不以显存占满为目标。
 TensorFlow 全局随机种子与确定性设置仅在生成进程启动时初始化；独立微调入口则在训练器首次使用时初始化。后续微调只重设 Python/NumPy 随机状态、更新本轮采样种子并恢复模型的 Dropout 状态，不再次调用 `tf.random.set_seed()`，避免清除 TensorFlow 执行缓存。Adam 每轮清零的规则不变。
 
-当前反馈微调设置 `vae_update.generated_feedback_only=true`、`fixed_feedback_count=2000`：每轮训练使用恰好 2,000 条互不重复的生成肽，目标为 500 条本轮高性能、500 条本轮排序、1,000 条历史高性能。历史池涵盖同次运行以前各轮的全部基础合规候选。达到每轮 50,000 条 proposal 上限后，本轮高性能不足由本轮排序补足；历史高性能不足优先由历史排序补足；历史总量仍不足（包括第 0 轮）才由本轮排序补足。三种稳健 MIC 均须 ≤10 µM 且稳健 HC50≥100 µM，另需满足不确定性和 OOD 门槛，才计作高性能。三部分共同接受去重、相似度和全组组成约束，数量不足不能重复凑数。
+当前反馈微调设置 `vae_update.generated_feedback_only=true`、`fixed_feedback_count=2000`：每轮训练使用恰好 2,000 条互不重复的生成肽，目标为 1,000 条本轮高性能、1,000 条历史高性能。历史池涵盖同次运行以前各轮的全部基础合规候选。达到每轮 50,000 条 proposal 上限后，本轮高性能不足由本轮排序补足；历史高性能不足优先由历史排序补足；历史总量仍不足（包括第 0 轮）才由本轮排序补足。三种稳健 MIC 均须 ≤10 µM 且稳健 HC50≥100 µM，另需满足不确定性和 OOD 门槛，才计作高性能。所有反馈肽共同接受去重、相似度和全组组成约束，数量不足不能重复凑数。
 
 这 2,000 条都参与重建、KL 和性质引导；迭代更新的 UniRef 训练数为 0。UniRef 仍可用于初始 VAE 预训练。另从本轮剩余、此前未出现的合规生成候选中留出 200 条验证序列，不占训练名额；验证序列从本轮及以后各轮的反馈中排除。`update_candidates.csv` 保存完整训练反馈，`historical_update_candidates.csv` 是其中历史部分的审计副本，不能再次拼接训练。记录 `source_cycle`（首次生成轮）、`feedback_cycle`（本次反馈轮）、`feedback_source`、`feedback_selection_role`、`feedback_is_high_performance` 及此前使用次数；`vae_update/update_metadata.json` 保存实际训练和验证序列、历史/本轮数量及 UniRef 数量。历史序列可跨轮复用，但同轮仅使用一次。关闭 generated-only 模式时保留旧版 UniRef 回放实现以便复现。
 
