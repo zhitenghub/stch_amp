@@ -25,8 +25,12 @@ class IterationStopConfig:
     monitor_seed: int = 31
     min_tchebycheff_loss_decrease: float = 0.002
     min_final_candidates: int = 1
+    monitor_mode: str = "legacy"
+    monitor_queue_path: str | None = None
 
     def __post_init__(self) -> None:
+        if self.monitor_mode not in {"legacy", "whole_batch"}:
+            raise ValueError("monitor_mode must be legacy or whole_batch.")
         _integer("min_cycles", self.min_cycles, minimum=1)
         _integer("max_cycles", self.max_cycles, minimum=1)
         if self.max_cycles < self.min_cycles:

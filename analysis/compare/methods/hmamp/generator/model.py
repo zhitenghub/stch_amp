@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import random
 from typing import Sequence
 
 import torch
@@ -125,11 +126,16 @@ class HMAMPGenerator(nn.Module):
         maximum_length: int,
         temperature: float,
         device: torch.device,
+        stopping_rule: str = "eos",
     ) -> SampleBatch:
         """Sample a batch while retaining log probabilities for REINFORCE."""
 
         if batch_size < 1 or maximum_length < 1 or temperature <= 0.0:
             raise ValueError("Sampling parameters must be positive.")
+        if stopping_rule not in {"eos", "author_random_residue"}:
+            raise ValueError(f"Unknown HMAMP stopping rule: {stopping_rule!r}")
+        if stopping_rule == "author_random_residue" and maximum_length < 2:
+            raise ValueError("Author sampling requires maximum_length >= 2.")
         current = torch.full(
             (batch_size, 1),
             BOS_INDEX,
@@ -137,29 +143,52 @@ class HMAMPGenerator(nn.Module):
             device=device,
         )
         hidden = None
+        stop_tokens = None
+        sampling_length = maximum_length
+        if stopping_rule == "author_random_residue":
+            # Upstream picks a random prime and stopping residue per sequence.
+            # The prime is input only; the stopping residue remains in output.
+            pairs = [
+                (random.choice(AMINO_ACIDS), random.choice(AMINO_ACIDS))
+                for _ in range(batch_size)
+            ]
+            current = torch.tensor(
+                [[TOKEN_TO_INDEX[prime]] for prime, _ in pairs], device=device
+            )
+            stop_tokens = torch.tensor(
+                [TOKEN_TO_INDEX[stop] for _, stop in pairs], device=device
+            )
+            sampling_length = maximum_length - 1
         ended = torch.zeros(batch_size, dtype=torch.bool, device=device)
         lengths = torch.full(
             (batch_size,),
-            maximum_length,
+            sampling_length,
             dtype=torch.long,
             device=device,
         )
         sampled_tokens: list[torch.Tensor] = []
         log_probabilities = torch.zeros(batch_size, device=device)
-        for position in range(maximum_length):
+        for position in range(sampling_length):
             embedded = self.embedding(current[:, -1:])
             output, hidden = self.lstm(embedded, hidden)
             logits = self.decoder(output[:, -1, :]) / temperature
             logits[:, PAD_INDEX] = -torch.inf
             logits[:, BOS_INDEX] = -torch.inf
+            if stop_tokens is not None:
+                # Upstream samples its 26-letter residue vocabulary, without EOS.
+                logits[:, EOS_INDEX] = -torch.inf
             distribution = torch.distributions.Categorical(logits=logits)
             sampled = distribution.sample()
             active = ~ended
             log_probabilities = (
                 log_probabilities + distribution.log_prob(sampled) * active
             )
-            newly_ended = active & (sampled == EOS_INDEX)
-            lengths[newly_ended] = position
+            if stop_tokens is None:
+                newly_ended = active & (sampled == EOS_INDEX)
+                lengths[newly_ended] = position
+            else:
+                newly_ended = active & (sampled == stop_tokens)
+                lengths[newly_ended] = position + 1
             ended = ended | newly_ended
             sampled_tokens.append(sampled)
             current = torch.cat((current, sampled[:, None]), dim=1)

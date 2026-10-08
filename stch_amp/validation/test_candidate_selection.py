@@ -352,6 +352,42 @@ def test_mixed_feedback_reserves_sources_and_only_backfills_at_cap(
         assert record["source_cycle"] == (0 if record["feedback_source"] == "historical" else 1)
 
 
+@pytest.mark.parametrize("current_high,history_high,at_cap", [
+    (10, 10, False),
+    (7, 6, False),
+    (7, 6, True),
+])
+def test_mixed_feedback_full_current_share_can_backfill_at_cap(
+    current_high, history_high, at_cap,
+):
+    current = _history_feedback_pool(915, 40, current_high, 1)
+    history = _history_feedback_pool(518, 30, history_high, 0)
+    pool = merge_feedback_pools(current, history, cycle=1, excluded_sequences=set())
+    selected = select_feedback_candidates(
+        pool, quality_config=CandidateQualityConfig(),
+        generation_config=CandidateGenerationConfig(
+            target_selected=20, historical_feedback_count=10,
+            high_performance_feedback_count=10,
+            species_resolved_high_performance=True,
+            feedback_composition_limits=True,
+            diversity_identity_threshold=0.65,
+        ),
+        preference_count=5, rank_by_stch=True,
+        proposal_budget_exhausted=at_cap,
+    )
+    if current_high < 10 and not at_cap:
+        assert not selected.metrics["target_reached"]
+        return
+    assert selected.metrics["target_reached"]
+    assert len(selected.sequences) == len(set(selected.sequences)) == 20
+    roles = selected.metrics["feedback_role_counts"]
+    assert roles["current_high_performance"] == current_high
+    assert roles["current_ranked"] == 10 - current_high
+    assert roles["historical_high_performance"] == history_high
+    assert roles["historical_ranked"] == 10 - history_high
+    assert selected.metrics["selected_by_preference"] == [4] * 5
+
+
 @pytest.mark.parametrize("at_cap", [False, True])
 def test_mixed_feedback_keeps_alternative_after_similarity_conflict(at_cap):
     best = "AQIREFCSVLAAGDHPMYKTN"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -70,6 +71,34 @@ def test_split_guidance_shards_uses_fixed_boundaries():
         (4, 8),
         (8, 10),
     ]
+
+
+@pytest.mark.parametrize("fail_one_shard", [False, True])
+def test_shards_preserve_scored_sequences_seeds_and_whole_batch_rollback(monkeypatch, fail_one_shard):
+    def fake_optimize(decoder, predictor, latents, lengths, config, **kwargs):
+        ids = latents[:, 0].astype(int)
+        applied = not (fail_one_shard and ids[0] == 2)
+        initial = tuple("A" + "ACDEFGHIK"[i] + "K" for i in ids)
+        scored = tuple("R" + "ACDEFGHIK"[i] + "K" for i in ids) if applied else initial
+        return replace(_fake_result(latents, applied=applied, reason=None if applied else "nonfinite_loss"),
+                       initial_sequences=initial, scored_sequences=scored,
+                       scored_lengths=lengths.copy(), row_seeds=kwargs['row_seeds'].copy(),
+                       best_steps=np.full(len(ids), int(applied), dtype=np.int32))
+    monkeypatch.setattr(parallel, 'optimize_latents', fake_optimize)
+    latents = np.column_stack([np.arange(6), np.zeros(6)]).astype(np.float32)
+    seeds = np.asarray([82, 98, 123, 94, 7, 9], dtype=np.uint32)
+    result = optimize_latents_sharded(_workers(2), latents, np.full(6, 3, np.int32),
+        TchebycheffConfig(steps=1, min_steps=1, show_progress=False), guidance_batch_size=2, row_seeds=seeds)
+    np.testing.assert_array_equal(result.guidance.row_seeds, seeds)
+    np.testing.assert_array_equal(result.guidance.scored_lengths, 3)
+    assert len(result.guidance.scored_sequences) == 6
+    if fail_one_shard:
+        assert result.guidance.scored_sequences == result.guidance.initial_sequences
+        np.testing.assert_array_equal(result.guidance.latents, latents)
+        np.testing.assert_array_equal(result.guidance.best_steps, 0)
+    else:
+        assert all(s[0] == 'R' for s in result.guidance.scored_sequences)
+        np.testing.assert_array_equal(result.guidance.best_steps, 1)
 
 
 def test_compiled_worker_reuse_preserves_parallel_results():

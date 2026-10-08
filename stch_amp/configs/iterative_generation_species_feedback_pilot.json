@@ -117,7 +117,7 @@
     "composition_cluster_count": 8,
     "composition_reference_path": "data/property_predictor/qmap/dbaasp.json",
     "seed": 2029,
-    "high_performance_feedback_count": 500,
+    "high_performance_feedback_count": 1000,
     "species_resolved_high_performance": true
   },
   "final_harvest": {

@@ -163,6 +163,9 @@ def run_hmamp(
             knee_front_count=int(generation.get("knee_front_count", 10)),
             ideal_point=(float(raw_ideal[0]), float(raw_ideal[1])),
             overwrite=overwrite,
+            stopping_rule=str(generation.get("stopping_rule", "eos")),
+            selection_mode=str(generation.get("selection_mode", "native")),
+            selection_seed=int(generation.get("selection_seed", 42)),
         )
     return result
 

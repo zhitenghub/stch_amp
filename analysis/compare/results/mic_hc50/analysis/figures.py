@@ -111,12 +111,10 @@ def load_predictions(path: Path) -> pd.DataFrame:
 
     methods = set(predictions["method"].astype(str))
     expected_methods = set(METHOD_ORDER)
-    missing_methods = sorted(expected_methods.difference(methods))
     unexpected_methods = sorted(methods.difference(expected_methods))
-    if missing_methods or unexpected_methods:
+    if unexpected_methods:
         raise ValueError(
-            "Prediction methods do not match the fixed figure order; "
-            f"missing={missing_methods}, unexpected={unexpected_methods}."
+            f"Prediction methods are unknown: {unexpected_methods}."
         )
 
     for column in PREDICTION_COLUMNS:
@@ -144,9 +142,9 @@ def _figure_method_order(config: dict[str, object]) -> tuple[str, ...]:
         if not isinstance(show_in_figures, bool):
             raise ValueError(f"{method}.show_in_figures must be a boolean.")
         visibility[method] = show_in_figures
-    if set(visibility) != set(METHOD_ORDER) or len(visibility) != len(METHOD_ORDER):
+    if set(visibility).difference(METHOD_ORDER):
         raise ValueError("Configured methods do not match the frozen scoring methods.")
-    visible_methods = tuple(method for method in METHOD_ORDER if visibility[method])
+    visible_methods = tuple(method for method in METHOD_ORDER if visibility.get(method, False))
     if not visible_methods:
         raise ValueError("At least one method must be enabled for figures.")
     return visible_methods
@@ -777,10 +775,16 @@ def create_figure4_panels(
     predictions = load_predictions(predictions_path)
     if not method_order or set(method_order).difference(METHOD_ORDER):
         raise ValueError("Invalid Figure 4 method order.")
+    missing_methods = set(method_order).difference(predictions["method"])
+    if missing_methods:
+        raise ValueError(f"Missing Figure 4 cohorts: {sorted(missing_methods)}.")
     predictions = predictions.loc[predictions.method.isin(method_order)].copy()
     font_manager.fontManager.addfont(str(_project_root() / "Arial.ttf"))
     font_manager.fontManager.addfont(str(_project_root() / "Arial Italic.ttf"))
-    labels = ["STCH-AMP" if m == "OurMethod" else m for m in method_order]
+    labels = [
+        f"{'STCH-AMP' if m == 'OurMethod' else m}\n(n={int((predictions.method == m).sum())})"
+        for m in method_order
+    ]
     style = {
         "font.family": "Arial", "font.size": 14, "axes.labelsize": 18,
         "axes.titlesize": 16, "xtick.labelsize": 14, "ytick.labelsize": 14,
@@ -848,7 +852,7 @@ def create_figure4_panels(
                                    "joint_pass_percent": percent})
             axis_curve.plot(thresholds, curve, color=METHOD_COLOURS[method],
                             linewidth=2.5 if method == "OurMethod" else 1.6,
-                            label=labels[index])
+                            label=labels[index].replace("\n", " "))
         axis_curve.set(xlim=(0, 100), ylim=(0, 100), xlabel="MIC threshold (µM)",
                        ylabel="Joint pass rate (%)")
         axis_curve.set_yticks(np.arange(0, 101, 20))
@@ -856,7 +860,7 @@ def create_figure4_panels(
         finish(figure_curve, axis_curve, stems[5])
 
         figure, axis = plt.subplots(figsize=(6.8, 5.5))
-        mesh = axis.imshow(rates, cmap="Blues", vmin=0, vmax=50, aspect="auto")
+        mesh = axis.imshow(rates, cmap="Blues", vmin=0, vmax=100, aspect="auto")
         axis.set_xticks(range(3))
         axis.set_xticklabels([r"$\it{S.\ aureus}$", r"$\it{E.\ coli}$", r"$\it{P.\ aeruginosa}$"])
         axis.set_yticks(range(len(labels)))
@@ -864,9 +868,9 @@ def create_figure4_panels(
         for i in range(len(labels)):
             for j in range(3):
                 axis.text(j, i, f"{rates[i, j]:.1f}", ha="center", va="center",
-                          color="white" if rates[i, j] > 30 else "black")
+                          color="white" if rates[i, j] > 55 else "black")
         colorbar = figure.colorbar(mesh, ax=axis, pad=0.03, fraction=0.035,
-                                  ticks=np.arange(0, 51, 10))
+                                  ticks=np.arange(0, 101, 20))
         colorbar.set_label("Joint pass rate (%)")
         colorbar.outline.set_linewidth(1.5)
         finish(figure, axis, stems[4])
@@ -914,7 +918,10 @@ def create_individual_pass_heatmap(
                               r"$\it{P.\ aeruginosa}$", "HC50"],
                              rotation=20, ha="right", rotation_mode="anchor")
         axis.set_yticks(range(len(method_order)))
-        axis.set_yticklabels(["STCH-AMP" if m == "OurMethod" else m for m in method_order])
+        axis.set_yticklabels([
+            f"{'STCH-AMP' if m == 'OurMethod' else m} (n={int(scored[i])})"
+            for i, m in enumerate(method_order)
+        ])
         for i in range(len(method_order)):
             for j in range(4):
                 axis.text(j, i, f"{rates[i, j]:.1f}", ha="center", va="center",
@@ -978,7 +985,7 @@ def create_hc50_joint_curve(
                              "n_joint_pass": count, "joint_pass_percent": percent})
             axis.plot(thresholds, curve, color=METHOD_COLOURS[method],
                       linewidth=2.5 if method == "OurMethod" else 1.6,
-                      label="STCH-AMP" if method == "OurMethod" else method)
+                      label=f"{'STCH-AMP' if method == 'OurMethod' else method} (n={len(group)})")
         axis.set(xlim=(0, 300), ylim=(0, 100), xlabel="HC50 threshold (µM)",
                  ylabel="Joint pass rate (%)")
         axis.set_xticks(np.arange(0, 301, 50))

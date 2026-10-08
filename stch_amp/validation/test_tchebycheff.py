@@ -143,12 +143,12 @@ def test_adaptive_steps_and_best_state(
     import tensorflow as tf
     import stch_amp.vae.tchebycheff as module
 
-    def loss_from_latents(logits, lengths, predictor, preferences, config):
+    def loss_from_latents(logits, lengths, predictor, preferences, config, **kwargs):
         del lengths, predictor, preferences, config
         per_row = tf.reduce_sum(tf.square(logits - 2.0), axis=1)
         if flat:
             per_row = per_row * 0.0 + 1.0
-        return tf.reduce_mean(per_row), tf.stack([per_row, per_row], axis=1)
+        return tf.reduce_mean(per_row), tf.stack([per_row, per_row], axis=1), tf.zeros((tf.shape(logits)[0], 1), tf.int32)
 
     monkeypatch.setattr(module, "property_loss_from_logits", loss_from_latents)
     result = optimize_latents(
@@ -175,10 +175,10 @@ def test_rollback_preserves_small_improvements_and_final_step(monkeypatch):
     import tensorflow as tf
     import stch_amp.vae.tchebycheff as module
 
-    def quadratic(logits, lengths, predictor, preferences, config):
+    def quadratic(logits, lengths, predictor, preferences, config, **kwargs):
         del lengths, predictor, preferences, config
         values = tf.reduce_sum(tf.square(logits - 0.1), axis=1)
-        return tf.reduce_mean(values), tf.stack([values, values], axis=1)
+        return tf.reduce_mean(values), tf.stack([values, values], axis=1), tf.zeros((tf.shape(logits)[0], 1), tf.int32)
 
     monkeypatch.setattr(module, "property_loss_from_logits", quadratic)
     result = optimize_latents(
@@ -213,7 +213,7 @@ def test_numerical_failure_returns_original_latents(monkeypatch, failure):
 
     calls = 0
 
-    def unstable_loss(logits, lengths, predictor, preferences, config):
+    def unstable_loss(logits, lengths, predictor, preferences, config, **kwargs):
         nonlocal calls
         del lengths, predictor, preferences, config
         calls += 1
@@ -222,7 +222,7 @@ def test_numerical_failure_returns_original_latents(monkeypatch, failure):
             value = value * float("nan")
         elif failure == "gradient" and calls == 4:
             value = tf.sqrt(tf.reduce_sum(tf.square(logits - tf.stop_gradient(logits))))
-        return value, tf.ones((1, 2)) * value
+        return value, tf.ones((1, 2)) * value, tf.zeros((tf.shape(logits)[0], 1), tf.int32)
 
     monkeypatch.setattr(module, "property_loss_from_logits", unstable_loss)
     initial = np.zeros((1, 2), dtype=np.float32)
@@ -290,7 +290,7 @@ def test_compiled_numerical_failure_rolls_back(monkeypatch, failure):
 
     calls = tf.Variable(0, dtype=tf.int32, trainable=False)
 
-    def unstable_loss(logits, lengths, predictor, preferences, config):
+    def unstable_loss(logits, lengths, predictor, preferences, config, **kwargs):
         del lengths, predictor, preferences, config
         call = calls.assign_add(1)
         value = tf.reduce_mean(tf.square(logits - 1.0))
@@ -302,7 +302,7 @@ def test_compiled_numerical_failure_rolls_back(monkeypatch, failure):
                 lambda: tf.sqrt(tf.reduce_sum(tf.square(logits - tf.stop_gradient(logits)))),
                 lambda: value,
             )
-        return value, tf.ones((tf.shape(logits)[0], 2)) * value
+        return value, tf.ones((tf.shape(logits)[0], 2)) * value, tf.zeros((tf.shape(logits)[0], 1), tf.int32)
 
     monkeypatch.setattr(module, "property_loss_from_logits", unstable_loss)
     decoder = lambda z, training=False: z
@@ -318,3 +318,69 @@ def test_compiled_numerical_failure_rolls_back(monkeypatch, failure):
         "nonfinite_loss" if failure == "loss" else "nonfinite_or_missing_gradient"
     )
     np.testing.assert_array_equal(result.latents, initial)
+
+
+def test_discrete_row_sampling_is_exact_one_hot_and_independent_of_shards():
+    import tensorflow as tf
+    from stch_amp.vae.decoder_utils import hard_decoder_inputs
+
+    logits = tf.Variable(np.random.default_rng(91).normal(size=(5, 7, 21)).astype(np.float32))
+    seeds = tf.constant([1, 29, 2**31 + 9, 2**32 - 1, 61], tf.int64)
+    with tf.GradientTape() as tape:
+        inputs, tokens = hard_decoder_inputs(logits, temperature=.85, row_seeds=seeds)
+        loss = tf.reduce_sum(inputs[:, :, 1])
+    gradient = tape.gradient(loss, logits)
+    assert np.isfinite(gradient.numpy()).all() and np.any(gradient.numpy() != 0.)
+    np.testing.assert_array_equal(inputs.numpy(), tf.one_hot(tokens, 21).numpy())
+    assert np.all(tokens.numpy() > 0)
+    chunks = [hard_decoder_inputs(logits[start:stop], temperature=.85, row_seeds=seeds[start:stop])[1]
+              for start, stop in ((0, 2), (2, 5))]
+    np.testing.assert_array_equal(tokens.numpy(), tf.concat(chunks, axis=0).numpy())
+    permutation = [4, 0, 2, 1, 3]
+    reordered = hard_decoder_inputs(tf.gather(logits, permutation), temperature=.85,
+                                    row_seeds=tf.gather(seeds, permutation))[1]
+    np.testing.assert_array_equal(reordered.numpy(), tokens.numpy()[permutation])
+
+
+@pytest.mark.parametrize("temperature", [0., -1., float("nan")])
+def test_discrete_sampling_rejects_invalid_temperature(temperature):
+    import tensorflow as tf
+    from stch_amp.vae.decoder_utils import hard_decoder_inputs
+
+    with pytest.raises(ValueError, match="temperature"):
+        hard_decoder_inputs(tf.zeros((1, 4, 21)), temperature=temperature,
+                            row_seeds=tf.constant([91], tf.int64))
+
+
+def test_best_loss_is_bound_to_retained_sequences_and_lengths():
+    import tensorflow as tf
+    from stch_amp.predictors.property_model import one_hot_inputs
+
+    tf.keras.utils.set_random_seed(19)
+    inputs = tf.keras.Input((3,))
+    decoder = tf.keras.Model(inputs, tf.keras.layers.Reshape((4, 21))(tf.keras.layers.Dense(84)(inputs)))
+
+    class Predictor:
+        def guidance_objectives(self, probabilities, lengths):
+            mask = tf.sequence_mask(lengths, 4, dtype=tf.float32)
+            score = tf.reduce_sum(probabilities[:, :, 1] * mask, axis=1)
+            return tf.stack([tf.square(score - 2.), tf.square(score)], axis=1)
+
+    predictor = Predictor()
+    config = TchebycheffConfig(steps=3, min_steps=3, show_progress=False)
+    latents = np.random.default_rng(9).normal(size=(3, 3)).astype(np.float32)
+    lengths = np.asarray([2, 3, 4], np.int32)
+    result = optimize_latents(decoder, predictor, latents, lengths, config, row_seeds=np.asarray([91, 52, 78]))
+    assert [len(sequence) for sequence in result.scored_sequences] == lengths.tolist()
+    hard, hard_lengths = one_hot_inputs(result.scored_sequences, 4)
+    property_loss = smooth_tchebycheff_loss(
+        predictor.guidance_objectives(tf.constant(hard), tf.constant(hard_lengths)),
+        preference_tensor(3, config), ideal_point=config.ideal_point,
+        temperature=config.smooth_temperature,
+    )
+    actual_loss = float(property_loss) + config.distance_weight * np.mean(np.square(result.latents - latents))
+    assert result.best_loss == pytest.approx(actual_loss, abs=1e-6)
+    assert result.best_loss <= result.initial_loss
+    np.testing.assert_array_equal(result.best_steps, result.best_step)
+    repeated = optimize_latents(decoder, predictor, latents, lengths, config, row_seeds=result.row_seeds)
+    assert repeated.scored_sequences == result.scored_sequences

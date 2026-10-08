@@ -113,7 +113,16 @@ def prepare(output: Path) -> None:
     qmap_path = output / "qmap_training_allowed.csv"
     source_config["project_root"] = str(ROOT)
     source_config["data"]["split_manifest"] = str(manifest_path)
-    source_config["model"]["mic_pretraining"]["mic_csv"] = str(qmap_path)
+    source_config["model"]["mic_pretraining"] = {
+        "mic_csv": str(qmap_path),
+        "split_manifest": str(ROOT / "data/property_predictor/splits/qmap_split_0.csv"),
+    }
+    source_config["model"]["mic_initial_model_paths"] = {
+        str(seed): str(
+            BASELINE_ROOT / f"training/properties/qmap_pretraining/mic_model_seed_{seed}.keras"
+        )
+        for seed in (29, 47, 71)
+    }
     output.mkdir(parents=True)
     manifest.to_csv(manifest_path, index=False)
     permitted_qmap.to_csv(qmap_path, index=False)

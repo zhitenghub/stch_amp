@@ -1,0 +1,43 @@
+{
+  "method": "PepGAN",
+  "implementation_kind": "method reproduction from pinned released source with a documented portability and observability patch",
+  "native_final_definition": "Uniform random sampling without replacement from unique canonical candidates, respecting existing length filters.",
+  "source_root": "/data/zzt/t233/0-amp_clad/PepGAN",
+  "source_revision": "1f11e9f6fe571f8b2fd8b5f3e07ee06ce67bd1d8",
+  "compatibility_patch": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/methods/pepgan/generator/compatibility.patch",
+  "compatibility_patch_sha256": "88f68d36883b5166f7c4b2b6591495236c88985c5c2c80b3b044dc14732d2de9",
+  "training_data_sha256": "962ba766ee1874f6b282474da9ff0b252a7cdea5629fba3140e5b022e889e478",
+  "activity_predictor_json_sha256": "4a8b52ce3476caf285011719cb1c5b2dec9103e2da054d7261c52b0da326dc9e",
+  "activity_predictor_weights_sha256": "479dc2eceb35755f769ebdda06305cb1e62e4c70d0eab4d88b5e535169719a88",
+  "raw_count": 30000,
+  "valid_unique_count": 29982,
+  "final_count": 10000,
+  "native_reported_count": 6,
+  "seed": 42,
+  "training": {
+    "pretrain_epochs": 80,
+    "adversarial_epochs": 200,
+    "training_generate_count": 256
+  },
+  "generation": {
+    "minimum_length": 3,
+    "maximum_length": 60,
+    "scoring_batch_size": 512
+  },
+  "checkpoint_prefix": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/pepgan/work_retry_1/source/save/pepgan_model.ckpt",
+  "checkpoint_sha256": "0ee77badeca6b048dac2aa790c1b6d739a604e396ec6913904c7fdd53856410b",
+  "common_evaluation_applied_during_generation": false,
+  "software": {
+    "python": "3.7.16",
+    "numpy": "1.19.5",
+    "tensorflow": "1.15.0",
+    "keras": "2.2.4"
+  },
+  "selection_mode": "random",
+  "selection_seed": 42,
+  "selection_source_file": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/pepgan/original_output.csv",
+  "candidate_count": 29982,
+  "comparison_final_definition": "Uniform random sampling without replacement from unique canonical candidates, respecting existing length filters.",
+  "native_scoring_applied_during_selection": false,
+  "common_evaluation_applied_during_selection": false
+}

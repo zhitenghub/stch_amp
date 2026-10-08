@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import random
+from collections import Counter
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -67,6 +68,9 @@ def generate_hmamp_outputs(
     knee_front_count: int,
     ideal_point: tuple[float, float],
     overwrite: bool,
+    stopping_rule: str = "eos",
+    selection_mode: str = "native",
+    selection_seed: int = 42,
 ) -> dict[str, object]:
     """Generate the paper-sized pool and select a fixed comparison cohort."""
 
@@ -86,6 +90,10 @@ def generate_hmamp_outputs(
         raise ValueError("comparison_count must not exceed raw_count.")
     if temperature <= 0.0:
         raise ValueError("temperature must be positive.")
+    if stopping_rule not in {"eos", "author_random_residue"}:
+        raise ValueError(f"Unknown HMAMP stopping rule: {stopping_rule!r}")
+    if selection_mode not in {"native", "random"}:
+        raise ValueError(f"Unknown HMAMP selection mode: {selection_mode!r}")
     output_dir = output_dir.resolve()
     paths = {
         "original": output_dir / "original_output.csv",
@@ -123,6 +131,7 @@ def generate_hmamp_outputs(
                 maximum_length=maximum_length,
                 temperature=temperature,
                 device=device,
+                stopping_rule=stopping_rule,
             )
             attempted += current_batch
             for sequence in decode_sequences(sampled.tokens, sampled.lengths):
@@ -176,6 +185,10 @@ def generate_hmamp_outputs(
     )
     order = comparison_order(native_objectives, ranks, ideal_point=ideal_point)
     selected_indices = order[:comparison_count]
+    if selection_mode == "random":
+        selected_indices = random.Random(selection_seed).sample(
+            range(len(sequences)), comparison_count
+        )
     selected_index_set = set(int(index) for index in selected_indices)
     rows = [
         {
@@ -207,6 +220,16 @@ def generate_hmamp_outputs(
     checkpoint_dir = checkpoint_dir.resolve()
     metadata = {
         "method": "HMAMP",
+        "implementation": "Locally retrained method reproduction, not an author checkpoint.",
+        "stopping_rule": stopping_rule,
+        "selection_mode": selection_mode,
+        "selection_seed": selection_seed if selection_mode == "random" else None,
+        "candidate_count": len(sequences),
+        "final_count": comparison_count,
+        "candidate_length_histogram": dict(sorted(Counter(map(len, sequences)).items())),
+        "final_length_histogram": dict(sorted(Counter(
+            len(sequences[int(index)]) for index in selected_indices
+        ).items())),
         "native_final_definition": (
             "A fixed-size comparison cohort ordered by HMAMP-native nondominated "
             "front rank and distance to the reported ideal point. Knee candidates "
@@ -244,6 +267,12 @@ def generate_hmamp_outputs(
         },
         "common_evaluation_applied_during_generation": False,
     }
+    if selection_mode == "random":
+        metadata["native_final_definition"] = (
+            "Uniform random sampling without replacement from unique canonical "
+            "generated candidates within the configured length domain."
+        )
+    metadata["native_scoring_applied_during_selection"] = selection_mode == "native"
     with paths["metadata"].open("w", encoding="utf-8") as handle:
         json.dump(metadata, handle, indent=2, ensure_ascii=False, allow_nan=False)
         handle.write("\n")

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import Counter
+import math
 from typing import Sequence
 
 import numpy as np
@@ -71,6 +73,7 @@ def kmer_jaccard_groups(
     *,
     kmer_size: int,
     jaccard_threshold: float,
+    prefix_filter: bool = False,
 ) -> SimilarityGrouping:
     """Group every threshold-similar pair into the same connected component.
 
@@ -93,20 +96,35 @@ def kmer_jaccard_groups(
     signatures: list[frozenset[str]] = []
     inverted_index: dict[str, list[int]] = {}
     candidate_pairs = 0
+    ordered_signatures: list[frozenset[str]] | None = None
+    token_frequencies: Counter[str] = Counter()
+    if prefix_filter:
+        ordered_signatures = [kmer_signature(str(sequence), kmer_size) for sequence in sequences]
+        token_frequencies.update(kmer for signature in ordered_signatures for kmer in signature)
     for index, sequence in enumerate(sequences):
-        signature = kmer_signature(str(sequence), kmer_size)
+        signature = kmer_signature(str(sequence), kmer_size) if ordered_signatures is None else ordered_signatures[index]
+        index_tokens = signature
+        if prefix_filter:
+            # Similar sets must share a globally ordered prefix of this length.
+            # Length and exact-intersection checks retain the original threshold.
+            ordered_tokens = sorted(signature, key=lambda token: (token_frequencies[token], token))
+            prefix_length = len(signature) - math.ceil(jaccard_threshold * len(signature)) + 1
+            index_tokens = ordered_tokens[:prefix_length]
         candidates: set[int] = set()
-        for kmer in signature:
+        for kmer in index_tokens:
             candidates.update(inverted_index.get(kmer, ()))
         candidate_pairs += len(candidates)
         for candidate in candidates:
             other = signatures[candidate]
-            union_size = len(signature | other)
-            similarity = len(signature & other) / max(union_size, 1)
+            if prefix_filter and min(len(signature), len(other)) / max(len(signature), len(other), 1) < jaccard_threshold:
+                continue
+            intersection_size = len(signature & other)
+            union_size = len(signature) + len(other) - intersection_size
+            similarity = intersection_size / max(union_size, 1)
             if similarity >= jaccard_threshold:
                 _union(parent, rank, index, candidate)
         signatures.append(signature)
-        for kmer in signature:
+        for kmer in index_tokens:
             inverted_index.setdefault(kmer, []).append(index)
 
     labels = _compact_labels(parent)

@@ -52,6 +52,7 @@ class RobustObjectiveConfig:
     mic_scale: float = 1.0
     hc50_scale: float = 1.0
     target_softplus_temperature: float = 0.2
+    hc50_saturate_at_target: bool = False
     mic_guidance_aggregation: str = "mean_weakest"
     mic_worst_temperature: float = 0.05
 
@@ -60,6 +61,8 @@ class RobustObjectiveConfig:
             raise ValueError(
                 "mic_guidance_aggregation must be 'mean_weakest' or 'smooth_worst'."
             )
+        if not isinstance(self.hc50_saturate_at_target, bool):
+            raise TypeError("hc50_saturate_at_target must be a boolean.")
         for name in (
             "mic_target_um", "hc50_target_um", "mic_scale", "hc50_scale",
             "target_softplus_temperature",
@@ -163,6 +166,15 @@ class LengthMask(layers.Layer):
 
     def get_config(self) -> dict[str, object]:
         return {**super().get_config(), "max_length": self.max_length}
+
+
+@keras.utils.register_keras_serializable(package="amp_iterative_gen")
+class ApplyLengthMask(layers.Layer):
+    """Zero padded hidden states before and after convolutions."""
+
+    def call(self, inputs: tuple[tf.Tensor, tf.Tensor]) -> tf.Tensor:
+        states, mask = inputs
+        return states * tf.cast(mask[:, :, None], states.dtype)
 
 
 @keras.utils.register_keras_serializable(package="amp_iterative_gen")
@@ -456,9 +468,8 @@ def build_mic_model(
         axis=-1, mean=mean, variance=np.maximum(variance, 1e-6),
         name="mic_physicochemical_normalization",
     )(descriptors)
-    combined = layers.Concatenate(name="mic_conditioned_features")(
-        [sequence_features, species_features, descriptors]
-    )
+    feature_inputs = [sequence_features, species_features, descriptors]
+    combined = layers.Concatenate(name="mic_conditioned_features")(feature_inputs)
     combined = layers.Dense(
         dense_units,
         activation="gelu",
@@ -510,9 +521,8 @@ def build_hc50_model(
         max_length,
         name="hc50_physicochemical_features",
     )((probabilities, lengths))
-    combined = layers.Concatenate(name="hc50_combined_features")(
-        [sequence_features, physicochemical]
-    )
+    feature_inputs = [sequence_features, physicochemical]
+    combined = layers.Concatenate(name="hc50_combined_features")(feature_inputs)
     combined = layers.Dense(
         dense_units,
         activation="gelu",
@@ -546,6 +556,7 @@ def _cnn_sequence_representation(
         model_dim,
         name=f"{prefix}_expected_embedding",
     )(probabilities)
+    states = ApplyLengthMask(name=f"{prefix}_conv_input_mask")((states, mask))
     states = layers.Conv1D(
         convolution_filters,
         kernel_size,
@@ -553,6 +564,7 @@ def _cnn_sequence_representation(
         activation="gelu",
         name=f"{prefix}_conv_1",
     )(states)
+    states = ApplyLengthMask(name=f"{prefix}_conv_1_mask")((states, mask))
     states = layers.Dropout(dropout, name=f"{prefix}_dropout")(states)
     states = layers.Conv1D(
         convolution_filters,
@@ -561,6 +573,7 @@ def _cnn_sequence_representation(
         activation="gelu",
         name=f"{prefix}_conv_2",
     )(states)
+    states = ApplyLengthMask(name=f"{prefix}_conv_2_mask")((states, mask))
     pooled = MaskedMeanPooling(name=f"{prefix}_pooling")(states, mask=mask)
     return layers.LayerNormalization(
         epsilon=1e-6,
@@ -922,6 +935,11 @@ def pairwise_ranking_loss(
     *,
     minimum_target_difference: float = 0.10,
     group_ids: tf.Tensor | None = None,
+    target_threshold: float | None = None,
+    threshold_pair_weight: float = 1.0,
+    activity_maximum: float | None = None,
+    sequence_lengths: tf.Tensor | None = None,
+    length_tolerance: int = 3,
 ) -> tf.Tensor:
     """Penalize clearly reversed pairs, optionally within matching groups."""
 
@@ -945,9 +963,26 @@ def pairwise_ranking_loss(
         mask &= groups[:, None] == groups[None, :]
     signed_margin = tf.sign(target_difference) * prediction_difference
     losses = tf.boolean_mask(tf.nn.softplus(-signed_margin), mask)
+    if not math.isfinite(threshold_pair_weight) or threshold_pair_weight < 1.0:
+        raise ValueError("threshold_pair_weight must be finite and at least one.")
+    if target_threshold is not None:
+        if not math.isfinite(target_threshold):
+            raise ValueError("Ranking threshold must be finite.")
+        low = target <= tf.cast(target_threshold, target.dtype)
+        crossing = low[:, None] != low[None, :]
+        if activity_maximum is not None:
+            if not math.isfinite(activity_maximum) or activity_maximum < target_threshold or sequence_lengths is None or length_tolerance < 0:
+                raise ValueError("Hard-pair ranking requires a valid activity limit and lengths.")
+            active = target <= tf.cast(activity_maximum, target.dtype)
+            lengths = tf.reshape(sequence_lengths, [-1])
+            near_length = tf.abs(lengths[:, None] - lengths[None, :]) <= length_tolerance
+            crossing = (active[:, None] & active[None, :]) & (~crossing | near_length)
+        weights = tf.boolean_mask(tf.where(crossing, tf.cast(threshold_pair_weight, prediction.dtype), tf.ones_like(signed_margin)), mask)
+    else:
+        weights = tf.ones_like(losses)
     return tf.cond(
         tf.size(losses) > 0,
-        lambda: tf.reduce_mean(losses),
+        lambda: tf.math.divide_no_nan(tf.reduce_sum(losses * weights), tf.reduce_sum(weights)),
         lambda: tf.constant(0.0, dtype=prediction.dtype),
     )
 
@@ -961,6 +996,13 @@ def regression_loss(
     ranking_minimum_difference: float,
     ranking_group_ids: tf.Tensor | None = None,
     sample_weights: tf.Tensor | None = None,
+    ranking_targets_raw: tf.Tensor | None = None,
+    ranking_predictions_raw: tf.Tensor | None = None,
+    ranking_threshold_raw: float | None = None,
+    ranking_threshold_pair_weight: float = 1.0,
+    ranking_activity_max_raw: float | None = None,
+    ranking_lengths: tf.Tensor | None = None,
+    ranking_length_tolerance: int = 3,
 ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor]:
     """Return a robust regression loss with a small ranking term."""
 
@@ -980,11 +1022,20 @@ def regression_loss(
             tf.reduce_sum(per_example_huber * weights),
             tf.reduce_sum(weights),
         )
+    if (ranking_targets_raw is None) != (ranking_predictions_raw is None):
+        raise ValueError("Raw ranking targets and predictions must be supplied together.")
+    if ranking_threshold_raw is not None and ranking_targets_raw is None:
+        raise ValueError("Threshold pair weighting requires raw log targets.")
     ranking = pairwise_ranking_loss(
-        targets,
-        predictions,
+        targets if ranking_targets_raw is None else ranking_targets_raw,
+        predictions if ranking_predictions_raw is None else ranking_predictions_raw,
         minimum_target_difference=ranking_minimum_difference,
         group_ids=ranking_group_ids,
+        target_threshold=ranking_threshold_raw,
+        threshold_pair_weight=ranking_threshold_pair_weight,
+        activity_maximum=ranking_activity_max_raw,
+        sequence_lengths=ranking_lengths,
+        length_tolerance=ranking_length_tolerance,
     )
     total = huber + tf.cast(ranking_weight, huber.dtype) * ranking
     return total, huber, ranking
@@ -1091,6 +1142,7 @@ class DifferentiablePropertyPredictor:
         hc50_metadata_path: str | Path,
         support_path: str | Path | None = None,
         objective_config: RobustObjectiveConfig | None = None,
+        backend: str = "measured",
     ) -> None:
         self.objective_config = objective_config or RobustObjectiveConfig()
         self.mic_model_paths = tuple(
@@ -1143,6 +1195,12 @@ class DifferentiablePropertyPredictor:
             mic_metadata = json.load(handle)
         with self.hc50_metadata_path.open("r", encoding="utf-8") as handle:
             hc50_metadata = json.load(handle)
+        if backend != "measured":
+            raise ValueError("Only the measured-label predictor backend is supported.")
+        if any(metadata.get("target_kind", "measured_label") != "measured_label"
+               for metadata in (mic_metadata, hc50_metadata)):
+            raise ValueError("Only measured-label predictor artifacts are supported.")
+        self.backend = backend
 
         self.species = tuple(str(value) for value in mic_metadata["species_order"])
         self.objective_species = tuple(
@@ -1228,6 +1286,7 @@ class DifferentiablePropertyPredictor:
             self._load_support_artifact(self.support_path)
 
         self.cache_signature = {
+            "backend": backend,
             "adapter_source_sha256": _sha256_file(Path(__file__).resolve()),
             "mic_model_sha256": [
                 _sha256_file(path) for path in self.mic_model_paths
@@ -1509,11 +1568,17 @@ class DifferentiablePropertyPredictor:
             scale=self.objective_config.mic_scale,
             temperature=self.objective_config.target_softplus_temperature,
         )
-        hc50_target_loss = smooth_target_loss(
-            hc50_target - robust_hc50_log,
-            scale=self.objective_config.hc50_scale,
-            temperature=self.objective_config.target_softplus_temperature,
-        )
+        hc50_log_gap = hc50_target - robust_hc50_log
+        if self.objective_config.hc50_saturate_at_target:
+            hc50_target_loss = tf.nn.relu(
+                hc50_log_gap / self.objective_config.hc50_scale
+            )
+        else:
+            hc50_target_loss = smooth_target_loss(
+                hc50_log_gap,
+                scale=self.objective_config.hc50_scale,
+                temperature=self.objective_config.target_softplus_temperature,
+            )
 
         mic_support_distance, mic_support_excess = self._support_distance(
             probabilities,

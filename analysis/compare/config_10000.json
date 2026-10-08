@@ -1,0 +1,285 @@
+{
+  "project_root": "/data/zzt/t233/0-amp_clad/amp_iterative_gen",
+  "comparison_candidate_count": 10000,
+  "phase1": {
+    "our_method": {
+      "source_csv": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_05/generation/final_harvest/final_harvest_candidates.csv",
+      "output_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/our_method",
+      "method": "OurMethod",
+      "ranking_column": "tchebycheff_score"
+    },
+    "random_peptide": {
+      "output_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/random_peptide",
+      "method": "Random",
+      "min_length": 11,
+      "max_length": 19,
+      "seed": 2025,
+      "alphabet": "ACDEFGHIKLMNPQRSTVWY"
+    }
+  },
+  "phase2": {
+    "environment": "hydramp_compare",
+    "source_root": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../pepzoo",
+    "models": [
+      {
+        "method": "HydrAMP",
+        "model": "HydrAMP",
+        "model_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../pepzoo/models/HydrAMP",
+        "pca_path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../pepzoo/models/HydrAMP/pca_decomposer.joblib",
+        "output_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/hydramp",
+        "seed": 2025,
+        "attempts": 64,
+        "prediction_batch_size": 1000,
+        "native_filter": true
+      },
+      {
+        "method": "PepCVAE",
+        "model": "PepCVAE",
+        "model_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../pepzoo/models/PepCVAE",
+        "pca_path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../pepzoo/models/PepCVAE/pca_decomposer.joblib",
+        "output_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/pepcvae",
+        "seed": 2025,
+        "attempts": 1,
+        "prediction_batch_size": 1000,
+        "native_filter": false
+      },
+      {
+        "method": "BasicCVAE",
+        "model": "Basic",
+        "model_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../pepzoo/models/Basic",
+        "pca_path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../pepzoo/models/Basic/pca_decomposer.joblib",
+        "output_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/basic_cvae",
+        "seed": 2025,
+        "attempts": 1,
+        "prediction_batch_size": 1000,
+        "native_filter": false
+      }
+    ]
+  },
+  "phase3": {
+    "softprompt_environment": "softprompt_compare",
+    "softprompt_mclamp": {
+      "source_root": "../softprompt",
+      "base_model_id": "nferruz/ProtGPT2",
+      "base_model_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../model/ProtGPT2",
+      "adapter_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../softprompt/cache/soft/soft_prompt_PROMPT_TUNING_CAUSAL_LM_E200_LR0.0001_BS16_ML128_VT20",
+      "esm_model_id": "facebook/esm2_t33_650M_UR50D",
+      "esm_model_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/assets/esm2_t33_650M_UR50D",
+      "classifier_path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../softprompt/best_model.pt",
+      "output_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/softprompt_mclamp",
+      "raw_count": 30000,
+      "native_reported_count": 9,
+      "generation_batch_size": 50,
+      "scoring_batch_size": 64,
+      "seed": 42,
+      "generation_max_length": 32,
+      "top_k": 500,
+      "repetition_penalty": 1.2,
+      "min_peptide_length": 10,
+      "max_peptide_length": 30,
+      "embedding_length": 30,
+      "device": "cpu"
+    },
+    "hmamp": {
+      "environment": "AMPGen",
+      "archive": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../HMAMP.zip",
+      "data_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/hmamp/work/data",
+      "checkpoint_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/hmamp/work/checkpoints",
+      "output_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/hmamp",
+      "data": {
+        "split_seed": 0
+      },
+      "architecture": {
+        "generator_embedding_size": 300,
+        "generator_hidden_size": 1024,
+        "generator_layer_count": 2,
+        "discriminator_embedding_size": 100,
+        "discriminator_hidden_size": 300,
+        "discriminator_layer_count": 2,
+        "discriminator_dropout": 0.2
+      },
+      "training": {
+        "seed": 0,
+        "device": "cuda:0",
+        "maximum_length": 60,
+        "pretrain_epochs": 10,
+        "pretrain_batch_size": 64,
+        "discriminator_pretrain_epochs": 15,
+        "adversarial_epochs": 50,
+        "generator_steps_per_epoch": 1000,
+        "discriminator_steps_per_epoch": 20,
+        "policy_batch_size": 32,
+        "discriminator_batch_size": 64,
+        "generator_learning_rate": 1e-05,
+        "discriminator_learning_rate": 1e-05,
+        "temperature": 1.0,
+        "reference_slack": 1.05,
+        "gradient_clip_norm": 5.0
+      },
+      "generation": {
+        "raw_count": 20000,
+        "seed": 0,
+        "device": "cuda:0",
+        "minimum_length": 3,
+        "maximum_length": 60,
+        "stopping_rule": "author_random_residue",
+        "selection_mode": "random",
+        "selection_seed": 42,
+        "temperature": 0.5,
+        "generation_batch_size": 64,
+        "scoring_batch_size": 128,
+        "maximum_attempt_factor": 100,
+        "knee_front_count": 10,
+        "ideal_point": [
+          -1.0,
+          0.0
+        ]
+      }
+    }
+  },
+  "phase4": {
+    "lstm": {
+      "environment": "iter",
+      "source_root": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../LSTM_peptides",
+      "expected_revision": "ccc4a5b53f5614b14100c56fe1326cad473d131b",
+      "training_csv": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../LSTM_peptides/training_sequences_noC.csv",
+      "output_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/lstm",
+      "raw_count": 20000,
+      "expected_training_count": 1554,
+      "seed": 42,
+      "epochs": 50,
+      "batch_size": 128,
+      "hidden_size": 256,
+      "layer_count": 2,
+      "dropout": 0.1,
+      "learning_rate": 0.01,
+      "validation_fraction": 0.2,
+      "temperature": 1.25,
+      "minimum_length": 7,
+      "maximum_length": 49,
+      "sampling_batch_size": 256
+    },
+    "pepgan": {
+      "environment": "pepgan_compare",
+      "source_root": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../PepGAN",
+      "expected_revision": "1f11e9f6fe571f8b2fd8b5f3e07ee06ce67bd1d8",
+      "patch_path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/methods/pepgan/generator/compatibility.patch",
+      "output_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/pepgan",
+      "raw_count": 30000,
+      "seed": 42,
+      "pretrain_epochs": 80,
+      "adversarial_epochs": 200,
+      "training_generate_count": 256,
+      "scoring_batch_size": 512,
+      "minimum_length": 3,
+      "maximum_length": 60,
+      "native_reported_count": 6
+    }
+  },
+  "multiobjective_baselines": {
+    "comparison_count": 10000,
+    "moformer": {
+      "environment": "moformer",
+      "environment_file": "versions/baseline/analysis/compare/environments/moformer-environment.yml",
+      "repository_url": "https://github.com/wl-wl/MOFormer.git",
+      "expected_revision": "d25954a99d59e4d5ef3cdfb54831382314eff93a",
+      "work_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/moformer/work",
+      "output_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/moformer",
+      "training": {
+        "epochs": 50,
+        "batch_size": 64,
+        "seed": 42
+      },
+      "generation": {
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48
+        ],
+        "raw_per_seed": 5000
+      },
+      "selection_mode": "random",
+      "selection_seed": 42,
+      "native_scoring": {
+        "base_model_id": "facebook/esm2_t6_8M_UR50D",
+        "batch_size": 128,
+        "minimum_length": 3,
+        "maximum_length": 40,
+        "validation_count": 512,
+        "minimum_mic_correlation": 0.85,
+        "minimum_hemo_correlation": 0.9
+      }
+    },
+    "pepzoo": {
+      "source_root": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/../pepzoo",
+      "expected_revision": "e8d9a71aa3718a3d908a3758a3f7d25c2159a7ad",
+      "output_dir": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/pepzoo",
+      "seed": 42,
+      "case_quotas": {
+        "case1": 3334,
+        "case2": 3333,
+        "case3": 3333
+      }
+    }
+  },
+  "evaluation": {
+    "experiment_root": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_05",
+    "resolved_config": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_05/intermediate/resolved_config.json",
+    "training_reference_csv": "data/processed/pretraining/short_peptides.csv",
+    "training_reference_sequence_column": "sequence",
+    "batch_size": 64,
+    "pareto_coordinates": [
+      "log10(robust_broad_mic_um / mic_target_um)",
+      "log10(hc50_target_um / robust_hc50_um)"
+    ],
+    "hypervolume_reference": [
+      2.0,
+      2.0
+    ],
+    "equal_size_hypervolume_repeats": 100,
+    "equal_size_hypervolume_seed": 2025
+  },
+  "methods": [
+    {
+      "method": "OurMethod",
+      "final_sequences_csv": "versions/baseline/analysis/compare/methods/our_method/output/final_sequences.csv"
+    },
+    {
+      "method": "Random",
+      "final_sequences_csv": "versions/baseline/analysis/compare/methods/random_peptide/output/final_sequences.csv"
+    },
+    {
+      "method": "LSTM",
+      "final_sequences_csv": "versions/baseline/analysis/compare/methods/lstm/output/final_sequences.csv"
+    },
+    {
+      "method": "PepGAN",
+      "final_sequences_csv": "versions/baseline/analysis/compare/methods/pepgan/output/final_sequences.csv"
+    },
+    {
+      "method": "HydrAMP",
+      "final_sequences_csv": "versions/baseline/analysis/compare/methods/hydramp/output/final_sequences.csv"
+    },
+    {
+      "method": "PepCVAE",
+      "final_sequences_csv": "versions/baseline/analysis/compare/methods/pepcvae/output/final_sequences.csv"
+    },
+    {
+      "method": "BasicCVAE",
+      "final_sequences_csv": "versions/baseline/analysis/compare/methods/basic_cvae/output/final_sequences.csv"
+    },
+    {
+      "method": "SoftPrompt-MCLAMP",
+      "final_sequences_csv": "versions/baseline/analysis/compare/methods/softprompt_mclamp/output/final_sequences.csv"
+    },
+    {
+      "method": "HMAMP",
+      "final_sequences_csv": "versions/baseline/analysis/compare/methods/hmamp/output/final_sequences.csv"
+    }
+  ],
+  "results_dir": "versions/baseline/analysis/compare/results"
+}

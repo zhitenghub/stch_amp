@@ -19,3 +19,15 @@ The archive does not include the authors' final generator or their Prot-BERT
 attribute predictors. This is therefore a method reproduction trained from
 the released data, not inference from an author checkpoint. That distinction,
 all settings, and checkpoint hashes are written to the output metadata.
+
+The 10,000-candidate config uses `author_random_residue` stopping: choose a
+random prime residue and a random stopping residue from the released 26-letter
+alphabet for each sequence. The prime is input only and the stopping residue
+is retained, matching the released `Generator.generate()` implementation.
+The upstream loop permits `maximum_length - 1` output residues (59 for a limit
+of 60). Special BOS/EOS/PAD tokens are excluded from this sampling mode.
+Training continues to use the existing EOS rule; this is a generation-only
+compatibility mode for the locally trained checkpoint, not a complete author
+model reproduction. `selection_mode=random` samples the final comparison set
+without replacement, independently of native scores. Both stopping and
+selection modes, and candidate/final length histograms, are saved in metadata.

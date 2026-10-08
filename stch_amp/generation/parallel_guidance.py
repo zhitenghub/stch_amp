@@ -113,6 +113,8 @@ def _run_shard(
     *,
     preference_offset: int,
     total_count: int,
+    checkpoint_steps: Sequence[int] = (),
+    row_seeds: np.ndarray | None = None,
 ) -> LatentGuidanceResult:
     with tf.device(worker.device):
         key = (config, latents.shape[1])
@@ -121,6 +123,11 @@ def _run_shard(
             worker.kernels[key] = LatentGuidanceKernel(
                 worker.decoder, worker.predictor, config, latents.shape[1],
             )
+        optional = {}
+        if checkpoint_steps:
+            optional["checkpoint_steps"] = checkpoint_steps
+        if row_seeds is not None:
+            optional["row_seeds"] = row_seeds[shard.start:shard.stop]
         return optimize_latents(
             worker.decoder,
             worker.predictor,
@@ -130,6 +137,7 @@ def _run_shard(
             preference_offset=preference_offset + shard.start,
             gradient_scale=shard.size / total_count,
             kernel=worker.kernels[key],
+            **optional,
         )
 
 
@@ -218,11 +226,30 @@ def _merge_results(
         if not summary.applied
     )
     devices = tuple(dict.fromkeys(summary.device for summary in summaries))
+    initial_sequences = tuple(
+        sequence for _, _, result in ordered for sequence in result.initial_sequences
+    )
+    scored_sequences = tuple(
+        sequence for _, _, result in ordered for sequence in result.scored_sequences
+    )
+    audit = {}
+    if initial_sequences or scored_sequences:
+        if len(initial_sequences) != len(original_latents) or len(scored_sequences) != len(original_latents):
+            raise RuntimeError("Guidance shards returned incomplete scored sequences.")
+        for name in ("scored_lengths", "row_seeds", "best_steps"):
+            parts = [getattr(result, name) for _, _, result in ordered]
+            if any(part is None for part in parts):
+                raise RuntimeError(f"Guidance shard is missing {name}.")
+            audit[name] = np.concatenate(parts)
+        audit.update(initial_sequences=initial_sequences, scored_sequences=scored_sequences)
     if failed:
         reason = ";".join(
             f"shard_{summary.shard}:{summary.reason or 'not_applied'}"
             for summary in failed
         )
+        if audit:
+            audit["scored_sequences"] = initial_sequences
+            audit["best_steps"] = np.zeros(len(original_latents), dtype=np.int32)
         guidance = LatentGuidanceResult(
             np.asarray(original_latents, dtype=np.float32).copy(),
             False,
@@ -232,6 +259,7 @@ def _merge_results(
             0.0,
             0.0,
             (),
+            **audit,
         )
         return ShardedGuidanceResult(
             guidance,
@@ -257,6 +285,27 @@ def _merge_results(
         [result.latents for _, _, result in ordered],
         axis=0,
     )
+    checkpoint_keys = tuple(
+        step for step, _ in ordered[0][2].checkpoint_latents
+    )
+    if any(
+        tuple(step for step, _ in result.checkpoint_latents) != checkpoint_keys
+        for _, _, result in ordered[1:]
+    ):
+        raise RuntimeError("Guidance shards returned different checkpoints.")
+    merged_checkpoints = tuple(
+        (
+            step,
+            np.concatenate(
+                [
+                    dict(result.checkpoint_latents)[step]
+                    for _, _, result in ordered
+                ],
+                axis=0,
+            ),
+        )
+        for step in checkpoint_keys
+    )
     if merged_latents.shape != original_latents.shape:
         raise RuntimeError("Merged latent shards do not match the input shape.")
     if not np.all(np.isfinite(merged_latents)):
@@ -272,6 +321,8 @@ def _merge_results(
         (),
         actual_steps=max(result.actual_steps for _, result in weighted_results),
         stop_reason="see_shards",
+        checkpoint_latents=merged_checkpoints,
+        **audit,
     )
     return ShardedGuidanceResult(
         guidance,
@@ -290,6 +341,8 @@ def optimize_latents_sharded(
     *,
     guidance_batch_size: int,
     preference_offset: int = 0,
+    checkpoint_steps: Sequence[int] = (),
+    row_seeds: np.ndarray | None = None,
 ) -> ShardedGuidanceResult:
     """Optimize fixed logical shards on one or more device workers."""
 
@@ -310,6 +363,10 @@ def optimize_latents_sharded(
         raise ValueError("latents must be a non-empty [N, latent_dim] array.")
     if sequence_lengths.shape != (len(values),):
         raise ValueError("lengths must align with latents.")
+    if row_seeds is not None:
+        row_seeds = np.asarray(row_seeds)
+        if row_seeds.shape != (len(values),) or not np.issubdtype(row_seeds.dtype, np.integer):
+            raise ValueError("row_seeds must contain one integer per latent row.")
     if not np.all(np.isfinite(values)):
         raise ValueError("latents contain non-finite values.")
     shards = split_guidance_shards(len(values), guidance_batch_size)
@@ -353,6 +410,8 @@ def optimize_latents_sharded(
                     shard_config,
                     preference_offset=preference_offset,
                     total_count=len(values),
+                    checkpoint_steps=checkpoint_steps,
+                    row_seeds=row_seeds,
                 )
                 completed.append((shard, worker, result))
                 if progress is not None:
@@ -384,6 +443,8 @@ def optimize_latents_sharded(
                     shard_config,
                     preference_offset=preference_offset,
                     total_count=len(values),
+                    checkpoint_steps=checkpoint_steps,
+                    row_seeds=row_seeds,
                 )
                 futures[future] = (shard, worker)
             for future in as_completed(futures):

@@ -77,6 +77,7 @@ class CandidateGenerationConfig:
     feedback_solver_time_limit: float = 30.0
     prefer_short_sequences: bool = False
     preferred_max_length: int = 35
+    decoder_rng_mode: str = "shared"
 
     def __post_init__(self) -> None:
         _positive_integer("recent_feedback_cycles", self.recent_feedback_cycles)
@@ -91,6 +92,8 @@ class CandidateGenerationConfig:
             raise ValueError("feedback_solver_time_limit must be positive and finite.")
         if not isinstance(self.prefer_short_sequences, bool):
             raise TypeError("prefer_short_sequences must be boolean.")
+        if self.decoder_rng_mode not in {"shared", "per_row"}:
+            raise ValueError("decoder_rng_mode must be shared or per_row.")
         _positive_integer("preferred_max_length", self.preferred_max_length)
         for name in (
             "proposal_batch_size",

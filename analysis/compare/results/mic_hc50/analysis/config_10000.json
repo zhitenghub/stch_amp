@@ -1,0 +1,67 @@
+{
+  "default_experiment": "experiment_05",
+  "comparison_count": 10000,
+  "maximum_length": 40,
+  "batch_size": 64,
+  "our_method": {
+    "method": "OurMethod",
+    "path_template": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_05/generation/final_harvest/final_harvest_candidates.csv",
+    "ranking_column": ""
+  },
+  "baselines": [
+    {
+      "method": "Random",
+      "path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/random_peptide/final_sequences.csv",
+      "show_in_figures": true
+    },
+    {
+      "method": "LSTM",
+      "path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/lstm/final_sequences.csv",
+      "show_in_figures": true
+    },
+    {
+      "method": "PepGAN",
+      "path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/pepgan/final_sequences.csv",
+      "show_in_figures": true
+    },
+    {
+      "method": "HydrAMP",
+      "path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/hydramp/final_sequences.csv",
+      "show_in_figures": true
+    },
+    {
+      "method": "PepCVAE",
+      "path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/pepcvae/final_sequences.csv",
+      "show_in_figures": true
+    },
+    {
+      "method": "BasicCVAE",
+      "path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/basic_cvae/final_sequences.csv",
+      "show_in_figures": true
+    },
+    {
+      "method": "MOFormer",
+      "path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/moformer/final_sequences.csv",
+      "show_in_figures": true
+    },
+    {
+      "method": "PepZOO",
+      "path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/pepzoo/final_sequences.csv",
+      "show_in_figures": true
+    }
+  ],
+  "assets": {
+    "esampmic_root": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/external/esampmic",
+    "hemopi2_root": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/external/hemopi2/upstream",
+    "prott5_root": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/external/esampmic/prot_t5_xl_half_uniref50_enc",
+    "prott5_revision": "94a6abc029ae13029317b140b7424e012bf8dfbf"
+  },
+  "validation": {
+    "minimum_embedding_cosine": 0.999,
+    "maximum_embedding_mean_absolute_error": 0.02
+  },
+  "cache_path": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/results/mic_hc50/analysis/cache/predictions_10000.csv",
+  "output_root": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/outputs/experiment_05/analysis/figure_04_10000/scoring",
+  "use_all_eligible": true,
+  "minimum_length": 3
+}

@@ -53,6 +53,26 @@ python -m compare.results.mic_hc50.analysis.run --experiment experiment_15 --ove
 
 ## 输入边界
 
+### experiment_05 全量 10000 条比较
+
+在 `/data/zzt/t233/0-amp_clad` 运行以下单条命令，执行冻结模型评分及图4绘制：
+
+```bash
+conda run --no-capture-output -n iter python -m amp_iterative_gen.analysis.figure4_experiment05 all10000
+```
+
+该入口使用 `config_10000.json`，核对每组原始输入恰好 10000 条，并以
+`use_all_eligible=true` 保留过滤后的全部序列，不排序、不补抽。超过 40 aa
+直接舍弃；同时按 `minimum_length=3` 舍弃无法完整计算 HemoPI2 二肽和
+三肽特征的序列（本次为 PepZOO 的 R、C、LC）。排除 HMAMP 和
+SoftPrompt-MCLAMP，保留 Random 基线。LSTM 评价 9909 条、PepGAN 8932 条、
+PepZOO 9997 条，其余六组各 10000 条，共 88838 条。
+达标率的分母为各组实际评价数量。
+
+新图及过滤统计位于 `outputs/experiment_05/analysis/figure_04_10000/`；
+该目录的 `scoring/experiment_05/` 保存逐序列预测、MIC/HC50 汇总和模型校验。
+原来的 2000 条比较结果保留。以下默认输入说明适用于旧固定队列配置。
+
 只有由 20 种标准氨基酸组成且长度不超过 40 aa 的非空序列进入评分。超过 40 aa 的序列直接排除，不截断；排除数只记录在 `run.json`，不增加到最终结果表。当前队列中 LSTM 排除 26 条、PepGAN 排除 458 条。HMAMP 因现有本地重建输出不可信，未纳入本轮 MIC/HC50 比较。
 
 ## 输出

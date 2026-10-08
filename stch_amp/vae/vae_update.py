@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from hashlib import sha256
 import json
 import math
 import random
@@ -22,6 +23,7 @@ from ..sequence.fasta_utils import (
     normalize_sequence,
 )
 from ..sequence.peptide_features import low_complexity_penalty
+from ..sequence.similarity_groups import kmer_jaccard_groups
 from .decoder_utils import DECODER_LENGTH_MODE, sample_decoder
 from .tchebycheff import (
     TchebycheffConfig,
@@ -52,6 +54,17 @@ class VAEUpdateConfig:
     fixed_feedback_count: int | None = None
     # In this mode fixed_feedback_count is the complete generated training set.
     generated_feedback_only: bool = False
+    empirical_replay_manifest_path: str | None = None
+    empirical_replay_fraction: float = 0.0
+    empirical_replay_mic_max_um: float = 10.0
+    empirical_replay_validation_fraction: float = 0.20
+    empirical_replay_kmer_size: int = 3
+    empirical_replay_jaccard_threshold: float = 0.5
+    empirical_replay_species: tuple[str, ...] = (
+        "Escherichia coli",
+        "Pseudomonas aeruginosa",
+        "Staphylococcus aureus",
+    )
     min_training_size: int = 1024
     validation_fraction: float = 0.10
     seed: int = 23
@@ -166,6 +179,32 @@ class VAEUpdateConfig:
                 "Current and historical candidate fractions must leave room "
                 "for short-peptide replay."
             )
+        empirical_fraction = float(self.empirical_replay_fraction)
+        if (
+            not math.isfinite(empirical_fraction)
+            or not 0.0 <= empirical_fraction < 0.5
+        ):
+            raise ValueError("empirical_replay_fraction must be in [0, 0.5).")
+        if empirical_fraction > 0.0 and not self.empirical_replay_manifest_path:
+            raise ValueError(
+                "empirical_replay_manifest_path is required when empirical replay is enabled."
+            )
+        mic_threshold = float(self.empirical_replay_mic_max_um)
+        if not math.isfinite(mic_threshold) or mic_threshold <= 0.0:
+            raise ValueError("empirical_replay_mic_max_um must be positive and finite.")
+        validation_fraction = float(self.empirical_replay_validation_fraction)
+        if not math.isfinite(validation_fraction) or not 0.0 < validation_fraction < 0.5:
+            raise ValueError("empirical_replay_validation_fraction must be in (0, 0.5).")
+        if self.empirical_replay_kmer_size < 1:
+            raise ValueError("empirical_replay_kmer_size must be positive.")
+        if not math.isfinite(self.empirical_replay_jaccard_threshold) or not (
+            0.0 < self.empirical_replay_jaccard_threshold <= 1.0
+        ):
+            raise ValueError("empirical_replay_jaccard_threshold must be in (0, 1].")
+        species = tuple(str(value) for value in self.empirical_replay_species)
+        if not species or len(species) != len(set(species)):
+            raise ValueError("empirical_replay_species must be non-empty and unique.")
+        object.__setattr__(self, "empirical_replay_species", species)
         if (
             not math.isfinite(no_history_fraction)
             or not 0.0 < no_history_fraction < 1.0
@@ -190,11 +229,256 @@ class VAEUpdateResult:
     reasons: tuple[str, ...] = field(default_factory=tuple)
 
 
+@dataclass(frozen=True)
+class EmpiricalActivityReplay:
+    """Sequence-only replay pools built from held-in measured MIC rows."""
+
+    training_by_species: Mapping[str, tuple[tuple[str, int], ...]]
+    validation_sequences: tuple[str, ...]
+    group_by_sequence: Mapping[str, int]
+    metrics: Mapping[str, object]
+
+
+def load_empirical_activity_replay(
+    manifest_path: str | Path,
+    *,
+    species: Sequence[str],
+    mic_max_um: float,
+    max_length: int,
+    validation_fraction: float,
+    kmer_size: int,
+    jaccard_threshold: float,
+    seed: int,
+) -> EmpiricalActivityReplay:
+    """Prepare balanced, similarity-isolated active sequence replay pools."""
+
+    path = Path(manifest_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"MIC replay manifest was not found: {path}")
+    requested_species = tuple(str(value) for value in species)
+    if not requested_species or len(requested_species) != len(set(requested_species)):
+        raise ValueError("species must contain unique, non-empty names.")
+    if not math.isfinite(float(mic_max_um)) or mic_max_um <= 0.0:
+        raise ValueError("mic_max_um must be positive and finite.")
+    if max_length < 1:
+        raise ValueError("max_length must be positive.")
+    if not 0.0 < validation_fraction < 0.5:
+        raise ValueError("validation_fraction must be in (0, 0.5).")
+
+    required_columns = {"Sequence", "Species", "MIC_uM", "Split"}
+    splits_by_sequence: dict[str, set[str]] = {}
+    active_by_species: dict[str, dict[str, float]] = {
+        name: {} for name in requested_species
+    }
+    with path.open("r", newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        missing = required_columns.difference(reader.fieldnames or ())
+        if missing:
+            raise ValueError(
+                f"MIC replay manifest is missing columns: {sorted(missing)}"
+            )
+        for row in reader:
+            sequence = normalize_sequence(row["Sequence"])
+            if not sequence or len(sequence) > max_length:
+                continue
+            split = str(row["Split"]).strip().lower()
+            splits_by_sequence.setdefault(sequence, set()).add(split)
+            species_name = str(row["Species"]).strip()
+            if species_name not in active_by_species or split != "train":
+                continue
+            if not is_standard_sequence(sequence):
+                continue
+            try:
+                mic_um = float(row["MIC_uM"])
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Invalid MIC_uM value for sequence {sequence!r}."
+                ) from error
+            if not math.isfinite(mic_um) or mic_um <= 0.0:
+                raise ValueError(f"MIC_uM must be positive for {sequence!r}.")
+            if mic_um <= mic_max_um:
+                existing = active_by_species[species_name].get(sequence)
+                active_by_species[species_name][sequence] = (
+                    mic_um if existing is None else min(existing, mic_um)
+                )
+
+    held_in_by_species: dict[str, list[str]] = {}
+    for name in requested_species:
+        held_in_by_species[name] = sorted(
+            sequence
+            for sequence in active_by_species[name]
+            if splits_by_sequence.get(sequence) == {"train"}
+        )
+        if len(held_in_by_species[name]) < 2:
+            raise ValueError(
+                f"Too few training-only active MIC sequences for {name!r}."
+            )
+    all_sequences = sorted(
+        {
+            sequence
+            for sequences in held_in_by_species.values()
+            for sequence in sequences
+        }
+    )
+    grouping = kmer_jaccard_groups(
+        all_sequences,
+        kmer_size=kmer_size,
+        jaccard_threshold=jaccard_threshold,
+    )
+    group_by_sequence = dict(zip(all_sequences, grouping.labels.tolist()))
+    unique_groups = np.unique(grouping.labels)
+    rng = np.random.default_rng(seed)
+    shuffled_groups = rng.permutation(unique_groups)
+    validation_group_count = min(
+        len(unique_groups) - 1,
+        max(1, int(round(len(unique_groups) * validation_fraction))),
+    )
+    validation_groups = set(
+        int(value) for value in shuffled_groups[:validation_group_count]
+    )
+
+    def species_coverage(group_ids: set[int], name: str) -> int:
+        return sum(
+            group_by_sequence[sequence] in group_ids
+            for sequence in held_in_by_species[name]
+        )
+
+    for name in requested_species:
+        if species_coverage(validation_groups, name) == 0:
+            candidates = [
+                int(group_by_sequence[sequence])
+                for sequence in held_in_by_species[name]
+                if group_by_sequence[sequence] not in validation_groups
+            ]
+            if not candidates:
+                raise ValueError(
+                    f"No held-out similarity group remains for {name!r}."
+                )
+            validation_groups.add(candidates[0])
+    training_groups = set(int(value) for value in unique_groups).difference(
+        validation_groups
+    )
+    training_by_species = {
+        name: tuple(
+            (sequence, int(group_by_sequence[sequence]))
+            for sequence in held_in_by_species[name]
+            if group_by_sequence[sequence] in training_groups
+        )
+        for name in requested_species
+    }
+    if any(not values for values in training_by_species.values()):
+        raise ValueError("Similarity split left a target species without replay data.")
+    validation_sequences = tuple(
+        sequence
+        for sequence in all_sequences
+        if group_by_sequence[sequence] in validation_groups
+    )
+    nontraining_sequences = {
+        sequence
+        for sequence, sequence_splits in splits_by_sequence.items()
+        if sequence_splits != {"train"}
+    }
+    excluded_active_sequences = {
+        sequence
+        for values in active_by_species.values()
+        for sequence in values
+        if sequence in nontraining_sequences
+    }
+    metrics: dict[str, object] = {
+        "source_manifest": str(path.resolve()),
+        "source_manifest_sha256": _file_sha256(path),
+        "species": {
+            name: {
+                "training_unique_sequences": len(training_by_species[name]),
+                "training_similarity_groups": len(
+                    {group_id for _, group_id in training_by_species[name]}
+                ),
+                "validation_unique_sequences": sum(
+                    sequence in held_in_by_species[name]
+                    for sequence in validation_sequences
+                ),
+            }
+            for name in requested_species
+        },
+        "unique_training_sequences": len(
+            {
+                sequence
+                for values in training_by_species.values()
+                for sequence, _ in values
+            }
+        ),
+        "unique_validation_sequences": len(validation_sequences),
+        "training_similarity_groups": len(training_groups),
+        "validation_similarity_groups": len(validation_groups),
+        "excluded_active_sequences_overlapping_nontraining_splits": len(
+            excluded_active_sequences
+        ),
+        "mic_max_um": float(mic_max_um),
+        "maximum_length": int(max_length),
+        "kmer_size": int(kmer_size),
+        "jaccard_threshold": float(jaccard_threshold),
+        "validation_fraction": float(validation_fraction),
+        "sampling": "equal species quotas, then equal similarity-group probability",
+    }
+    return EmpiricalActivityReplay(
+        training_by_species=training_by_species,
+        validation_sequences=validation_sequences,
+        group_by_sequence=group_by_sequence,
+        metrics=metrics,
+    )
+
+
+def sample_empirical_activity_sequences(
+    training_by_species: Mapping[str, Sequence[tuple[str, int]]],
+    *,
+    count: int,
+    excluded_sequences: Sequence[str],
+    seed: int,
+) -> list[str]:
+    """Sample measured active sequences equally by species and homology group."""
+
+    if count < 0:
+        raise ValueError("count must be non-negative.")
+    if count == 0:
+        return []
+    excluded = set(excluded_sequences)
+    species = tuple(sorted(training_by_species))
+    if not species:
+        raise ValueError("training_by_species must not be empty.")
+    rng = np.random.default_rng(seed)
+    quotas = np.full(len(species), count // len(species), dtype=np.int32)
+    quotas[: count % len(species)] += 1
+    sampled: list[str] = []
+    for name, quota in zip(species, quotas):
+        groups: dict[int, list[str]] = {}
+        for sequence, group_id in training_by_species[name]:
+            if sequence not in excluded:
+                groups.setdefault(int(group_id), []).append(sequence)
+        if not groups:
+            raise ValueError(
+                f"No eligible empirical activity replay remains for {name!r}."
+            )
+        group_ids = np.asarray(sorted(groups), dtype=np.int32)
+        selected_groups = rng.choice(group_ids, size=int(quota), replace=True)
+        for group_id in selected_groups:
+            candidates = groups[int(group_id)]
+            sampled.append(candidates[int(rng.integers(len(candidates)))])
+    return sampled
+
+
 def _normalized_edit_distance(left: str, right: str) -> float:
     """Exact unit-cost edit distance divided by the longer sequence length."""
     if left == right:
         return 0.0
     return Levenshtein.distance(left, right) / max(len(left), len(right))
+
+
+def _file_sha256(path: Path) -> str:
+    digest = sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _cluster_count(sequences: Sequence[str], identity_threshold: float) -> int:
@@ -775,6 +1059,7 @@ def update_vae(
     historical_sequences: Sequence[str] = (),
     historical_preference_indices: Sequence[int] | np.ndarray | None = None,
     generated_validation_sequences: Sequence[str] = (),
+    empirical_activity_replay: EmpiricalActivityReplay | None = None,
     config: VAEUpdateConfig | None = None,
     guidance_config: TchebycheffConfig | None = None,
     strategy: object | None = None,
@@ -909,7 +1194,90 @@ def update_vae(
             np.full(source_counts.replay, -1, dtype=np.int32),
         ]
     )
-    permutation = rng.permutation(total)
+    activity_validation_sequences: list[str] = []
+    activity_replay_count = 0
+    sampled_activity_sequences: list[str] = []
+    activity_training_by_species: dict[str, tuple[tuple[str, int], ...]] = {}
+    if config.empirical_replay_fraction > 0.0:
+        if empirical_activity_replay is None:
+            raise ValueError(
+                "An empirical activity replay pool is required by the VAE update config."
+            )
+        training_activity_sequences = {
+            sequence
+            for values in empirical_activity_replay.training_by_species.values()
+            for sequence, _ in values
+        }
+        held_out_activity_sequences = set(
+            empirical_activity_replay.validation_sequences
+        )
+        blocked_sequences = candidate_set | set(validation_sequences)
+        combined_sequences = sorted(
+            training_activity_sequences
+            | held_out_activity_sequences
+            | blocked_sequences
+        )
+        grouping = kmer_jaccard_groups(
+            combined_sequences,
+            kmer_size=config.empirical_replay_kmer_size,
+            jaccard_threshold=config.empirical_replay_jaccard_threshold,
+        )
+        group_by_sequence = dict(
+            zip(combined_sequences, grouping.labels.tolist())
+        )
+        blocked_groups = {
+            int(group_by_sequence[sequence])
+            for sequence in blocked_sequences
+            if sequence in group_by_sequence
+        }
+        validation_groups = {
+            int(group_by_sequence[sequence])
+            for sequence in held_out_activity_sequences
+        }.difference(blocked_groups)
+        activity_validation_sequences = sorted(
+            sequence
+            for sequence in held_out_activity_sequences
+            if int(group_by_sequence[sequence]) in validation_groups
+        )
+        excluded_groups = blocked_groups | validation_groups
+        activity_training_by_species = {
+            name: tuple(
+                (sequence, int(group_by_sequence[sequence]))
+                for sequence, _ in values
+                if int(group_by_sequence[sequence]) not in excluded_groups
+            )
+            for name, values in empirical_activity_replay.training_by_species.items()
+        }
+        if not activity_validation_sequences:
+            raise ValueError(
+                "Empirical activity replay has no similarity-isolated validation sequences."
+            )
+        activity_replay_count = int(
+            round(
+                len(training_sequences)
+                * config.empirical_replay_fraction
+                / (1.0 - config.empirical_replay_fraction)
+            )
+        )
+        sampled_activity_sequences = sample_empirical_activity_sequences(
+            activity_training_by_species,
+            count=activity_replay_count,
+            excluded_sequences=(),
+            seed=config.seed + 104729,
+        )
+        training_sequences.extend(sampled_activity_sequences)
+        training_preferences = np.concatenate(
+            [
+                training_preferences,
+                np.full(activity_replay_count, -1, dtype=np.int32),
+            ]
+        )
+    elif empirical_activity_replay is not None:
+        raise ValueError(
+            "Empirical activity replay data were supplied while its fraction is zero."
+        )
+    total_training_examples = len(training_sequences)
+    permutation = rng.permutation(total_training_examples)
     training_sequences = [training_sequences[int(index)] for index in permutation]
     training_preferences = training_preferences[permutation]
     property_mask = training_preferences >= 0
@@ -917,6 +1285,14 @@ def update_vae(
     validation_tokens = encode_sequences(
         validation_sequences,
         max_length=config.max_length,
+    )
+    activity_validation_tokens = (
+        encode_sequences(
+            activity_validation_sequences,
+            max_length=config.max_length,
+        )
+        if activity_validation_sequences
+        else None
     )
 
     preparation_seconds = perf_counter() - update_started
@@ -950,9 +1326,9 @@ def update_vae(
     history: list[dict[str, float | int]] = []
     step_seconds: list[float] = []
     training_started = perf_counter()
-    batches_per_epoch = math.ceil(total / config.batch_size)
+    batches_per_epoch = math.ceil(total_training_examples / config.batch_size)
     for epoch in range(1, config.epochs + 1):
-        epoch_order = rng.permutation(total)
+        epoch_order = rng.permutation(total_training_examples)
         sums = {"loss": 0.0, "reconstruction": 0.0, "kl": 0.0, "property": 0.0}
         progress = None
         if config.show_progress:
@@ -961,7 +1337,7 @@ def update_vae(
                 stateful_metrics=["loss", "property"],
             )
         for batch_number, start in enumerate(
-            range(0, total, config.batch_size),
+            range(0, total_training_examples, config.batch_size),
             start=1,
         ):
             indices = epoch_order[start : start + config.batch_size]
@@ -1016,6 +1392,16 @@ def update_vae(
     validation_started = perf_counter()
     reconstruction = _reconstruction_loss(encoder, decoder, validation_tokens)
     kl = _mean_kl(encoder, validation_tokens)
+    activity_reconstruction = (
+        _reconstruction_loss(encoder, decoder, activity_validation_tokens)
+        if activity_validation_tokens is not None
+        else None
+    )
+    activity_kl = (
+        _mean_kl(encoder, activity_validation_tokens)
+        if activity_validation_tokens is not None
+        else None
+    )
     validation_seconds = perf_counter() - validation_started
     reasons: list[str] = []
     if not math.isfinite(reconstruction):
@@ -1024,7 +1410,17 @@ def update_vae(
         reasons.append("updated_latent_kl_nonfinite")
     elif kl / max(latent_dim, 1) < config.min_kl_per_dimension:
         reasons.append("latent_kl_below_minimum")
-    candidate_references = [*current, *historical]
+    if activity_reconstruction is not None and not math.isfinite(activity_reconstruction):
+        reasons.append("empirical_activity_validation_reconstruction_nonfinite")
+    if activity_kl is not None and not math.isfinite(activity_kl):
+        reasons.append("empirical_activity_validation_kl_nonfinite")
+    candidate_references = [
+        *current,
+        *historical,
+        *(empirical_activity_replay.validation_sequences
+          if empirical_activity_replay is not None else ()),
+        *sampled_activity_sequences,
+    ]
     diagnostics_started = perf_counter()
     generation = _generation_metrics(
         decoder,
@@ -1061,7 +1457,25 @@ def update_vae(
         "training_function_trace_count": distributed_step.experimental_get_tracing_count(),
         "training_replicas": replica_count,
         "accepted": not reasons,
-        "training_examples": total,
+        "training_examples": total_training_examples,
+        "generated_feedback_training_examples": total,
+        "empirical_activity_replay_training_examples": activity_replay_count,
+        "empirical_activity_replay_training_fraction": (
+            activity_replay_count / total_training_examples
+            if total_training_examples else 0.0
+        ),
+        "empirical_activity_unique_sequences_used": len(
+            set(sampled_activity_sequences)
+        ),
+        "empirical_activity_validation_examples": len(
+            activity_validation_sequences
+        ),
+        "empirical_activity_validation_reconstruction_loss": activity_reconstruction,
+        "empirical_activity_validation_kl_loss": activity_kl,
+        "empirical_activity_source": (
+            dict(empirical_activity_replay.metrics)
+            if empirical_activity_replay is not None else None
+        ),
         "generated_feedback_only": config.generated_feedback_only,
         "training_sequences": training_sequences if config.generated_feedback_only else None,
         "validation_sequences": validation_sequences if config.generated_feedback_only else None,
@@ -1101,6 +1515,8 @@ def update_vae(
         "epochs_completed": len(history),
         "updated_reconstruction_loss": reconstruction,
         "updated_kl_loss": kl,
+        "empirical_activity_validation_reconstruction_loss": activity_reconstruction,
+        "empirical_activity_validation_kl_loss": activity_kl,
         "updated_generation": generation,
         "training_history": history,
     }
@@ -1112,7 +1528,8 @@ def update_vae(
         "source_decoder": str(decoder_path.resolve()),
         "loss": (
             "reconstruction + beta * KL + property_loss_weight * "
-            "smooth_Tchebycheff(fixed_scale_softplus_MIC, fixed_scale_softplus_HC50)"
+            "smooth_Tchebycheff(configured robust MIC/HC50 objectives); "
+            "measured activity replay uses reconstruction + beta * KL only"
         ),
         "property_loss_scope": (
             "current-cycle and historical candidates; original preference "
@@ -1123,6 +1540,10 @@ def update_vae(
             "cycles in the same run"
         ),
         "short_peptide_replay_scope": "disabled" if config.generated_feedback_only else "reconstruction and KL only",
+        "empirical_activity_replay_scope": (
+            "balanced measured MIC training rows; reconstruction and KL only"
+            if empirical_activity_replay is not None else "disabled"
+        ),
         "validation_scope": (
             "held-out generated candidates, excluded from every feedback set in this run"
             if config.generated_feedback_only else
@@ -1152,8 +1573,11 @@ def update_vae(
 
 
 __all__ = [
+    "EmpiricalActivityReplay",
     "VAEUpdateConfig",
     "VAEUpdateResult",
+    "load_empirical_activity_replay",
+    "sample_empirical_activity_sequences",
     "sample_replay_sequences",
     "sequence_set_metrics",
     "update_vae",

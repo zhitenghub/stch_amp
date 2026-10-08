@@ -18,7 +18,7 @@ from stch_amp.gen_iter import (
 from stch_amp.generation.candidate_evaluator import EvaluationBatch
 from stch_amp.generation.candidate_quality import CandidateQualityConfig
 from stch_amp.predictors.property_model import RobustObjectiveConfig
-from stch_amp.vae.decoder_utils import infer_decoder_lengths
+from stch_amp.vae.decoder_utils import infer_decoder_lengths, sample_decoder
 from stch_amp.vae.tchebycheff import (
     LatentGuidanceResult,
     TchebycheffConfig,
@@ -56,6 +56,24 @@ def test_decoder_lengths_follow_first_terminal_prediction():
     logits[2, 0, 0] = 1.0
 
     assert infer_decoder_lengths(logits).tolist() == [3, 5, 0]
+
+
+def test_per_row_decoder_seeds_isolate_sampling_from_other_rows_lengths():
+    logits = np.zeros((2, 5, 21), dtype=np.float32)
+
+    class FakeDecoder:
+        def predict(self, z, verbose=0):
+            return logits
+
+    latent = np.zeros((2, 4), dtype=np.float32)
+    seeds = np.asarray([101, 202], dtype=np.uint32)
+    first = sample_decoder(
+        FakeDecoder(), latent, lengths=np.asarray([1, 4]), row_seeds=seeds,
+    )
+    second = sample_decoder(
+        FakeDecoder(), latent, lengths=np.asarray([3, 4]), row_seeds=seeds,
+    )
+    assert first[1] == second[1]
 
 
 def test_population_result_requires_aligned_finite_latents():
@@ -252,6 +270,7 @@ def test_directional_generation_optimizes_each_latent_batch(monkeypatch):
         property_predictor=object(),
         tchebycheff_config=TchebycheffConfig(
             steps=1, min_steps=1,
+            guidance_input_mode="soft",
             show_progress=False,
         ),
         latent_dim=4,
@@ -273,6 +292,41 @@ def test_directional_generation_optimizes_each_latent_batch(monkeypatch):
     assert result.latent_history
     assert result.sampled_latents.shape == (len(result.sequences), 4)
     assert len(result.raw_sequences) == result.latent_guidance["decoded_count"]
+
+
+def test_hard_generation_emits_retained_scored_sequences_without_resampling(monkeypatch):
+    import stch_amp.gen_iter as pipeline
+    from stch_amp.vae.tchebycheff import LatentGuidanceResult
+
+    class Decoder:
+        input_shape = (None, 2)
+        output_shape = (None, 5, 21)
+
+        def predict(self, latents, verbose=0):
+            logits = np.zeros((len(latents), 5, 21), np.float32)
+            logits[..., 0] = -10.
+            logits[:, 3, 0] = 10.
+            return logits
+
+    expected = ('AAK', 'ACK', 'ADK', 'AEK')
+
+    def optimize(decoder, predictor, latents, lengths, config, **kwargs):
+        assert len(kwargs['row_seeds']) == len(latents)
+        return LatentGuidanceResult(latents, True, None, (1., 1.), (.9, .9), 0., 0., (),
+            initial_sequences=expected, scored_sequences=expected,
+            scored_lengths=lengths.copy(), row_seeds=kwargs['row_seeds'].copy(),
+            best_steps=np.ones(len(latents), np.int32))
+
+    monkeypatch.setattr(pipeline, 'optimize_latents', optimize)
+    monkeypatch.setattr(pipeline, 'sample_decoder', lambda *args, **kwargs: pytest.fail('Retained sequences must not be resampled'))
+    result = pipeline._generate_vae_population_result('unused.keras', loaded_decoder=Decoder(),
+        property_predictor=object(), guidance_config=TchebycheffConfig(steps=1, min_steps=1, show_progress=False),
+        latent_dim=2, population_size=4, max_length=5, temperature=.85, oversample_factor=1, max_batches=1)
+    assert result.sequences == expected and tuple(result.raw_sequences) == expected
+    audit = result.latent_guidance['batches'][0]['sequence_audit']
+    assert all(row['scored_sequence'] == row['output_sequence'] for row in audit)
+    assert len({row['sample_id'] for row in audit}) == 4
+    assert all(row['length'] == 3 and row['best_step'] == 1 for row in audit)
 
 
 def test_scored_batch_writes_two_objectives_and_quality_flags(tmp_path):

@@ -295,7 +295,8 @@ def _load_vae_models(
     from .vae.seq_vae import load_decoder, load_encoder
 
     decoder = load_decoder(str(Path(decoder_path)))
-    if int(decoder.input_shape[-1]) != latent_dim:
+    latent_shape = decoder.input_shape[0] if len(decoder.inputs) == 2 else decoder.input_shape
+    if int(latent_shape[-1]) != latent_dim:
         raise ValueError("VAE Decoder latent width does not match vae.latent_dim.")
     if int(decoder.output_shape[1]) < max_length:
         raise ValueError("Requested sequence length exceeds Decoder output length.")
@@ -314,6 +315,8 @@ class VAEPopulationResult:
     latent_origin_ids: tuple[str, ...]
     preference_indices: np.ndarray
     raw_sequences: tuple[str, ...] = ()
+    raw_sampled_latents: np.ndarray | None = None
+    raw_checkpoint_latents: tuple[tuple[int, np.ndarray], ...] = ()
 
     def __post_init__(self) -> None:
         latents = np.asarray(self.sampled_latents, dtype=np.float32).copy()
@@ -333,6 +336,20 @@ class VAEPopulationResult:
         preference_indices.setflags(write=False)
         object.__setattr__(self, "sampled_latents", latents)
         object.__setattr__(self, "preference_indices", preference_indices)
+        if self.raw_sampled_latents is not None:
+            raw_latents = np.asarray(self.raw_sampled_latents, dtype=np.float32).copy()
+            if raw_latents.ndim != 2 or raw_latents.shape[0] != len(self.raw_sequences):
+                raise ValueError("raw_sampled_latents must align with raw_sequences.")
+            if not np.all(np.isfinite(raw_latents)):
+                raise ValueError("raw_sampled_latents contain a non-finite value.")
+            raw_latents.setflags(write=False)
+            object.__setattr__(self, "raw_sampled_latents", raw_latents)
+        for step, checkpoint in self.raw_checkpoint_latents:
+            values = np.asarray(checkpoint, dtype=np.float32)
+            if values.ndim != 2 or values.shape[0] != len(self.raw_sequences):
+                raise ValueError(f"raw checkpoint {step} does not align with raw_sequences.")
+            if not np.all(np.isfinite(values)):
+                raise ValueError(f"raw checkpoint {step} contains a non-finite value.")
 
 
 def _summarize_decoded_lengths(
@@ -412,6 +429,8 @@ def _generate_vae_population_result(
     loaded_decoder: object | None = None,
     guidance_workers: Sequence[GuidanceWorker] = (),
     guidance_batch_size: int | None = None,
+    checkpoint_steps: Sequence[int] = (),
+    independent_row_seeds: bool = False,
 ) -> VAEPopulationResult:
     if not 0.0 <= local_fraction <= 1.0:
         raise ValueError("local_fraction must be in [0, 1].")
@@ -463,6 +482,8 @@ def _generate_vae_population_result(
     history: list[dict[str, object]] = []
     decoded_lengths: list[int] = []
     raw_sequences: list[str] = []
+    raw_sampled_latents: list[np.ndarray] = []
+    raw_checkpoint_parts: dict[int, list[np.ndarray]] = {}
     decoded_count = 0
     local_proposal_count = 0
     global_proposal_count = 0
@@ -499,6 +520,18 @@ def _generate_vae_population_result(
         permutation = rng.permutation(len(latents))
         latents = latents[permutation]
         origins = [origins[int(index)] for index in permutation]
+        row_seeds = None
+        if independent_row_seeds or (
+            guidance_config.enabled and guidance_config.guidance_input_mode == "hard_straight_through"
+        ):
+            row_seeds = np.asarray(
+                [
+                    np.random.SeedSequence([seed, batch_index, row]).generate_state(1)[0]
+                    for row in range(len(latents))
+                ],
+                dtype=np.uint32,
+            )
+        initial_latents = latents.copy() if checkpoint_steps else None
         initial_logits = np.asarray(
             decoder.predict(latents, verbose=0),
             dtype=np.float32,
@@ -511,6 +544,7 @@ def _generate_vae_population_result(
         preference_indices = (
             np.arange(len(latents), dtype=np.int32) + batch_preference_offset
         ) % len(guidance_config.preference_vectors)
+        scored_sequences = None
         if guidance_config.enabled:
             if property_predictor is None:
                 raise ValueError("Enabled latent guidance requires a property predictor.")
@@ -528,6 +562,8 @@ def _generate_vae_population_result(
                     guidance_config,
                     guidance_batch_size=guidance_batch_size,
                     preference_offset=batch_preference_offset,
+                    checkpoint_steps=checkpoint_steps,
+                    row_seeds=row_seeds,
                 )
                 guidance = sharded.guidance
                 shard_summaries = [
@@ -546,12 +582,25 @@ def _generate_vae_population_result(
                     lengths,
                     guidance_config,
                     preference_offset=batch_preference_offset,
+                    checkpoint_steps=checkpoint_steps,
+                    row_seeds=row_seeds,
                 )
                 history.extend(
                     {"batch": batch_index, **asdict(step)}
                     for step in guidance.history
                 )
             latents = guidance.latents
+            if guidance_config.guidance_input_mode == "hard_straight_through":
+                if len(guidance.scored_sequences) != len(latents):
+                    raise RuntimeError("Hard guidance did not retain every scored sequence.")
+                if not np.array_equal(guidance.scored_lengths, lengths):
+                    raise RuntimeError("Guidance scoring lengths changed unexpectedly.")
+                scored_sequences = list(guidance.scored_sequences)
+            if checkpoint_steps:
+                if initial_latents is None:
+                    raise RuntimeError("Initial latent checkpoint was not retained.")
+                for step, values in guidance.checkpoint_latents:
+                    raw_checkpoint_parts.setdefault(step, []).append(values)
             batch_summaries.append(
                 {
                     "batch": batch_index,
@@ -572,19 +621,37 @@ def _generate_vae_population_result(
                     "guidance_batch_size": guidance_batch_size,
                     "shard_count": len(shard_summaries),
                     "shards": shard_summaries,
+                    "sequence_audit": [
+                        {
+                            "sample_id": f"{seed}:{batch_index}:{row}",
+                            "row_seed": int(guidance.row_seeds[row]),
+                            "length": int(lengths[row]),
+                            "best_step": int(guidance.best_steps[row]),
+                            "scored_sequence": sequence,
+                            "output_sequence": sequence,
+                        }
+                        for row, sequence in enumerate(guidance.scored_sequences)
+                    ],
                 }
             )
-        sequences = sample_decoder(
-            decoder,
-            latents,
-            lengths,
-            temperature=temperature,
-            seed=int(rng.integers(0, 2**31 - 1)),
-        )
+        decoder_arguments = {
+            "temperature": temperature,
+            "seed": int(rng.integers(0, 2**31 - 1)),
+        }
+        if row_seeds is not None:
+            decoder_arguments["row_seeds"] = row_seeds
+        if scored_sequences is not None:
+            sequences = scored_sequences
+        else:
+            sequences = sample_decoder(
+                decoder, latents, lengths, **decoder_arguments,
+            )
         if len(sequences) != len(latents):
             raise RuntimeError("Decoder returned a misaligned sequence batch.")
         decoded_count += len(sequences)
         raw_sequences.extend(sequences)
+        if initial_latents is not None:
+            raw_sampled_latents.extend(initial_latents)
         for row, sequence in enumerate(sequences):
             if sequence:
                 unique.setdefault(
@@ -617,6 +684,7 @@ def _generate_vae_population_result(
         "max_steps": guidance_config.steps,
         "min_steps": guidance_config.min_steps,
         "patience": guidance_config.patience,
+        "guidance_input_mode": guidance_config.guidance_input_mode,
         "min_relative_improvement": guidance_config.min_relative_improvement,
         "preference_vectors": guidance_config.preference_vectors,
         "ideal_point": guidance_config.ideal_point,
@@ -640,6 +708,15 @@ def _generate_vae_population_result(
         selected_origins,
         selected_preferences,
         tuple(raw_sequences),
+        (
+            np.asarray(raw_sampled_latents, dtype=np.float32)
+            if checkpoint_steps
+            else None
+        ),
+        tuple(
+            (step, np.concatenate(parts, axis=0))
+            for step, parts in sorted(raw_checkpoint_parts.items())
+        ),
     )
 
 
@@ -727,6 +804,8 @@ def generate_fixed_vae_samples(
     temperature: float,
     seed: int,
     loaded_decoder: object | None = None,
+    row_seeds: np.ndarray | Sequence[int] | None = None,
+    fixed_latents: np.ndarray | None = None,
 ) -> list[str]:
     if sample_count < 1:
         raise ValueError("sample_count must be positive.")
@@ -748,19 +827,24 @@ def generate_fixed_vae_samples(
                 "Requested sequence length exceeds Decoder output length."
             )
     rng = np.random.default_rng(seed)
-    latents = rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
+    latents = (
+        rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
+        if fixed_latents is None else np.asarray(fixed_latents, dtype=np.float32)
+    )
+    if latents.shape != (sample_count, latent_dim) or not np.isfinite(latents).all():
+        raise ValueError("fixed_latents must have finite shape [sample_count, latent_dim].")
     logits = np.asarray(
         decoder.predict(latents, verbose=0),
         dtype=np.float32,
     )[:, :max_length, :]
     lengths = infer_decoder_lengths(logits)
-    sequences = sample_decoder(
-        decoder,
-        latents,
-        lengths,
-        temperature=temperature,
-        seed=int(rng.integers(0, 2**31 - 1)),
-    )
+    decoder_arguments = {
+        "temperature": temperature,
+        "seed": int(rng.integers(0, 2**31 - 1)),
+    }
+    if row_seeds is not None:
+        decoder_arguments["row_seeds"] = row_seeds
+    sequences = sample_decoder(decoder, latents, lengths, **decoder_arguments)
     if len(sequences) != sample_count:
         raise RuntimeError("Decoder returned an incomplete fixed sample.")
     return sequences
@@ -1052,6 +1136,9 @@ def main() -> None:
     )
     parser.add_argument("--harvest-output", type=Path, help="New output directory for harvest-only mode.")
     parser.add_argument("--harvest-sampling", choices=("global", "mixed"), default="mixed")
+    parser.add_argument("--harvest-target-count", type=int)
+    parser.add_argument("--harvest-seed", type=int)
+    parser.add_argument("--harvest-max-proposals", type=int)
     args = parser.parse_args()
     if args.harvest_only_from is not None:
         if args.harvest_output is None:
@@ -1061,8 +1148,15 @@ def main() -> None:
         run_final_harvest(
             args.harvest_only_from, args.harvest_output,
             sampling_mode=args.harvest_sampling,
+            target_count=args.harvest_target_count,
+            seed=args.harvest_seed,
+            max_proposals=args.harvest_max_proposals,
         )
-    elif args.harvest_output is not None or args.harvest_sampling != "mixed":
+    elif (
+        args.harvest_output is not None or args.harvest_sampling != "mixed"
+        or args.harvest_target_count is not None or args.harvest_seed is not None
+        or args.harvest_max_proposals is not None
+    ):
         parser.error("Harvest options require --harvest-only-from.")
     else:
         run_pipeline(args.config)

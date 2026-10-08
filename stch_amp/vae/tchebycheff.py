@@ -9,7 +9,8 @@ from typing import Sequence
 import numpy as np
 import tensorflow as tf
 
-from ..sequence.fasta_utils import PAD_TOKEN
+from ..sequence.fasta_utils import PAD_TOKEN, decode_tokens
+from .decoder_utils import hard_decoder_inputs
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class TchebycheffConfig:
     distance_weight: float = 0.10
     max_rms_displacement: float = 0.50
     decoder_temperature: float = 0.85
+    guidance_input_mode: str = "hard_straight_through"
     seed: int = 53
     show_progress: bool = True
 
@@ -59,6 +61,14 @@ class TchebycheffConfig:
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be positive and finite.")
+        if self.guidance_input_mode not in {
+            "soft",
+            "hard_straight_through",
+        }:
+            raise ValueError(
+                "guidance_input_mode must be 'soft' or "
+                "'hard_straight_through'."
+            )
         if not math.isfinite(self.distance_weight) or self.distance_weight < 0.0:
             raise ValueError("distance_weight must be finite and non-negative.")
         preferences = tuple(
@@ -111,6 +121,12 @@ class LatentGuidanceResult:
     initial_loss: float | None = None
     final_loss: float | None = None
     best_loss: float | None = None
+    checkpoint_latents: tuple[tuple[int, np.ndarray], ...] = ()
+    scored_sequences: tuple[str, ...] = ()
+    initial_sequences: tuple[str, ...] = ()
+    scored_lengths: np.ndarray | None = None
+    row_seeds: np.ndarray | None = None
+    best_steps: np.ndarray | None = None
 
 
 def preference_tensor(
@@ -156,8 +172,22 @@ def property_loss_from_logits(
     predictor: object,
     preferences: tf.Tensor,
     config: TchebycheffConfig,
-) -> tuple[tf.Tensor, tf.Tensor]:
-    """Evaluate the differentiable two-property loss from Decoder logits."""
+    *,
+    input_mode: str = "soft",
+    row_seeds: tf.Tensor | None = None,
+    return_tokens: bool = False,
+) -> tuple[tf.Tensor, tf.Tensor] | tuple[tf.Tensor, tf.Tensor, tf.Tensor]:
+    """Evaluate property loss from soft or discrete Decoder sequences.
+
+    In ``hard_straight_through`` mode, the predictor sees a sampled one-hot
+    amino-acid sequence in its forward pass. The backward pass uses the soft
+    probabilities as a straight-through gradient estimate.
+    """
+
+    if input_mode not in {"soft", "hard_straight_through"}:
+        raise ValueError(
+            "input_mode must be 'soft' or 'hard_straight_through'."
+        )
 
     scaled_logits = logits / tf.cast(config.decoder_temperature, logits.dtype)
     padding_floor = tf.fill(
@@ -172,6 +202,14 @@ def property_loss_from_logits(
         sampling_logits,
         axis=-1,
     )
+    token_ids = tf.zeros((tf.shape(logits)[0], 0), dtype=tf.int32)
+    if input_mode == "hard_straight_through":
+        if row_seeds is None:
+            raise ValueError("Hard sequence scoring requires row_seeds.")
+        tf.debugging.assert_less_equal(lengths, tf.shape(logits)[1])
+        probabilities, token_ids = hard_decoder_inputs(
+            logits, temperature=config.decoder_temperature, row_seeds=row_seeds,
+        )
     objectives = predictor.guidance_objectives(probabilities, lengths)
     loss = smooth_tchebycheff_loss(
         objectives,
@@ -179,6 +217,8 @@ def property_loss_from_logits(
         ideal_point=config.ideal_point,
         temperature=config.smooth_temperature,
     )
+    if return_tokens:
+        return loss, objectives, token_ids
     return loss, objectives
 
 
@@ -221,6 +261,7 @@ class LatentGuidanceKernel:
             tf.TensorSpec([None, latent_dim], tf.float32),
             tf.TensorSpec([None], tf.int32),
             tf.TensorSpec([None, 2], tf.float32),
+            tf.TensorSpec([None], tf.int64),
         ]
         self.evaluate = self._evaluate
         self.gradient = self._gradient
@@ -237,21 +278,25 @@ class LatentGuidanceKernel:
     def _loss(
         self, latents: tf.Tensor, initial: tf.Tensor, lengths: tf.Tensor,
         preferences: tf.Tensor,
-    ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
-        property_loss, objectives = property_loss_from_logits(
+        row_seeds: tf.Tensor,
+    ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
+        property_loss, objectives, tokens = property_loss_from_logits(
             self.decoder(latents, training=False), lengths,
             self.predictor, preferences, self.config,
+            input_mode=self.config.guidance_input_mode,
+            row_seeds=row_seeds, return_tokens=True,
         )
         distance = tf.reduce_mean(tf.square(latents - initial))
         loss = property_loss + self.config.distance_weight * distance
-        return loss, property_loss, distance, objectives
+        return loss, property_loss, distance, objectives, tokens
 
     def _evaluate(
         self, latents: tf.Tensor, initial: tf.Tensor, lengths: tf.Tensor,
         preferences: tf.Tensor,
-    ) -> tf.Tensor:
-        loss, property_loss, distance, objectives = self._loss(
-            latents, initial, lengths, preferences,
+        row_seeds: tf.Tensor,
+    ) -> tuple[tf.Tensor, tf.Tensor]:
+        loss, property_loss, distance, objectives, tokens = self._loss(
+            latents, initial, lengths, preferences, row_seeds,
         )
         displacement = _displacement_values(latents, initial)
         means = tf.reduce_mean(objectives, axis=0)
@@ -260,15 +305,17 @@ class LatentGuidanceKernel:
         return tf.stack([
             loss, property_loss, distance, means[0], means[1],
             tf.reduce_mean(displacement), tf.reduce_max(displacement),
-        ])
+        ]), tokens
 
     def _gradient(
         self, latents: tf.Tensor, initial: tf.Tensor, lengths: tf.Tensor,
-        preferences: tf.Tensor, gradient_scale: tf.Tensor,
+        preferences: tf.Tensor, row_seeds: tf.Tensor, gradient_scale: tf.Tensor,
     ) -> tuple[tf.Tensor, tf.Tensor]:
         with tf.GradientTape(watch_accessed_variables=False) as tape:
             tape.watch(latents)
-            loss, _, _, _ = self._loss(latents, initial, lengths, preferences)
+            loss, _, _, _, _ = self._loss(
+                latents, initial, lengths, preferences, row_seeds,
+            )
             scaled_loss = loss * gradient_scale
         gradient = tape.gradient(scaled_loss, latents)
         if gradient is None:
@@ -286,6 +333,8 @@ def optimize_latents(
     preference_offset: int = 0,
     gradient_scale: float = 1.0,
     kernel: LatentGuidanceKernel | None = None,
+    checkpoint_steps: Sequence[int] = (),
+    row_seeds: np.ndarray | None = None,
 ) -> LatentGuidanceResult:
     """Optimize only latent coordinates; Decoder and predictor stay frozen."""
 
@@ -298,8 +347,26 @@ def optimize_latents(
         raise ValueError("latents must be a non-empty [N, latent_dim] array.")
     if sequence_lengths.shape != (len(values),):
         raise ValueError("lengths must align with latents.")
+    if np.any(sequence_lengths < 0):
+        raise ValueError("lengths must be non-negative.")
+    if row_seeds is None:
+        seed_values = np.asarray([
+            np.random.SeedSequence([config.seed, preference_offset + row]).generate_state(1)[0]
+            for row in range(len(values))
+        ], dtype=np.int64)
+    else:
+        seed_values = np.asarray(row_seeds)
+        if seed_values.shape != (len(values),) or not np.issubdtype(seed_values.dtype, np.integer):
+            raise ValueError("row_seeds must contain one integer per latent row.")
+        if np.any(seed_values < 0) or np.any(seed_values > 2**32 - 1):
+            raise ValueError("row_seeds must fit the unsigned 32-bit range.")
+        seed_values = seed_values.astype(np.int64)
+    seeds_tensor = tf.convert_to_tensor(seed_values, dtype=tf.int64)
     if not np.all(np.isfinite(values)):
         raise ValueError("latents contain non-finite values.")
+    checkpoints = tuple(sorted(set(int(step) for step in checkpoint_steps)))
+    if any(step < 0 or step > config.steps for step in checkpoints):
+        raise ValueError("checkpoint_steps must be between zero and config.steps.")
     initial = tf.convert_to_tensor(values, dtype=tf.float32)
     lengths_tensor = tf.convert_to_tensor(sequence_lengths, dtype=tf.int32)
     preferences = preference_tensor(
@@ -319,9 +386,22 @@ def optimize_latents(
         raise ValueError(
             "Guidance kernel must match the models, config and latent dimension."
         )
-    initial_metrics = kernel.evaluate(
-        initial, initial, lengths_tensor, preferences,
-    ).numpy()
+    metric_tensor, token_tensor = kernel.evaluate(
+        initial, initial, lengths_tensor, preferences, seeds_tensor,
+    )
+    initial_metrics = metric_tensor.numpy()
+    initial_tokens = token_tensor.numpy()
+    hard_mode = config.guidance_input_mode == "hard_straight_through"
+    initial_sequences = tuple(
+        decode_tokens(tokens[:int(length)])
+        for tokens, length in zip(initial_tokens, sequence_lengths, strict=True)
+    ) if hard_mode else ()
+    initial_audit = dict(
+        initial_sequences=initial_sequences, scored_sequences=initial_sequences,
+        scored_lengths=sequence_lengths.copy() if hard_mode else None,
+        row_seeds=seed_values.copy() if hard_mode else None,
+        best_steps=np.zeros(len(values), dtype=np.int32) if hard_mode else None,
+    )
     initial_mean = tuple(float(value) for value in initial_metrics[3:5])
     if not config.enabled:
         return LatentGuidanceResult(
@@ -333,6 +413,10 @@ def optimize_latents(
             0.0,
             0.0,
             (),
+            checkpoint_latents=tuple(
+                (step, values.copy()) for step in checkpoints if step == 0
+            ),
+            **initial_audit,
         )
 
     variable = tf.Variable(values)
@@ -341,6 +425,8 @@ def optimize_latents(
         raise ValueError("Initial latent guidance loss must be finite.")
     best_loss = initial_loss
     best_values = tf.identity(initial)
+    best_tokens = initial_tokens
+    best_metrics = initial_metrics
     best_step = 0
     stagnant_count = 0
     final_loss = initial_loss
@@ -348,6 +434,9 @@ def optimize_latents(
     actual_steps = 0
     optimizer = tf.keras.optimizers.Adam(config.learning_rate)
     history: list[TchebycheffStep] = []
+    captured_latents: dict[int, np.ndarray] = {}
+    if 0 in checkpoints:
+        captured_latents[0] = values.copy()
     steps: Sequence[int] = range(1, config.steps + 1)
     if config.show_progress:
         try:
@@ -365,7 +454,7 @@ def optimize_latents(
         )
     for step in steps:
         gradient, finite_gradient = kernel.gradient(
-            variable.read_value(), initial, lengths_tensor, preferences,
+            variable.read_value(), initial, lengths_tensor, preferences, seeds_tensor,
             tf.convert_to_tensor(gradient_scale, dtype=tf.float32),
         )
         if not bool(finite_gradient):
@@ -375,19 +464,24 @@ def optimize_latents(
         actual_steps = step
         _limit_displacement(variable, initial, config.max_rms_displacement)
         # Evaluate the projected, updated point so scores and saved z agree.
-        metrics = kernel.evaluate(
-            variable.read_value(), initial, lengths_tensor, preferences,
-        ).numpy()
+        metric_tensor, token_tensor = kernel.evaluate(
+            variable.read_value(), initial, lengths_tensor, preferences, seeds_tensor,
+        )
+        metrics = metric_tensor.numpy()
         final_loss = float(metrics[0])
         if not math.isfinite(final_loss):
             stop_reason = "nonfinite_loss"
             break
+        if step in checkpoints:
+            captured_latents[step] = np.asarray(variable.numpy(), dtype=np.float32)
         relative_improvement = (best_loss - final_loss) / max(abs(best_loss), 1e-8)
         significant = final_loss < best_loss and relative_improvement >= config.min_relative_improvement
         stagnant_count = 0 if significant else stagnant_count + 1
         if final_loss < best_loss:
             best_loss = final_loss
             best_values = tf.identity(variable)
+            best_tokens = token_tensor.numpy()
+            best_metrics = metrics
             best_step = step
         history.append(
             TchebycheffStep(
@@ -414,12 +508,12 @@ def optimize_latents(
             stop_reason=stop_reason, initial_loss=initial_loss,
             final_loss=final_loss if math.isfinite(final_loss) else None,
             best_loss=best_loss,
+            checkpoint_latents=tuple(sorted(captured_latents.items())),
+            **initial_audit,
         )
 
     variable.assign(best_values)
-    final_metrics = kernel.evaluate(
-        variable.read_value(), initial, lengths_tensor, preferences,
-    ).numpy()
+    final_metrics = best_metrics
     final_values = np.asarray(variable.numpy(), dtype=np.float32)
     if not np.all(np.isfinite(final_values)):
         return LatentGuidanceResult(
@@ -431,6 +525,8 @@ def optimize_latents(
             0.0,
             0.0,
             tuple(history),
+            checkpoint_latents=tuple(sorted(captured_latents.items())),
+            **initial_audit,
         )
     displacement = np.sqrt(np.mean(np.square(final_values - values), axis=1))
     final_mean = tuple(
@@ -451,6 +547,15 @@ def optimize_latents(
         initial_loss=initial_loss,
         final_loss=final_loss if math.isfinite(final_loss) else None,
         best_loss=best_loss,
+        checkpoint_latents=tuple(sorted(captured_latents.items())),
+        initial_sequences=initial_sequences,
+        scored_sequences=tuple(
+            decode_tokens(tokens[:int(length)])
+            for tokens, length in zip(best_tokens, sequence_lengths, strict=True)
+        ) if hard_mode else (),
+        scored_lengths=sequence_lengths.copy() if hard_mode else None,
+        row_seeds=seed_values.copy() if hard_mode else None,
+        best_steps=np.full(len(values), best_step, dtype=np.int32) if hard_mode else None,
     )
 
 

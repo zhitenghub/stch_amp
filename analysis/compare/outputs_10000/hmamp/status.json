@@ -1,0 +1,9 @@
+{
+  "method": "HMAMP",
+  "status": "completed_reproduction",
+  "included_in_numeric_comparison": true,
+  "final_sequences_csv": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/hmamp/final_sequences.csv",
+  "original_count": 20000,
+  "final_count": 10000,
+  "native_top_candidates_csv": "/data/zzt/t233/0-amp_clad/amp_iterative_gen/analysis/compare/outputs_10000/hmamp/native_top_candidates.csv"
+}

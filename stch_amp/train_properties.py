@@ -131,13 +131,73 @@ def _balanced_mic_batched_indices(
     return result
 
 
+def _activity_mic_batches(
+    rows: pd.DataFrame, batch_size: int, *, rng: np.random.Generator,
+    fractions: Sequence[float],
+) -> list[pd.DataFrame]:
+    """Sample species/activity strata and distinct groups with inverse draw weights.
+
+    Each group contributes at most one row per species/activity stratum. The
+    importance weights restore the original row distribution in expectation;
+    the existing self-normalized Huber mean has finite-batch ratio bias.
+    """
+    required = {"Species", "RankingTarget", "SimilarityGroup"}
+    if not required.issubset(rows):
+        raise ValueError("Activity batches require species, raw targets and groups.")
+    proportions = np.asarray(fractions, dtype=float)
+    if proportions.shape != (3,) or not np.isfinite(proportions).all() or np.any(proportions <= 0) or not np.isclose(proportions.sum(), 1):
+        raise ValueError("Activity fractions must be three positive values summing to one.")
+    working = rows.reset_index(drop=True).copy()
+    working.attrs = {}
+    species = sorted(working.Species.unique())
+    if batch_size < 4 * len(species):
+        raise ValueError("Activity batches require at least four rows per species.")
+    pools = {}
+    for name in species:
+        selected = working.loc[working.Species.eq(name)]
+        bins = np.digitize(selected.RankingTarget.to_numpy(), [1., math.log10(20.)], right=True)
+        for region in range(3):
+            groups = [np.asarray(indices, dtype=np.int32) for indices in
+                      selected.loc[bins == region].groupby("SimilarityGroup", sort=True).groups.values()]
+            pools[name, region] = groups
+    result = []
+    for _ in range(math.ceil(len(rows) / batch_size)):
+        chosen_indices = []
+        inverse_probabilities = []
+        for index, name in enumerate(species):
+            count = batch_size // len(species) + int(index < batch_size % len(species))
+            counts = np.floor(count * proportions).astype(int)
+            for region in np.argsort(-(count * proportions - counts))[:count - counts.sum()]:
+                counts[region] += 1
+            if np.any(counts == 0):
+                raise ValueError("Every activity stratum must receive at least one batch row.")
+            for region, amount in enumerate(counts):
+                groups = pools[name, region]
+                if len(groups) < amount:
+                    raise ValueError(f"Too few independent training groups for {name}, activity stratum {region}: {len(groups)} < {amount}.")
+                for group_index in rng.choice(len(groups), size=amount, replace=False):
+                    group = groups[int(group_index)]
+                    chosen_indices.append(int(group[int(rng.integers(len(group)))]))
+                    # Marginal probability of a uniformly chosen batch row.
+                    probability = (amount / batch_size) / (len(groups) * len(group))
+                    inverse_probabilities.append(1. / (len(rows) * probability))
+        batch = working.iloc[chosen_indices].copy().reset_index(drop=True)
+        base = batch.SampleWeight.to_numpy() if "SampleWeight" in batch else np.ones(len(batch))
+        batch["SampleWeight"] = base * np.asarray(inverse_probabilities)
+        result.append(batch.iloc[rng.permutation(len(batch))].reset_index(drop=True))
+    return result
+
+
 def _model_batch(
     rows: pd.DataFrame,
     indices: np.ndarray,
     *,
     max_length: int,
     species_to_index: Mapping[str, int] | None,
-) -> tuple[list[tf.Tensor], tf.Tensor, tf.Tensor | None, tf.Tensor]:
+) -> tuple[
+    list[tf.Tensor], tf.Tensor, tf.Tensor | None, tf.Tensor,
+    tf.Tensor | None, tf.Tensor | None, tf.Tensor | None,
+]:
     selected = rows.iloc[indices]
     probabilities, lengths = one_hot_inputs(
         selected["Sequence"].astype(str).tolist(),
@@ -166,7 +226,19 @@ def _model_batch(
         ).to_numpy(dtype=np.float32),
         dtype=tf.float32,
     )
-    return inputs, targets, ranking_groups, weights
+    if {"RankingTarget", "RankingMean", "RankingScale"}.issubset(selected.columns):
+        raw_targets = tf.convert_to_tensor(
+            selected["RankingTarget"].to_numpy(dtype=np.float32), dtype=tf.float32,
+        )
+        raw_means = tf.convert_to_tensor(
+            selected["RankingMean"].to_numpy(dtype=np.float32), dtype=tf.float32,
+        )
+        raw_scales = tf.convert_to_tensor(
+            selected["RankingScale"].to_numpy(dtype=np.float32), dtype=tf.float32,
+        )
+    else:
+        raw_targets = raw_means = raw_scales = None
+    return inputs, targets, ranking_groups, weights, raw_targets, raw_means, raw_scales
 
 
 def _evaluate_loss(
@@ -185,7 +257,8 @@ def _evaluate_loss(
     totals = np.zeros(4, dtype=np.float64)
     count = 0
     for indices in _batched_indices(len(rows), batch_size):
-        inputs, targets, ranking_groups, weights = _model_batch(
+        (inputs, targets, ranking_groups, weights, raw_targets,
+         raw_means, raw_scales) = _model_batch(
             rows,
             indices,
             max_length=max_length,
@@ -203,6 +276,9 @@ def _evaluate_loss(
             consistency_weight=soft_input_consistency_weight,
             consistency_epsilon=soft_input_consistency_epsilon,
             training=False,
+            ranking_targets_raw=raw_targets,
+            ranking_means=raw_means,
+            ranking_scales=raw_scales,
         )
         totals += np.asarray([float(value.numpy()) for value in losses]) * len(indices)
         count += len(indices)
@@ -262,10 +338,27 @@ def _regression_with_consistency(
     consistency_weight: float,
     consistency_epsilon: float,
     training: bool,
+    ranking_targets_raw: tf.Tensor | None = None,
+    ranking_means: tf.Tensor | None = None,
+    ranking_scales: tf.Tensor | None = None,
+    ranking_threshold_raw: float | None = None,
+    ranking_threshold_pair_weight: float = 1.0,
+    ranking_activity_max_raw: float | None = None,
+    ranking_lengths: tf.Tensor | None = None,
+    ranking_length_tolerance: int = 3,
 ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
     """Return supervised loss plus soft-input prediction consistency."""
 
     predictions = model(inputs, training=training)
+    ranking_predictions_raw = None
+    if ranking_targets_raw is not None:
+        if ranking_means is None or ranking_scales is None:
+            raise ValueError("Raw ranking labels require per-row mean and scale.")
+        ranking_predictions_raw = (
+            tf.reshape(predictions, [-1]) * ranking_scales + ranking_means
+        )
+    elif ranking_means is not None or ranking_scales is not None:
+        raise ValueError("Raw ranking normalization requires raw ranking labels.")
     total, huber, ranking = regression_loss(
         targets,
         predictions,
@@ -274,6 +367,13 @@ def _regression_with_consistency(
         ranking_minimum_difference=ranking_minimum_difference,
         ranking_group_ids=ranking_group_ids,
         sample_weights=sample_weights,
+        ranking_targets_raw=ranking_targets_raw,
+        ranking_predictions_raw=ranking_predictions_raw,
+        ranking_threshold_raw=ranking_threshold_raw,
+        ranking_threshold_pair_weight=ranking_threshold_pair_weight,
+        ranking_activity_max_raw=ranking_activity_max_raw,
+        ranking_lengths=ranking_lengths,
+        ranking_length_tolerance=ranking_length_tolerance,
     )
     if consistency_weight > 0.0:
         softened_inputs = _soften_model_inputs(
@@ -291,6 +391,26 @@ def _regression_with_consistency(
     else:
         consistency = tf.constant(0.0, dtype=total.dtype)
     return total, huber, ranking, consistency
+
+
+def _mic_activity_training_weights(
+    rows: pd.DataFrame, *, threshold_um: float, low_activity_weight: float,
+) -> pd.DataFrame:
+    """Upweight low measured MIC and keep each species' mean weight equal to one."""
+    if not math.isfinite(threshold_um) or threshold_um <= 0.0:
+        raise ValueError("MIC activity threshold must be positive and finite.")
+    if not math.isfinite(low_activity_weight) or low_activity_weight < 1.0:
+        raise ValueError("Low-MIC weight must be finite and at least one.")
+    if not {"Species", "RankingTarget"}.issubset(rows):
+        raise ValueError("MIC activity weights require species and raw log targets.")
+    weighted = rows.copy()
+    base = weighted.get("SampleWeight", pd.Series(1.0, index=weighted.index)).astype(float)
+    factor = np.where(weighted["RankingTarget"].to_numpy() <= math.log10(threshold_um), low_activity_weight, 1.0)
+    weighted["SampleWeight"] = base.to_numpy() * factor
+    for species in weighted["Species"].unique():
+        selected = weighted["Species"] == species
+        weighted.loc[selected, "SampleWeight"] /= float(weighted.loc[selected, "SampleWeight"].mean())
+    return weighted
 
 
 def train_regressor(
@@ -319,6 +439,12 @@ def train_regressor(
     mic_focus_max_length: int = 30,
     mic_focus_repeat_count: int = 0,
     checkpoint_metric: str = "val_loss",
+    mic_activity_threshold_um: float = 10.0,
+    mic_low_activity_weight: float = 1.0,
+    mic_threshold_pair_weight: float = 1.0,
+    mic_activity_batch_fractions: Sequence[float] = (),
+    mic_hard_pair_weight: float = 1.0,
+    mic_pair_length_tolerance: int = 3,
 ) -> list[dict[str, float | int]]:
     """Train one scalar regressor with early stopping."""
 
@@ -374,6 +500,22 @@ def train_regressor(
             ignore_index=True,
         )
     optimizer = keras.optimizers.Adam(learning_rate)
+    trainable_variables = list(model.trainable_weights)
+    activity_batches = bool(mic_activity_batch_fractions)
+    if activity_batches and (species_to_index is None or balanced_mic_batches or mic_low_activity_weight != 1.0 or mic_threshold_pair_weight != 1.0):
+        raise ValueError("Activity stratification requires MIC training without other batch/activity weighting.")
+    if not math.isfinite(mic_hard_pair_weight) or mic_hard_pair_weight < 1 or mic_pair_length_tolerance < 0:
+        raise ValueError("Invalid hard-pair weight or length tolerance.")
+    if not math.isfinite(mic_threshold_pair_weight) or mic_threshold_pair_weight < 1.0:
+        raise ValueError("MIC threshold-pair weight must be finite and at least one.")
+    activity_weighting = species_to_index is not None and mic_low_activity_weight != 1.0
+    threshold_weighting = species_to_index is not None and mic_threshold_pair_weight != 1.0
+    if activity_weighting:
+        train_rows = _mic_activity_training_weights(
+            train_rows, threshold_um=mic_activity_threshold_um, low_activity_weight=mic_low_activity_weight,
+        )
+    if threshold_weighting and ("RankingTarget" not in train_rows or not math.isfinite(mic_activity_threshold_um) or mic_activity_threshold_um <= 0.0):
+        raise ValueError("Threshold ranking requires raw measured log MIC and a positive threshold.")
     rng = np.random.default_rng(seed)
     use_balanced_batches = balanced_mic_batches and species_to_index is not None
     if use_balanced_batches:
@@ -386,9 +528,12 @@ def train_regressor(
     for epoch in range(1, epochs + 1):
         batch_losses: list[tuple[float, float, float, float]] = []
         batches = (
+            _activity_mic_batches(train_rows, batch_size, rng=rng, fractions=mic_activity_batch_fractions)
+            if activity_batches else (
             _balanced_mic_batched_indices(train_rows, batch_size, rng=rng)
             if use_balanced_batches
             else _batched_indices(len(train_rows), batch_size, rng=rng)
+            )
         )
         progress = (
             keras.utils.Progbar(len(batches), stateful_metrics=["loss"])
@@ -396,13 +541,16 @@ def train_regressor(
             else None
         )
         for batch_index, indices in enumerate(batches, start=1):
-            inputs, targets, ranking_groups, weights = _model_batch(
-                train_rows,
-                indices,
+            batch_rows = indices if activity_batches else train_rows
+            batch_indices = np.arange(len(batch_rows)) if activity_batches else indices
+            (inputs, targets, ranking_groups, weights, raw_targets,
+             raw_means, raw_scales) = _model_batch(
+                batch_rows,
+                batch_indices,
                 max_length=max_length,
                 species_to_index=species_to_index,
             )
-            if use_balanced_batches:
+            if use_balanced_batches and not activity_weighting:
                 weights = tf.ones_like(weights)
             with tf.GradientTape() as tape:
                 losses = _regression_with_consistency(
@@ -417,12 +565,20 @@ def train_regressor(
                     consistency_weight=soft_input_consistency_weight,
                     consistency_epsilon=soft_input_consistency_epsilon,
                     training=True,
+                    ranking_targets_raw=raw_targets,
+                    ranking_means=raw_means,
+                    ranking_scales=raw_scales,
+                    ranking_threshold_raw=math.log10(mic_activity_threshold_um) if threshold_weighting or activity_batches else None,
+                    ranking_threshold_pair_weight=mic_hard_pair_weight if activity_batches else (mic_threshold_pair_weight if threshold_weighting else 1.0),
+                    ranking_activity_max_raw=math.log10(20.) if activity_batches else None,
+                    ranking_lengths=inputs[1] if activity_batches else None,
+                    ranking_length_tolerance=mic_pair_length_tolerance,
                 )
                 loss = losses[0]
-            gradients = tape.gradient(loss, model.trainable_weights)
+            gradients = tape.gradient(loss, trainable_variables)
             pairs = [
                 (gradient, weight)
-                for gradient, weight in zip(gradients, model.trainable_weights)
+                for gradient, weight in zip(gradients, trainable_variables)
                 if gradient is not None
             ]
             if not pairs:
@@ -463,6 +619,16 @@ def train_regressor(
             "val_ranking_loss": validation_losses[2],
             "val_consistency_loss": validation_losses[3],
         }
+        if activity_batches:
+            sampled = pd.concat(batches, ignore_index=True)
+            region = np.digitize(sampled.RankingTarget.to_numpy(), [1., math.log10(20.)], right=True)
+            for index in range(3):
+                record[f"activity_stratum_{index}_rows"] = int(np.count_nonzero(region == index))
+            record["importance_weight_min"] = float(sampled.SampleWeight.min())
+            record["importance_weight_max"] = float(sampled.SampleWeight.max())
+            record["max_family_per_species_batch"] = int(max(
+                int(batch.groupby(["Species", "SimilarityGroup"]).size().max()) for batch in batches
+            ))
         selection_value = float(record["val_loss"])
         if checkpoint_metric == "focused_spearman":
             predictions = _predict_standardized(
@@ -512,7 +678,7 @@ def _predict_standardized(
 ) -> np.ndarray:
     outputs: list[np.ndarray] = []
     for indices in _batched_indices(len(rows), batch_size):
-        inputs, _, _, _ = _model_batch(
+        inputs, _, _, _, _, _, _ = _model_batch(
             rows,
             indices,
             max_length=max_length,
@@ -1366,6 +1532,12 @@ def _training_arguments(config: Mapping[str, object]) -> dict[str, object]:
         "mic_focus_max_length": int(config.get("mic_focus_max_length", 30)),
         "mic_focus_repeat_count": int(config.get("mic_focus_repeat_count", 0)),
         "checkpoint_metric": str(config.get("checkpoint_metric", "val_loss")),
+        "mic_activity_threshold_um": float(config.get("mic_activity_threshold_um", 10.0)),
+        "mic_low_activity_weight": float(config.get("mic_low_activity_weight", 1.0)),
+        "mic_threshold_pair_weight": float(config.get("mic_threshold_pair_weight", 1.0)),
+        "mic_activity_batch_fractions": tuple(config.get("mic_activity_batch_fractions", ())),
+        "mic_hard_pair_weight": float(config.get("mic_hard_pair_weight", 1.0)),
+        "mic_pair_length_tolerance": int(config.get("mic_pair_length_tolerance", 3)),
     }
 
 
@@ -1483,7 +1655,7 @@ def _pretrain_qmap_member(
 
 
 def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed: int) -> None:
-    """Train one ensemble member in a process restricted to one GPU."""
+    """Train one measured-label ensemble member in a process restricted to one GPU."""
 
     devices = configure_visible_gpus(tf)
     set_global_determinism(seed, tf)
@@ -1493,6 +1665,8 @@ def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed:
         flush=True,
     )
     data = config["data"]
+    if data.get("mode", "measured") != "measured":
+        raise ValueError("Only measured-label property training is supported.")
     model_config = config["model"]
     training = config["training"]
     max_length = int(model_config["max_length"])
@@ -1505,7 +1679,7 @@ def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed:
         if pretrained else None
     )
     if kind == "mic":
-        if model_config.get("mic_pretraining") is not None:
+        if (model_config.get("mic_pretraining") is not None):
             initial_path = resolve_path(base_dir, model_config["mic_initial_model_paths"][str(seed)])
             _pretrain_qmap_member(config, base_dir, seed, initial_path)
             set_global_determinism(seed, tf)
@@ -1542,21 +1716,24 @@ def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed:
         if not isinstance(initialization_paths, Mapping):
             raise ValueError("model.mic_initial_model_paths must be an object.")
         initialization_value = initialization_paths.get(str(seed))
-        if not isinstance(initialization_value, str) or not initialization_value.strip():
-            raise ValueError(
-                f"No QMAP MIC initialization model is configured for seed {seed}."
+        if initialization_value is None:
+            if model_config.get("mic_pretraining") is not None or initialization_paths:
+                raise ValueError(f"No MIC initialization model is configured for seed {seed}.")
+            print(f"Training MIC seed={seed} from random initialization", flush=True)
+        else:
+            if not isinstance(initialization_value, str) or not initialization_value.strip():
+                raise ValueError(f"MIC initialization path for seed {seed} must be a string.")
+            initialization_path = resolve_path(base_dir, initialization_value)
+            if not initialization_path.is_file():
+                raise FileNotFoundError(
+                    f"MIC initialization model was not found: {initialization_path}"
+                )
+            initialization = _initialize_trainable_weights(model, initialization_path)
+            print(
+                f"Initialized MIC seed={seed} from {initialization_path}; "
+                f"copied {initialization['copied_trainable_variables']} trainable variables",
+                flush=True,
             )
-        initialization_path = resolve_path(base_dir, initialization_value)
-        if not initialization_path.is_file():
-            raise FileNotFoundError(
-                f"QMAP MIC initialization model was not found: {initialization_path}"
-            )
-        initialization = _initialize_trainable_weights(model, initialization_path)
-        print(
-            f"Initialized MIC seed={seed} from {initialization_path}; "
-            f"copied {initialization['copied_trainable_variables']} trainable variables",
-            flush=True,
-        )
         species_to_index = {
             name: index for index, name in enumerate(model_species)
         }
@@ -1566,7 +1743,8 @@ def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed:
             rows, split_config=config["split"]["hc50"],
         )
         model = build_hc50_model(
-            max_length=max_length, pretrained_encoder=encoder, **model_config["hc50"],
+            max_length=max_length, pretrained_encoder=encoder,
+            **model_config["hc50"],
         )
         species_to_index = None
     train_rows = splits["train"]
@@ -1606,7 +1784,11 @@ def _run_member_jobs(
         seeds = tuple(int(value) for value in training.get(f"{kind}_ensemble_seeds", [training["seed"]]))
         if not seeds or len(seeds) != len(set(seeds)):
             raise ValueError(f"{kind}_ensemble_seeds must contain unique integer seeds.")
-        jobs.extend((kind, seed) for seed in seeds)
+        for seed in seeds:
+            directory = resolve_path(base_dir, training["output_dir"])
+            model_path = directory / f"{kind}_model_seed_{seed}.keras"
+            history_path = directory / f"{kind}_training_log_seed_{seed}.csv"
+            jobs.append((kind, seed))
     output = resolve_path(base_dir, training["output_dir"])
     output.mkdir(parents=True, exist_ok=True)
     active: dict[str, tuple[subprocess.Popen, Path]] = {}
@@ -1662,6 +1844,8 @@ def main() -> None:
             raise ValueError("--member requires --member-seed.")
         _train_member(config, base_dir, args.member, args.member_seed)
         return
+    if config["data"].get("mode", "measured") != "measured":
+        raise ValueError("Only measured-label property training is supported.")
     _run_member_jobs(args.config, config, base_dir)
     configure_visible_gpus(tf)
     data_config = config["data"]
@@ -1751,34 +1935,41 @@ def main() -> None:
         for value in training_config.get("mic_ensemble_seeds", [seed])
     )
     expected_initialization_keys = {str(value) for value in mic_seeds}
-    if set(mic_initial_model_values) != expected_initialization_keys:
+    if set(mic_initial_model_values) != expected_initialization_keys and not (
+        model_config.get("mic_pretraining") is None and not mic_initial_model_values
+    ):
         raise ValueError(
-            "model.mic_initial_model_paths must contain exactly the configured "
-            f"MIC ensemble seeds: {sorted(expected_initialization_keys)}."
+            "model.mic_initial_model_paths must be empty for random initialization "
+            "or contain exactly the configured MIC ensemble seeds: "
+            f"{sorted(expected_initialization_keys)}."
         )
     mic_initialization_record = {}
-    for member_seed in mic_seeds:
-        initialization_value = mic_initial_model_values[str(member_seed)]
-        if not isinstance(initialization_value, str) or not initialization_value.strip():
-            raise ValueError(
-                f"MIC initialization path for seed {member_seed} must be a string."
-            )
-        initialization_path = resolve_path(base_dir, initialization_value)
-        if not initialization_path.is_file():
-            raise FileNotFoundError(
-                f"QMAP MIC initialization model was not found: {initialization_path}"
-            )
-        mic_initialization_record[str(member_seed)] = {
-            "model_file": str(initialization_path),
-            "model_sha256": _sha256_file(initialization_path),
-        }
+    if mic_initial_model_values:
+        for member_seed in mic_seeds:
+            initialization_value = mic_initial_model_values[str(member_seed)]
+            if not isinstance(initialization_value, str) or not initialization_value.strip():
+                raise ValueError(
+                    f"MIC initialization path for seed {member_seed} must be a string."
+                )
+            initialization_path = resolve_path(base_dir, initialization_value)
+            if not initialization_path.is_file():
+                raise FileNotFoundError(
+                    f"QMAP MIC initialization model was not found: {initialization_path}"
+                )
+            mic_initialization_record[str(member_seed)] = {
+                "model_file": str(initialization_path),
+                "model_sha256": _sha256_file(initialization_path),
+            }
+    if model_config.get("mic_pretraining") is not None:
+        mic_initialization_mode = "qmap_pretrained"
+    elif mic_initialization_record:
+        mic_initialization_mode = "existing_model"
+    else:
+        mic_initialization_mode = "random"
     output_dir = resolve_path(base_dir, training_config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    benchmark_manifest_path = resolve_path(
-        base_dir,
-        data_config["split_manifest"],
-    )
+    benchmark_manifest_path = resolve_path(base_dir, data_config["split_manifest"])
     if not benchmark_manifest_path.is_file():
         raise FileNotFoundError(
             f"MIC split manifest was not found: {benchmark_manifest_path}. "
@@ -1855,6 +2046,9 @@ def main() -> None:
                 )
             )
         )
+    mic_evaluation_splits = {
+        name: frame for name, frame in mic_splits.items()
+    }
     mic_metrics = {
         name: _mic_metrics(
             mic_models,
@@ -1867,7 +2061,7 @@ def main() -> None:
             batch_size=int(training_config["batch_size"]),
             include_stratified=name == "test",
         )
-        for name, frame in mic_splits.items()
+        for name, frame in mic_evaluation_splits.items()
     }
     mic_manifest = _concat_without_attrs(tuple(mic_splits.values()))
     mic_manifest.to_csv(output_dir / "mic_split_manifest.csv", index=False)
@@ -1877,17 +2071,30 @@ def main() -> None:
     )
     mic_benchmark = dict(mic_splits["train"].attrs.get("benchmark", {}))
     mic_metadata = {
+        "data_mode": "measured",
+        "target_kind": "measured_label",
         "physicochemical_features": mic_descriptor_statistics,
         "model_type": (
             "species_conditioned_differentiable_transformer_ensemble"
         ),
         "pretrained_encoder": pretrained_encoder_record,
+        "target_provenance": (
+            "measured MIC labels"
+        ),
         "qmap_initialization": {
+            "enabled": bool(mic_initialization_record),
             "members": mic_initialization_record,
-            "transfer": "trainable variables only",
-            "normalization": "refit on esAMPMIC train split",
-            "fine_tuning": "esAMPMIC train with validation early stopping",
+            "transfer": "trainable variables only" if mic_initialization_record else "none",
+            "normalization": (
+                "refit on esAMPMIC train split"
+            ),
+            "fine_tuning": (
+                "esAMPMIC train with validation early stopping"
+                if mic_initialization_record
+                else "not applicable; trained on esAMPMIC from random weights"
+            ),
         },
+        "mic_initialization_mode": mic_initialization_mode,
         "target": "log10(MIC_uM)",
         "target_conversion": "log10 of explicit MIC in micromolar",
         "target_direction": "lower is stronger",
@@ -2049,6 +2256,9 @@ def main() -> None:
                 )
             )
         )
+    hc50_evaluation_splits = {
+        name: frame for name, frame in hc50_splits.items()
+    }
     hc50_metrics = {
         name: _hc50_metrics(
             hc50_models,
@@ -2059,7 +2269,7 @@ def main() -> None:
             batch_size=int(training_config["batch_size"]),
             include_stratified=name == "test",
         )
-        for name, frame in hc50_splits.items()
+        for name, frame in hc50_evaluation_splits.items()
     }
     hc50_manifest = _concat_without_attrs(tuple(hc50_splits.values()))
     hc50_manifest.to_csv(output_dir / "hc50_split_manifest.csv", index=False)
@@ -2072,6 +2282,11 @@ def main() -> None:
     )
     hc50_metadata = {
         "dataset": "HemoPI2",
+        "data_mode": "measured",
+        "target_kind": "measured_label",
+                "target_provenance": (
+            "HemoPI2 measured HC50 labels"
+        ),
         "model_type": (
             "differentiable_transformer_physicochemical_ensemble"
         ),
@@ -2189,6 +2404,7 @@ def main() -> None:
         "support_artifact": str(support_path),
         "pretrained_property_encoder": pretrained_encoder_record,
         "qmap_mic_initialization": mic_initialization_record,
+        "mic_initialization_mode": mic_initialization_mode,
         "cnn_audit_enabled": False,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
     }

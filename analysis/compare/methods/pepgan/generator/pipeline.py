@@ -336,6 +336,16 @@ def run_pepgan_pipeline(
 
     output_dir = output_dir.resolve()
     work_dir = output_dir / "work"
+    if work_dir.exists() and any(work_dir.iterdir()):
+        if not overwrite:
+            raise FileExistsError(f"PepGAN work directory is not empty: {work_dir}")
+        retry_index = 1
+        while True:
+            retry_dir = output_dir / f"work_retry_{retry_index}"
+            if not retry_dir.exists():
+                work_dir = retry_dir
+                break
+            retry_index += 1
     work_source = work_dir / "source"
     work_dir.mkdir(parents=True, exist_ok=True)
     _prepare_source_copy(source_root, work_source, patch_path.resolve())
