@@ -34,6 +34,7 @@ Thumbs.db
 /outputs/
 /runs/
 /backup/
+/records/
 logs/
 .cache/
 wandb/
