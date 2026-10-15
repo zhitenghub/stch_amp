@@ -64,7 +64,7 @@ wandb/
 
 # Local external predictor sources and weights; publish the license notices
 /external/*
-!/external/THIRD_PARTY_NOTICES.md
+!/external/SOURCES.md
 
 # Local analysis code, resources, comparison cohorts and figures
 /analysis/
