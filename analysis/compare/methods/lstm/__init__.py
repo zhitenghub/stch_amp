@@ -1,2 +1,0 @@
-"""Generative LSTM comparison baseline."""
-

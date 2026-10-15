@@ -5,14 +5,12 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from .config_io import load_config, resolve_path
 from .generation.candidate_evaluator import EvaluationBatch
 from .generation.candidate_quality import (
     CandidateQualityConfig,
@@ -28,7 +26,6 @@ from .generation.parallel_guidance import (
 )
 from .predictors.property_model import (
     DifferentiablePropertyPredictor,
-    RobustObjectiveConfig,
 )
 from .sequence.fasta_utils import encode_sequences, write_fasta
 from .vae.decoder_utils import (
@@ -59,28 +56,6 @@ ALL_CANDIDATE_COLUMNS = (
     "tchebycheff_score",
     "source_cycle",
 )
-
-RANK_CORRECTION_CANDIDATE_COLUMNS = (
-    "internal_tchebycheff_score",
-    "tchebycheff_score_source",
-    "rank_corrected_log10_MIC_Staphylococcus aureus",
-    "rank_corrected_log10_MIC_Escherichia coli",
-    "rank_corrected_log10_MIC_Pseudomonas aeruginosa",
-    "rank_corrected_log10_hc50",
-    "rank_corrected_broad_log10_mic",
-    "rank_corrected_F1",
-    "rank_corrected_F2",
-)
-
-FINAL_CANDIDATE_COLUMNS = (
-    *ALL_CANDIDATE_COLUMNS,
-    "audit_broad_mic_um",
-    "audit_hc50_um",
-    "primary_robust_targets_met",
-    "audit_targets_met",
-    "both_models_targets_met",
-)
-
 
 def _known_kwargs(cls: type, values: Mapping[str, Any]) -> dict[str, Any]:
     names = {field.name for field in fields(cls)}
@@ -720,81 +695,6 @@ def _generate_vae_population_result(
     )
 
 
-def generate_vae_population(
-    decoder_path: str | Path,
-    *,
-    encoder_path: str | Path | None = None,
-    latent_center_sequences: Sequence[str] = (),
-    latent_center_origin_ids: Sequence[str] = (),
-    latent_dim: int,
-    population_size: int,
-    max_length: int,
-    temperature: float,
-    oversample_factor: int = 3,
-    local_fraction: float = 0.70,
-    local_scale: float = 0.35,
-    max_batches: int = 12,
-    seed: int = 2025,
-) -> list[str]:
-    result = _generate_vae_population_result(
-        decoder_path,
-        property_predictor=None,
-        guidance_config=TchebycheffConfig(enabled=False, show_progress=False),
-        encoder_path=encoder_path,
-        latent_center_sequences=latent_center_sequences,
-        latent_center_origin_ids=latent_center_origin_ids,
-        latent_dim=latent_dim,
-        population_size=population_size,
-        max_length=max_length,
-        temperature=temperature,
-        oversample_factor=oversample_factor,
-        local_fraction=local_fraction,
-        local_scale=local_scale,
-        max_batches=max_batches,
-        seed=seed,
-    )
-    return list(result.sequences)
-
-
-def generate_directional_vae_population(
-    decoder_path: str | Path,
-    *,
-    property_predictor: DifferentiablePropertyPredictor,
-    tchebycheff_config: TchebycheffConfig,
-    encoder_path: str | Path | None = None,
-    latent_center_sequences: Sequence[str] = (),
-    latent_center_origin_ids: Sequence[str] = (),
-    latent_dim: int,
-    population_size: int,
-    max_length: int,
-    temperature: float,
-    oversample_factor: int = 3,
-    local_fraction: float = 0.70,
-    local_scale: float = 0.35,
-    max_batches: int = 12,
-    seed: int = 2025,
-    preference_offset: int = 0,
-) -> VAEPopulationResult:
-    return _generate_vae_population_result(
-        decoder_path,
-        property_predictor=property_predictor,
-        guidance_config=tchebycheff_config,
-        encoder_path=encoder_path,
-        latent_center_sequences=latent_center_sequences,
-        latent_center_origin_ids=latent_center_origin_ids,
-        latent_dim=latent_dim,
-        population_size=population_size,
-        max_length=max_length,
-        temperature=temperature,
-        oversample_factor=oversample_factor,
-        local_fraction=local_fraction,
-        local_scale=local_scale,
-        max_batches=max_batches,
-        seed=seed,
-        preference_offset=preference_offset,
-    )
-
-
 def generate_fixed_vae_samples(
     decoder_path: str | Path,
     *,
@@ -874,11 +774,7 @@ def _write_all_candidates(output_dir: Path, archive: CandidateArchive) -> None:
         objectives,
         np.zeros(len(sequences), dtype=np.float64),
         records,
-        fieldnames=(
-            (*ALL_CANDIDATE_COLUMNS, *RANK_CORRECTION_CANDIDATE_COLUMNS)
-            if any("rank_corrected_F1" in record for record in records)
-            else ALL_CANDIDATE_COLUMNS
-        ),
+        fieldnames=ALL_CANDIDATE_COLUMNS,
     )
     write_fasta(
         (
@@ -887,203 +783,6 @@ def _write_all_candidates(output_dir: Path, archive: CandidateArchive) -> None:
         ),
         output_dir / "all_candidates.fasta",
     )
-
-
-def _rank_correlation(left: np.ndarray, right: np.ndarray) -> float | None:
-    if len(left) < 2 or np.std(left) <= 0.0 or np.std(right) <= 0.0:
-        return None
-
-    def average_ranks(values: np.ndarray) -> np.ndarray:
-        order = np.argsort(values, kind="mergesort")
-        ranks = np.empty(len(values), dtype=np.float64)
-        start = 0
-        while start < len(values):
-            stop = start + 1
-            while stop < len(values) and values[order[stop]] == values[order[start]]:
-                stop += 1
-            ranks[order[start:stop]] = (start + stop - 1) / 2.0
-            start = stop
-        return ranks
-
-    value = float(
-        np.corrcoef(average_ranks(left), average_ranks(right))[0, 1]
-    )
-    return value if np.isfinite(value) else None
-
-
-def _write_independent_audit(
-    path: Path,
-    sequences: Sequence[str],
-    main_objectives: np.ndarray,
-    main_records: Sequence[Mapping[str, object]],
-    audit_predictor: DifferentiablePropertyPredictor,
-    objective_config: RobustObjectiveConfig,
-    *,
-    final_candidates_path: Path | None = None,
-) -> dict[str, object]:
-    """Check candidates with frozen CNNs that never guide optimization."""
-
-    if len(main_records) != len(sequences):
-        raise ValueError("Audit records must align with sequences.")
-    if not sequences:
-        _write_candidate_csv(
-            path,
-            (),
-            np.empty((0, 2), dtype=np.float64),
-            np.empty(0, dtype=np.float64),
-            (),
-            fieldnames=(
-                FINAL_CANDIDATE_COLUMNS
-                if final_candidates_path is not None
-                else None
-            ),
-        )
-        if final_candidates_path is not None:
-            _write_candidate_csv(
-                final_candidates_path,
-                (),
-                np.empty((0, 2), dtype=np.float64),
-                np.empty(0, dtype=np.float64),
-                (),
-                fieldnames=FINAL_CANDIDATE_COLUMNS,
-            )
-            write_fasta((), final_candidates_path.with_suffix(".fasta"))
-        return {
-            "candidate_count": 0,
-            "both_models_target_pass_count": 0,
-            "target_agreement_fraction": None,
-            "mic_rank_correlation": None,
-            "hc50_rank_correlation": None,
-        }
-    prediction = audit_predictor.predict(sequences)
-    primary_raw_mic = np.asarray(
-        [float(record["broad_log10_mic_score"]) for record in main_records],
-        dtype=np.float64,
-    )
-    primary_robust_mic = np.asarray(
-        [float(record["robust_broad_log10_mic"]) for record in main_records],
-        dtype=np.float64,
-    )
-    primary_raw_hc50 = np.asarray(
-        [float(record["log10_hc50"]) for record in main_records],
-        dtype=np.float64,
-    )
-    primary_robust_hc50 = np.asarray(
-        [float(record["robust_log10_hc50"]) for record in main_records],
-        dtype=np.float64,
-    )
-    audit_mic = np.asarray(
-        prediction.broad_log10_mic_score,
-        dtype=np.float64,
-    )
-    audit_hc50 = np.asarray(prediction.log10_hc50, dtype=np.float64)
-    expected_shape = (len(sequences),)
-    if audit_mic.shape != expected_shape or audit_hc50.shape != expected_shape:
-        raise RuntimeError("Independent audit predictions have invalid shapes.")
-    if not np.all(np.isfinite(audit_mic)) or not np.all(np.isfinite(audit_hc50)):
-        raise RuntimeError("Independent audit predictions contain non-finite values.")
-    mic_target = math.log10(objective_config.mic_target_um)
-    hc50_target = math.log10(objective_config.hc50_target_um)
-    main_pass = (
-        (primary_robust_mic <= mic_target)
-        & (primary_robust_hc50 >= hc50_target)
-    )
-    audit_pass = (audit_mic <= mic_target) & (audit_hc50 >= hc50_target)
-    records: list[dict[str, object]] = []
-    for index, main_record in enumerate(main_records):
-        record = dict(main_record)
-        record["broad_mic_um"] = 10.0 ** float(primary_raw_mic[index])
-        record["robust_broad_mic_um"] = 10.0 ** float(
-            primary_robust_mic[index]
-        )
-        record["robust_hc50_um"] = 10.0 ** float(
-            primary_robust_hc50[index]
-        )
-        record.update(
-            {
-                "audit_model_role": "independent_CNN_check_only",
-                "audit_broad_log10_mic": float(audit_mic[index]),
-                "audit_log10_hc50": float(audit_hc50[index]),
-                "audit_broad_mic_um": 10.0 ** float(audit_mic[index]),
-                "audit_hc50_um": 10.0 ** float(audit_hc50[index]),
-                "audit_mic_delta_from_primary_raw": float(
-                    audit_mic[index] - primary_raw_mic[index]
-                ),
-                "audit_hc50_delta_from_primary_raw": float(
-                    audit_hc50[index] - primary_raw_hc50[index]
-                ),
-                "primary_robust_targets_met": bool(main_pass[index]),
-                "audit_targets_met": bool(audit_pass[index]),
-                "both_models_targets_met": bool(
-                    main_pass[index] and audit_pass[index]
-                ),
-                "audit_target_agreement": bool(
-                    main_pass[index] == audit_pass[index]
-                ),
-            }
-        )
-        records.append(record)
-    _write_candidate_csv(
-        path,
-        sequences,
-        main_objectives,
-        np.zeros(len(sequences), dtype=np.float64),
-        records,
-        fieldnames=(
-            FINAL_CANDIDATE_COLUMNS
-            if final_candidates_path is not None
-            else None
-        ),
-    )
-    both_pass = main_pass & audit_pass
-    if final_candidates_path is not None:
-        passed_indices = np.flatnonzero(both_pass)
-        passed_sequences = tuple(sequences[index] for index in passed_indices)
-        passed_objectives = main_objectives[passed_indices]
-        passed_records = tuple(records[index] for index in passed_indices)
-        _write_candidate_csv(
-            final_candidates_path,
-            passed_sequences,
-            passed_objectives,
-            np.zeros(len(passed_sequences), dtype=np.float64),
-            passed_records,
-            fieldnames=FINAL_CANDIDATE_COLUMNS,
-        )
-        write_fasta(
-            (
-                (f"both_models_passed_{index + 1:05d}", sequence)
-                for index, sequence in enumerate(passed_sequences)
-            ),
-            final_candidates_path.with_suffix(".fasta"),
-        )
-    agreement = main_pass == audit_pass
-    summary: dict[str, object] = {
-        "candidate_count": len(sequences),
-        "role": (
-            "CNN audit only; excluded from latent guidance and VAE update"
-        ),
-        "target_comparison": (
-            "primary pessimistic estimate versus audit point estimate"
-        ),
-        "mic_mean_absolute_difference_from_primary_raw_log10": float(
-            np.mean(np.abs(audit_mic - primary_raw_mic))
-        ),
-        "hc50_mean_absolute_difference_from_primary_raw_log10": float(
-            np.mean(np.abs(audit_hc50 - primary_raw_hc50))
-        ),
-        "mic_rank_correlation": _rank_correlation(primary_raw_mic, audit_mic),
-        "hc50_rank_correlation": _rank_correlation(
-            primary_raw_hc50,
-            audit_hc50,
-        ),
-        "primary_target_pass_count": int(np.count_nonzero(main_pass)),
-        "audit_target_pass_count": int(np.count_nonzero(audit_pass)),
-        "both_models_target_pass_count": int(np.count_nonzero(both_pass)),
-        "target_agreement_fraction": float(np.mean(agreement)),
-        "disagreement_count": int(np.count_nonzero(~agreement)),
-    }
-    _write_json(path.with_name(f"{path.stem}_summary.json"), summary)
-    return summary
 
 
 def _write_guidance_history(
@@ -1139,7 +838,28 @@ def main() -> None:
     parser.add_argument("--harvest-target-count", type=int)
     parser.add_argument("--harvest-seed", type=int)
     parser.add_argument("--harvest-max-proposals", type=int)
+    parser.add_argument("--activity-from", type=Path, help="Completed experiment for original frozen final sampling.")
+    parser.add_argument("--checkpoint-dir", type=Path)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--activity-stage", choices=("prepare", "generate", "all"), default="all")
+    parser.add_argument("--activity-config", type=Path)
+    parser.add_argument("--final-seed", type=int, default=194297)
     args = parser.parse_args()
+    if args.activity_from is not None:
+        if (args.harvest_only_from is not None or args.harvest_output is not None
+            or args.harvest_sampling != "mixed" or args.harvest_target_count is not None
+            or args.harvest_seed is not None or args.harvest_max_proposals is not None):
+            parser.error("Frozen activity sampling cannot be combined with harvest options.")
+        from .generation.pipeline import generate_activity_batch
+        output = args.output_dir or args.activity_from / "analysis/measured_activity/full_10000"
+        result = generate_activity_batch(args.activity_from, output, checkpoint_dir=args.checkpoint_dir,
+                                        seed=args.final_seed, stage=args.activity_stage,
+                                        activity_config=args.activity_config)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return
+    if (args.checkpoint_dir is not None or args.output_dir is not None
+        or args.activity_stage != "all" or args.activity_config is not None or args.final_seed != 194297):
+        parser.error("Activity sampling options require --activity-from.")
     if args.harvest_only_from is not None:
         if args.harvest_output is None:
             parser.error("--harvest-output is required with --harvest-only-from.")
@@ -1168,8 +888,6 @@ if __name__ == "__main__":
 
 __all__ = [
     "VAEPopulationResult",
-    "generate_directional_vae_population",
     "generate_fixed_vae_samples",
-    "generate_vae_population",
     "run_pipeline",
 ]

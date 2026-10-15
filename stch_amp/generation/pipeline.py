@@ -17,6 +17,7 @@ import pandas as pd
 from ..config_io import load_config, resolve_path
 from ..gen_iter import (
     _generate_vae_population_result,
+    _flatten_record,
     _jsonable,
     _known_kwargs,
     _load_vae_models,
@@ -24,7 +25,6 @@ from ..gen_iter import (
     _write_candidate_csv,
     _write_all_candidates,
     _write_guidance_history,
-    _write_independent_audit,
     _write_json,
     _write_scored_batch,
     generate_fixed_vae_samples,
@@ -69,7 +69,6 @@ from .candidate_selection import (
 )
 from .parallel_guidance import GuidanceWorker
 from .progress import IterationStopConfig, assess_iteration_stop
-from .rank_correction import RankCorrector
 
 
 @dataclass(frozen=True)
@@ -277,22 +276,36 @@ def _monitor_tchebycheff_metrics(
 
 
 def _strict_monitor_metrics(batch: object, quality: CandidateQualityConfig) -> dict[str, object]:
-    records = batch.records
+    records = tuple(_flatten_record(record) for record in batch.records)
     basic = np.asarray(batch.feasible, dtype=bool)
     safe = basic & mic_uncertainty_quality_mask(records, quality) & ood_quality_mask(records, quality)
     species_rates: dict[str, float] = {}
+    prediction_components: dict[str, dict[str, float | int | None]] = {}
     joint = safe.copy()
     for species in ("Staphylococcus aureus", "Escherichia coli", "Pseudomonas aeruginosa"):
         values = np.asarray([float(record.get(f"robust_log10_MIC_{species}", math.inf)) for record in records])
         passed = safe & (values <= 1.0)
         species_rates[species] = float(np.mean(passed))
         joint &= passed
+        components = np.asarray([
+            [float(record.get(f"{prefix}_{species}", math.nan))
+             for prefix in ("log10_MIC_uM", "std_log10_MIC", "robust_log10_MIC")]
+            for record in records
+        ]).reshape(-1, 3)
+        scored = basic & np.isfinite(components).all(axis=1)
+        prediction_components[species] = {"basic_scored_count": int(scored.sum())}
+        for column, name in enumerate(("mean_log10_mic", "mean_uncertainty_log10_mic", "mean_robust_log10_mic")):
+            prediction_components[species][name] = (
+                float(components[scored, column].mean()) if scored.any() else None
+            )
     hc = np.asarray([float(record.get("robust_log10_hc50", -math.inf)) for record in records])
     joint &= hc >= 2.0
     return {"strict_species_mic_pass_fraction": species_rates,
             "strict_four_target_joint_fraction": float(np.mean(joint)),
             "basic_feasible_fraction": float(np.mean(basic)),
-            "whole_batch_unique_fraction": len(set(batch.sequences)) / len(batch.sequences)}
+            "whole_batch_unique_fraction": len(set(batch.sequences)) / len(batch.sequences),
+            "mic_prediction_components_by_species": prediction_components,
+            "mic_components_population": "basic-feasible scored samples; compare counts before interpreting changes"}
 
 
 def _updated_monitor_decision(
@@ -503,18 +516,15 @@ def _write_candidate_selection(
     )
 
 
-def _build_property_predictors(
+def _build_property_predictor(
     base_dir: Path,
     predictor_config: Mapping[str, Any],
     objective_config: RobustObjectiveConfig,
-    *,
-    include_audit: bool = True,
-    audit_device: str | None = None,
-) -> tuple[
-    DifferentiablePropertyPredictor,
-    DifferentiablePropertyPredictor | None,
-]:
+) -> DifferentiablePropertyPredictor:
+    prott5_options = {key: predictor_config[key] for key in
+                     ("prott5_microbatch", "prott5_dtype", "prott5_matmul_precision") if key in predictor_config}
     primary = DifferentiablePropertyPredictor(
+        **prott5_options,
         backend=str(predictor_config.get("backend", "measured")),
         mic_model_paths=[
             resolve_path(base_dir, path)
@@ -535,40 +545,7 @@ def _build_property_predictors(
         support_path=resolve_path(base_dir, predictor_config["support_path"]),
         objective_config=objective_config,
     )
-    audit_values = predictor_config.get("audit") if include_audit else None
-    if not isinstance(audit_values, Mapping):
-        return primary, None
-    def build_audit() -> DifferentiablePropertyPredictor:
-        return DifferentiablePropertyPredictor(
-            mic_model_paths=[
-                resolve_path(base_dir, audit_values["mic_model_path"])
-            ],
-            mic_metadata_path=resolve_path(
-                base_dir,
-                predictor_config["mic_metadata_path"],
-            ),
-            hc50_model_paths=[
-                resolve_path(base_dir, audit_values["hc50_model_path"])
-            ],
-            hc50_metadata_path=resolve_path(
-                base_dir,
-                predictor_config["hc50_metadata_path"],
-            ),
-            objective_config=replace(
-                objective_config,
-                uncertainty_weight=0.0,
-                ood_penalty_weight=0.0,
-            ),
-        )
-
-    if audit_device is None:
-        audit = build_audit()
-    else:
-        import tensorflow as tf
-
-        with tf.device(audit_device):
-            audit = build_audit()
-    return primary, audit
+    return primary
 
 
 def _write_pool(
@@ -945,6 +922,8 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     """Run iterative generation and periodic property-aware VAE updates."""
 
     config, base_dir = load_config(config_path)
+    if config.get("rank_correction", {}).get("enabled", False):
+        raise ValueError("Rank correction is retired; use internal ProtT5-LoRA predictions.")
     pipeline_config = config["pipeline"]
     predictor_config = config["predictor"]
     vae_config = config["vae"]
@@ -1158,11 +1137,10 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         )
 
     with tf.device(guidance_devices[0]):
-        property_predictor, audit_predictor = _build_property_predictors(
+        property_predictor = _build_property_predictor(
             base_dir,
             predictor_config,
             objective_config,
-            include_audit=False,
         )
         calibration_config = predictor_config["objective_calibration"]
         if calibration_mode == "legacy":
@@ -1187,74 +1165,18 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     _write_json(intermediate_dir / "objective_calibration.json", calibration)
     config["predictor"]["robust_objectives"] = asdict(objective_config)
     _write_json(intermediate_dir / "resolved_config.json", config)
-    rank_corrector: RankCorrector | None = None
-    rank_config = dict(config.get("rank_correction", {}))
-    if rank_config.get("enabled", False):
-        paired_scores_path = resolve_path(base_dir, rank_config["paired_scores_path"])
-        training_sequences = pd.read_csv(
-            paired_scores_path, usecols=["sequence"]
-        )["sequence"].tolist()
-        training_evaluator = CandidateEvaluator(
-            property_predictor=property_predictor,
-            constraint_config=constraints,
-        )
-        try:
-            with tf.device(guidance_devices[0]):
-                training_batch = training_evaluator.evaluate(training_sequences)
-            rank_corrector = RankCorrector(
-                paired_scores_path=paired_scores_path,
-                method_path=resolve_path(base_dir, rank_config["method_path"]),
-                training_iterations=tuple(rank_config["training_iterations"]),
-                training_records=training_batch.records,
-                random_seed=int(rank_config["random_seed"]),
-                objective_config=asdict(objective_config),
-                mean_weight=property_predictor.mean_weight,
-                weakest_weight=property_predictor.weakest_weight,
-            )
-            _write_json(
-                intermediate_dir / "rank_correction_training.json",
-                rank_corrector.signature,
-            )
-            holdout_sequences_path = resolve_path(
-                base_dir, rank_config["holdout_candidates_path"]
-            )
-            holdout_sequences = pd.read_csv(
-                holdout_sequences_path, usecols=["sequence"]
-            )["sequence"].tolist()
-            with tf.device(guidance_devices[0]):
-                holdout_batch = training_evaluator.evaluate(holdout_sequences)
-            holdout_report = rank_corrector.validate_holdout(
-                holdout_batch.records,
-                scores_path=resolve_path(base_dir, rank_config["holdout_scores_path"]),
-            )
-            holdout_report["candidate_sha256"] = _file_sha256(
-                holdout_sequences_path
-            )
-            _write_json(
-                intermediate_dir / "rank_correction_holdout.json",
-                holdout_report,
-            )
-            if not holdout_report["passed"]:
-                raise RuntimeError(
-                    "Rank correction did not improve all four holdout rankings "
-                    "and top-20 pass counts; see rank_correction_holdout.json."
-                )
-        finally:
-            training_evaluator.close()
     guidance_predictors = [property_predictor]
     for device in guidance_devices[1:]:
         with tf.device(device):
-            replica, _ = _build_property_predictors(
+            replica = _build_property_predictor(
                 base_dir,
                 predictor_config,
                 objective_config,
-                include_audit=False,
             )
         guidance_predictors.append(replica)
     evaluator = CandidateEvaluator(
         property_predictor=property_predictor,
         constraint_config=constraints,
-        rank_corrector=rank_corrector,
         cache_path=resolve_path(base_dir, pipeline_config["prediction_cache"]),
         cache_namespace=str(
             pipeline_config.get("cache_namespace", "short-peptide-two-objective-v1")
@@ -1802,6 +1724,12 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                                 for i, record in enumerate(post_batch.records)
                             ))
                         _write_scored_batch(cycle_dir / "vae_updated_fixed_scores.csv", post_batch, quality_config)
+                        update_result["pre_update_mic_components"] = fixed_metrics[
+                            "mic_prediction_components_by_species"
+                        ]
+                        update_result["post_update_mic_components"] = _strict_monitor_metrics(
+                            post_batch, quality_config,
+                        )["mic_prediction_components_by_species"]
                         adopted, adoption_metrics = _updated_monitor_decision(
                             post_batch.objectives, post_batch.feasible,
                             previous_loss=monitor_loss, guidance=guidance_config,
@@ -1959,8 +1887,6 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     _write_all_candidates(output_dir, archive)
     global_selection: dict[str, object] | None = None
     sequences: tuple[str, ...] = ()
-    objectives = np.empty((0, 2), dtype=np.float64)
-    records: tuple[dict[str, object], ...] = ()
     if final_harvest_config.automatic_global_selection:
         final_selection = select_candidates(
             archive,
@@ -1975,43 +1901,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             stem="selected_candidates", fasta_prefix="selected_candidate",
         )
         sequences = final_selection.sequences
-        objectives = final_selection.objectives
-        records = final_selection.records
         global_selection = final_selection.metrics
-    if audit_predictor is None or not final_harvest_config.automatic_global_selection:
-        final_audit = None
-        all_candidates_audited_path = None
-        final_candidates_path = None
-    else:
-        all_candidates_audited_path = output_dir / "selected_candidates_audited.csv"
-        final_candidates_path = output_dir / "final_candidates.csv"
-        with tf.device("/CPU:0"):
-            final_audit = _write_independent_audit(
-                all_candidates_audited_path,
-                sequences,
-                objectives,
-                records,
-                audit_predictor,
-                objective_config,
-                final_candidates_path=final_candidates_path,
-            )
     summary = {
         "config": str(Path(config_path).resolve()),
-        "rank_correction": {
-            "enabled": rank_corrector is not None,
-            "training_manifest": (
-                str(intermediate_dir / "rank_correction_training.json")
-                if rank_corrector is not None else None
-            ),
-            "holdout_report": (
-                str(intermediate_dir / "rank_correction_holdout.json")
-                if rank_corrector is not None else None
-            ),
-            "selection_score": (
-                "rank_corrected_tchebycheff"
-                if rank_corrector is not None else "internal_tchebycheff"
-            ),
-        },
         "objective_count": 2,
         "objectives": [
             "F1=pessimistic MIC target loss with support penalty",
@@ -2036,29 +1928,13 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         ),
         "final_harvest": final_harvest_summary,
         "cnn_audit_enabled": False,
-        "final_candidate_count": (
-            None
-            if final_audit is None
-            else int(final_audit["both_models_target_pass_count"])
-        ),
+        "final_candidate_count": None,
         "all_candidates_fasta": str(output_dir / "all_candidates.fasta"),
         "all_candidates_csv": str(output_dir / "all_candidates.csv"),
-        "all_candidates_audited_csv": (
-            None
-            if all_candidates_audited_path is None
-            else str(all_candidates_audited_path)
-        ),
-        "final_candidates_csv": (
-            None
-            if final_candidates_path is None
-            else str(final_candidates_path)
-        ),
-        "final_candidates_fasta": (
-            None
-            if final_candidates_path is None
-            else str(final_candidates_path.with_suffix(".fasta"))
-        ),
-        "final_independent_audit": final_audit,
+        "all_candidates_audited_csv": None,
+        "final_candidates_csv": None,
+        "final_candidates_fasta": None,
+        "final_independent_audit": None,
         "cycles": cycle_summaries,
         "final_encoder": str(current_encoder),
         "final_decoder": str(current_decoder),
@@ -2088,9 +1964,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             "guidance_batch_size": generation_config.guidance_batch_size,
             "fixed_shards_independent_of_device_count": True,
         },
-        "independent_audit_device": (
-            None if audit_predictor is None else "/CPU:0"
-        ),
+        "independent_audit_device": None,
         "predictors_frozen_during_generation": True,
         "reproducibility": {
             "generation_seed": generation_config.seed,
@@ -2256,8 +2130,8 @@ def run_final_harvest(
     encoder = None
     for index, device in enumerate(devices):
         with tf.device(device):
-            predictor, _ = _build_property_predictors(
-                base_dir, config["predictor"], objective_config, include_audit=False,
+            predictor = _build_property_predictor(
+                base_dir, config["predictor"], objective_config,
             )
             loaded_encoder, decoder = _load_vae_models(
                 encoder_path if index == 0 else None, decoder_path,
@@ -2312,4 +2186,182 @@ def run_final_harvest(
     return result
 
 
-__all__ = ["run_pipeline", "run_final_harvest"]
+def _save_activity_queue(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        with np.load(path, allow_pickle=False) as saved:
+            if set(saved.files) != set(arrays) or any(not np.array_equal(saved[name], values) for name, values in arrays.items()):
+                raise ValueError(f"Existing fixed queue differs from reconstructed queue: {path}")
+        return
+    np.savez_compressed(path, **arrays)
+
+
+def _decode_activity_queue(
+    context: Mapping[str, Any], queue_path: Path, *, decoder_path: Path,
+    latent_output_path: Path | None = None,
+    conditions: np.ndarray | None = None,
+) -> pd.DataFrame:
+    """Decode frozen latents once with reproducible row seeds; never optimize or score."""
+    from ..train import _generation_source
+    import tensorflow as tf
+    from stch_amp.reproducibility import configure_visible_gpus
+    from stch_amp.gen_iter import _load_vae_models
+    from stch_amp.vae.decoder_utils import infer_decoder_lengths, sample_decoder
+
+    configure_visible_gpus(tf)
+    source, _ = _generation_source(context)
+    _, decoder = _load_vae_models(None, decoder_path,
+        latent_dim=int(source["vae"]["latent_dim"]), max_length=40)
+    with np.load(queue_path, allow_pickle=False) as saved:
+        arrays = {name: saved[name] for name in saved.files}
+    latents = arrays["latents"]
+    inputs = [latents, conditions] if conditions is not None else latents
+    lengths = infer_decoder_lengths(np.asarray(decoder.predict(inputs, batch_size=128, verbose=0)))
+    sequences = sample_decoder(decoder, latents, lengths,
+        temperature=float(source["vae"]["temperature"]), row_seeds=arrays["row_seeds"],
+        sampling_mode="stateless_gumbel", conditions=conditions)
+    extra = {"initial_scored_sequence": np.asarray(sequences, dtype=str),
+             "scored_sequence": np.asarray(sequences, dtype=str),
+             "best_step": np.zeros(len(latents), dtype=np.int32), "scored_length": lengths,
+             "sampling_mode": np.asarray(["stateless_gumbel_retained"] * len(latents), dtype=str)}
+    if latent_output_path is not None:
+        _save_activity_queue(latent_output_path, {**arrays, "optimized_latents": latents,
+                                       "decoded_lengths": lengths, **extra})
+    return pd.DataFrame({"sample_id": arrays["sample_id"], "seed": arrays["seed"],
+        "sequence": sequences, "latent_origin_id": arrays["latent_origin_id"],
+        "row_seed": arrays["row_seeds"], "preference_index": arrays["preference_index"],
+        "decoded_length": lengths, **extra})
+
+
+def generate_activity_batch(
+    source_dir: Path, output: Path, *, checkpoint_dir: Path | None = None,
+    seed: int = 194297, stage: str = "all", activity_config: Path | None = None,
+) -> dict[str, Any]:
+    """Collect the first 10000 basic-compliant frozen draws, retaining every duplicate.
+
+    Uses the original half-global/half-local sampler and per-row stateless seeds.
+    External scoring runs separately after this cohort has been sealed.
+    """
+    from stch_amp.gen_iter import _known_kwargs
+    from stch_amp.sequence.sequence_constraints import ConstraintConfig, evaluate_sequence
+
+    from ..config_io import (
+        file_digest as _file_digest,
+        read_json as _read_json,
+        write_json as _write_activity_json,
+    )
+    from ..train import ACTIVITY_CONFIG, _ACTIVITY_PILOT_SEEDS, _generation_source
+    ROOT = Path(__file__).resolve().parents[2]
+    if stage not in {"prepare", "generate", "all"}:
+        raise ValueError("Frozen generation supports prepare/generate/all only.")
+    root = output.resolve()
+    source_dir = source_dir.resolve()
+    activity_config = activity_config.resolve() if activity_config is not None else ACTIVITY_CONFIG
+    config, base = load_config(activity_config)
+    model = (checkpoint_dir.resolve() if checkpoint_dir is not None else
+             source_dir / "training/measured_activity/models/activity/checkpoints/epoch_006")
+    center_path = source_dir / "training/measured_activity/reference/control_centers.csv"
+    context = {"config": config, "base": base, "root": root, "source_dir": source_dir,
+               "reference_dir": center_path.parent, "model_dir": model,
+               "activity_config_path": activity_config}
+    root.mkdir(parents=True, exist_ok=True)
+    source, _ = _generation_source(context)
+    # The maximum physically possible charge is L; this disables only the upper veto.
+    constraints = ConstraintConfig(**{
+        **_known_kwargs(ConstraintConfig, source["constraints"]),
+        "max_net_charge": float(source["constraints"]["max_length"]),
+    })
+    if seed in _ACTIVITY_PILOT_SEEDS:
+        raise ValueError("Use a fresh generation seed, distinct from the pilot seeds.")
+    inputs = [Path(__file__), activity_config, ROOT / "stch_amp/config_io.py",
+              ROOT / "stch_amp/gen_iter.py", ROOT / "stch_amp/train.py", center_path,
+              source_dir / "intermediate/reproducibility/input_configs/iterative_generation.json",
+              ROOT / "stch_amp/vae/decoder_utils.py", ROOT / "stch_amp/sequence/sequence_constraints.py",
+              model / "encoder.keras", model / "decoder.keras"]
+    completed = _read_json(model.parent.parent / "completed.json")["artifacts"]
+    for name in ("encoder", "decoder"):
+        path = model / f"{name}.keras"
+        if completed.get(str(path)) != _file_digest(path):
+            raise ValueError("Selected checkpoint differs from the completed training record.")
+    signature = {"protocol": "activity_ep6_charge_descriptive_full_batch_v3", "seed": seed,
+                 "target": 10000, "max_proposals": 100352, "proposal_batch": 512,
+                 "constraints": asdict(constraints), "local_fraction": .5,
+                 "local_scale": float(source["vae"]["local_scale"]),
+                 "temperature": float(source["vae"]["temperature"]),
+                 "inputs": {str(p): _file_digest(p) for p in inputs}}
+    path = root / "input_signature.json"
+    if path.exists() and _read_json(path) != signature:
+        raise ValueError("Frozen full-batch inputs changed; use a new output directory.")
+    _write_activity_json(path, signature)
+    if stage == "prepare":
+        return {"status": "ready", "vae_updates": 0, "output": str(root)}
+    cohort_path = root / "cohorts.csv"
+    if stage in {"generate", "all"} and not cohort_path.exists():
+        import tensorflow as tf
+        from stch_amp.gen_iter import _load_vae_models
+        from stch_amp.reproducibility import configure_visible_gpus, set_global_determinism
+        from stch_amp.sequence.fasta_utils import encode_sequences
+        configure_visible_gpus(tf)
+        set_global_determinism(seed, tf)
+        encoder, _ = _load_vae_models(model / "encoder.keras", model / "decoder.keras", latent_dim=64, max_length=40)
+        centers = pd.read_csv(center_path).sequence.tolist()
+        mean, logvar, _ = encoder.predict(encode_sequences(centers, 40), batch_size=128, verbose=0)
+        mean, std = np.asarray(mean), np.exp(.5 * np.asarray(logvar))
+        if not np.isfinite(mean).all() or not np.isfinite(std).all():
+            raise ValueError("Nonfinite local centers.")
+        rng = np.random.default_rng(seed)
+        parts = []
+        accepted = 0
+        for start in range(0, signature["max_proposals"], 512):
+            ids = rng.integers(len(centers), size=256)
+            latents = np.concatenate([rng.normal(size=(256, 64)),
+                mean[ids] + signature["local_scale"] * std[ids] * rng.normal(size=(256, 64))]).astype(np.float32)
+            queue = {"latents": latents, "row_seeds": rng.integers(0, 2**31, size=512, dtype=np.int64),
+                "sample_id": np.asarray([f"full:{seed}:{start+i}" for i in range(512)]),
+                "seed": np.full(512, seed), "latent_origin_id": np.asarray(["global"]*256 + [str(i) for i in ids]),
+                "preference_index": np.arange(start, start+512)}
+            directory = root / "proposals" / f"batch_{start:06d}"
+            queue_path = directory / "queue.npz"
+            _save_activity_queue(queue_path, queue)
+            data = _decode_activity_queue(context, queue_path, decoder_path=model / "decoder.keras",
+                )
+            evaluations = [evaluate_sequence(s, constraints) for s in data.sequence]
+            data["basic_feasible"] = [item.feasible for item in evaluations]
+            data["net_charge"] = [item.metrics.get("net_charge", np.nan) for item in evaluations]
+            data["charge_above_8"] = data.net_charge > 8
+            data["rule_reasons"] = ["|".join(item.reasons) for item in evaluations]
+            data["sampling_scope"] = ["global"]*256 + ["local"]*256
+            data["accepted"] = False
+            eligible = data.index[data.basic_feasible & data.sequence.str.len().between(3, 40)]
+            selected = eligible[:10000-accepted]
+            data.loc[selected, "accepted"] = True
+            data.to_csv(directory / "outputs.csv", index=False)
+            parts.append(data.loc[selected].copy())
+            accepted += len(selected)
+            print(f"Frozen full batch: {accepted}/10000 accepted, {start+512} proposals", flush=True)
+            if accepted == 10000:
+                break
+        if accepted != 10000:
+            raise RuntimeError("Proposal budget exhausted; no external-score selection or silent supplementation.")
+        rows = pd.concat(parts, ignore_index=True).assign(arm="activity_ep6_charge_descriptive")
+        rows.to_csv(cohort_path, index=False)
+        _write_activity_json(root / "generation.json", {"cohort_sha256": _file_digest(cohort_path),
+            "proposals": start+512, "outputs": 10000, "vae_updates": 0,
+            "selection": "first basic-compliant draws; no property-score selection",
+            "proposal_artifacts": {str(p): _file_digest(p) for p in (root / "proposals").glob("*/*") if p.is_file()}})
+    if not cohort_path.exists():
+        raise ValueError("Generate the full cohort before scoring/reporting.")
+    record = _read_json(root / "generation.json")
+    for artifact, digest in record["proposal_artifacts"].items():
+        if _file_digest(Path(artifact)) != digest:
+            raise ValueError("Proposal audit artifact changed.")
+    if _file_digest(cohort_path) != record["cohort_sha256"]:
+        raise ValueError("Full cohort changed after generation.")
+    rows = pd.read_csv(cohort_path, keep_default_na=False)
+    if len(rows) != 10000 or rows.sample_id.duplicated().any() or not rows.sequence.equals(rows.scored_sequence):
+        raise ValueError("Incomplete or mismatched full output cohort.")
+    return {"status": "complete", "n_generated": len(rows), "vae_updates": 0,
+            "output": str(root), "cohort_sha256": record["cohort_sha256"]}
+
+
+__all__ = ["run_pipeline", "run_final_harvest", "generate_activity_batch"]

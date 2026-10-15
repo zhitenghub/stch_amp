@@ -5,6 +5,9 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .ipynb_checkpoints/
+.coverage
+.coverage.*
+htmlcov/
 *.egg-info/
 build/
 dist/
@@ -28,9 +31,9 @@ Thumbs.db
 !.env.example
 
 # Generated outputs and logs
-outputs/
-runs/
-backup/
+/outputs/
+/runs/
+/backup/
 logs/
 .cache/
 wandb/
@@ -53,30 +56,18 @@ wandb/
 *.pkl
 *.joblib
 *.sav
+*.npz
+*.npy
 
-# Local datasets and derived property labels
-/data/pretraining/
-/data/property_predictor/
+# Local training data, reference datasets, labels and splits
+/data/
 
-# Legacy local datasets retained outside version control
-data/raw/pretraining/
-data/raw/properties/qmap/
-data/processed/pretraining/ampsphere_short.csv
-data/processed/pretraining/short_peptides.csv
-data/processed/pretraining/short_peptides.json
-data/processed/properties/
-data/splits/
-data/reports/property_data.json
-data/reports/label_conflicts.csv
+# Local external predictor sources and weights; publish the license notices
+/external/*
+!/external/THIRD_PARTY_NOTICES.md
 
-# Large external predictor assets
-external/esampmic/
-external/hemopi2/
-external/toxinpred3/
-external/peptide_dashboard/
-
-# External MIC/HC50 scoring cache
-compare/mic_hc50/cache/
+# Local analysis code, resources, comparison cohorts and figures
+/analysis/
 
 # Archives
 *.zip
@@ -92,23 +83,3 @@ compare/mic_hc50/cache/
 *.docx
 *.ttf
 *.otf
-
-# Downloaded reference sequences (retain SOURCE_INFO.json)
-/data/raw/properties/real_amp/*.fasta
-/data/raw/properties/real_amp/*.fa
-
-# Analysis: retain scripts and configuration, exclude generated figures and caches
-/analysis/compare/assets/
-/analysis/compare/runs/
-/analysis/compare/methods/*/work*/
-# Comparison cohorts and metadata are retained; training workspaces stay local.
-/analysis/compare/outputs_*/*/work*/
-/analysis/compare/outputs_*/*_smoke/
-/analysis/compare/outputs_*/*_retry_check/
-/analysis/**/output/
-/analysis/**/figures/
-/analysis/**/cache/
-/analysis/picture/**/*.png
-/analysis/picture/**/*.tif
-/analysis/picture/**/*.tiff
-/analysis/picture/**/*.pdf

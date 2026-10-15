@@ -140,6 +140,70 @@ def test_reconstruction_loss_learns_the_terminal_region():
     assert float(improved) < float(baseline)
 
 
+def test_empty_replica_has_zero_loss_and_does_not_poison_validation_metrics():
+    import tensorflow as tf
+    vae, _, _ = build_sequence_vae(
+        max_length=6, latent_dim=2, model_dim=8, num_heads=2,
+        feed_forward_dim=12, num_encoder_blocks=1, num_decoder_blocks=1,
+        dropout=0.,
+    )
+    tokens = tf.constant([[1, 2, 3, 0, 0, 0], [4, 5, 6, 7, 0, 0]])
+    before = {name: float(value) for name, value in vae.test_step(tokens).items()}
+    empty = tf.zeros((0, 6), dtype=tf.int32)
+    for value in vae._compute_losses(empty, training=False):
+        assert float(value) == 0.
+    after = vae.test_step(empty)
+    for name, value in after.items():
+        assert bool(tf.math.is_finite(value))
+        assert float(value) == pytest.approx(before[name], abs=1e-7)
+
+
+def test_four_gpu_validation_preserves_a_tail_smaller_than_replica_count(four_gpu_strategy):
+    import numpy as np
+    import tensorflow as tf
+    if four_gpu_strategy is None:
+        pytest.skip("Requires four visible GPUs.")
+    options = dict(max_length=6, latent_dim=2, model_dim=8, num_heads=2,
+                   feed_forward_dim=12, num_encoder_blocks=1, num_decoder_blocks=1,
+                   dropout=0.)
+    single, _, _ = build_sequence_vae(**options)
+    strategy = four_gpu_strategy
+    with strategy.scope():
+        mirrored, _, _ = build_sequence_vae(**options)
+        mirrored(tf.zeros((1, 6), tf.int32))
+        mirrored.set_weights(single.get_weights())
+    tokens = np.array([
+        [1, 2, 3, 0, 0, 0], [4, 5, 6, 7, 0, 0],
+        [8, 9, 10, 11, 12, 0], [2, 4, 6, 8, 0, 0],
+        [5, 10, 15, 0, 0, 0], [2, 3, 4, 0, 0, 0],
+        [1, 2, 3, 4, 5, 6], [7, 8, 9, 0, 0, 0],
+        [10, 11, 12, 0, 0, 0], [13, 14, 15, 0, 0, 0],
+        [16, 17, 18, 19, 0, 0],
+    ], dtype=np.int32)
+    @tf.function
+    def evaluate_shards(values):
+        return strategy.run(mirrored.test_step, args=(values,))
+
+    tf32_enabled = tf.config.experimental.tensor_float_32_execution_enabled()
+    tf.config.experimental.enable_tensor_float_32_execution(False)
+    try:
+        expected = single.test_step(tf.constant(tokens))
+        for batch in (tokens[:8], tokens[8:]):
+            shards = np.array_split(batch, 4)
+            values = strategy.experimental_distribute_values_from_function(
+                lambda context: tf.constant(shards[context.replica_id_in_sync_group]),
+            )
+            evaluate_shards(values)
+    finally:
+        tf.config.experimental.enable_tensor_float_32_execution(tf32_enabled)
+    for metric in mirrored.metrics:
+        assert bool(tf.math.is_finite(metric.result()))
+        assert float(metric.result()) == pytest.approx(
+            float(expected[metric.name]), rel=2e-5, abs=2e-6,
+        )
+    assert float(mirrored.total_loss_tracker.count.numpy()) == len(tokens)
+
+
 def test_four_gpu_gradient_matches_single_gpu_with_uneven_shards(four_gpu_strategy):
     """A global mean must not become four times larger or weight shards equally."""
     import numpy as np

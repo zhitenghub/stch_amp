@@ -28,7 +28,6 @@
   },
   "model": {
     "max_length": 40,
-    "pretrained_encoder_path": null,
     "mic_initial_model_paths": {},
     "mic_pretraining": null,
     "mic": {
@@ -78,7 +77,11 @@
     "early_stopping_min_delta": 0.0001,
     "gradient_clip_norm": 1.0,
     "verbose": 1,
-    "output_dir": "${AMP_OUTPUT_ROOT}/training/properties"
+    "output_dir": "${AMP_OUTPUT_ROOT}/training/properties",
+    "mic_ranking_pair_mode": "low_mic_length_matched",
+    "mic_ranking_maximum_um": 20.0,
+    "mic_ranking_minimum_log_difference": 0.15,
+    "mic_pair_length_tolerance": 3
   },
   "aggregation": {
     "objective_species": [

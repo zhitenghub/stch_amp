@@ -55,6 +55,7 @@ class RobustObjectiveConfig:
     hc50_saturate_at_target: bool = False
     mic_guidance_aggregation: str = "mean_weakest"
     mic_worst_temperature: float = 0.05
+    mic_uncertainty_gradient: bool = True
 
     def __post_init__(self) -> None:
         if self.mic_guidance_aggregation not in {"mean_weakest", "smooth_worst"}:
@@ -63,6 +64,8 @@ class RobustObjectiveConfig:
             )
         if not isinstance(self.hc50_saturate_at_target, bool):
             raise TypeError("hc50_saturate_at_target must be a boolean.")
+        if not isinstance(self.mic_uncertainty_gradient, bool):
+            raise TypeError("mic_uncertainty_gradient must be a boolean.")
         for name in (
             "mic_target_um", "hc50_target_um", "mic_scale", "hc50_scale",
             "target_softplus_temperature",
@@ -170,7 +173,7 @@ class LengthMask(layers.Layer):
 
 @keras.utils.register_keras_serializable(package="amp_iterative_gen")
 class ApplyLengthMask(layers.Layer):
-    """Zero padded hidden states before and after convolutions."""
+    """Length mask retained for loading historical CNN checkpoints."""
 
     def call(self, inputs: tuple[tf.Tensor, tf.Tensor]) -> tf.Tensor:
         states, mask = inputs
@@ -322,19 +325,7 @@ def _sequence_representation(
     feed_forward_dim: int,
     transformer_blocks: int,
     dropout: float,
-    pretrained_encoder: keras.Model | None = None,
 ) -> keras.KerasTensor:
-    if pretrained_encoder is not None:
-        outputs = pretrained_encoder([probabilities, lengths])
-        if not isinstance(outputs, Mapping) or "pooled" not in outputs:
-            raise ValueError(
-                "The pretrained property encoder must return a 'pooled' output."
-            )
-        return layers.LayerNormalization(
-            epsilon=1e-6,
-            name=f"{prefix}_output_norm",
-        )(outputs["pooled"])
-
     mask = LengthMask(max_length, name=f"{prefix}_length_mask")(lengths)
     states = ExpectedTokenEmbedding(
         max_length,
@@ -357,55 +348,6 @@ def _sequence_representation(
     )(pooled)
 
 
-def load_pretrained_property_encoder(
-    path: str | Path,
-    *,
-    max_length: int,
-) -> keras.Model:
-    """Load one fresh, trainable soft-input property encoder.
-
-    A new model object is returned on every call so ensemble members start from
-    identical pretrained weights without sharing mutable model state.
-    """
-
-    source = Path(path).expanduser().resolve()
-    if not source.is_file():
-        raise FileNotFoundError(
-            f"Pretrained property encoder was not found: {source}. "
-            "Run property-encoder pretraining before MIC/HC50 training."
-        )
-    encoder = keras.models.load_model(source, compile=False)
-    if len(encoder.inputs) != 2:
-        raise ValueError(
-            "The pretrained property encoder must have probability and length inputs."
-        )
-    probability_shape = tuple(encoder.inputs[0].shape)
-    length_shape = tuple(encoder.inputs[1].shape)
-    expected_probability_shape = (None, max_length, VOCAB_SIZE)
-    if probability_shape != expected_probability_shape or length_shape != (None,):
-        raise ValueError(
-            "The pretrained property encoder input shapes do not match the "
-            f"property models: expected {expected_probability_shape} and "
-            f"(None,), received {probability_shape} and {length_shape}."
-        )
-    outputs = encoder.output
-    if not isinstance(outputs, Mapping) or "pooled" not in outputs:
-        raise ValueError(
-            "The pretrained property encoder must expose a 'pooled' output."
-        )
-    pooled_shape = tuple(outputs["pooled"].shape)
-    if (
-        len(pooled_shape) != 2
-        or pooled_shape[0] is not None
-        or pooled_shape[1] is None
-    ):
-        raise ValueError(
-            "The pretrained property encoder 'pooled' output must be rank two."
-        )
-    encoder.trainable = True
-    return encoder
-
-
 def build_mic_model(
     *,
     max_length: int,
@@ -417,7 +359,6 @@ def build_mic_model(
     species_embedding_dim: int = 16,
     dense_units: int = 128,
     dropout: float = 0.10,
-    pretrained_encoder: keras.Model | None = None,
     physicochemical_mean: Sequence[float],
     physicochemical_variance: Sequence[float],
 ) -> keras.Model:
@@ -442,7 +383,6 @@ def build_mic_model(
         feed_forward_dim=feed_forward_dim,
         transformer_blocks=transformer_blocks,
         dropout=dropout,
-        pretrained_encoder=pretrained_encoder,
     )
     species_features = layers.Embedding(
         species_count,
@@ -493,7 +433,6 @@ def build_hc50_model(
     transformer_blocks: int = 2,
     dense_units: int = 128,
     dropout: float = 0.10,
-    pretrained_encoder: keras.Model | None = None,
 ) -> keras.Model:
     """Build an independent soft-sequence HC50 regressor."""
 
@@ -515,7 +454,6 @@ def build_hc50_model(
         feed_forward_dim=feed_forward_dim,
         transformer_blocks=transformer_blocks,
         dropout=dropout,
-        pretrained_encoder=pretrained_encoder,
     )
     physicochemical = SoftPhysicochemicalFeatures(
         max_length,
@@ -534,149 +472,6 @@ def build_hc50_model(
         [probabilities, lengths],
         output,
         name="physicochemical_hc50_predictor",
-    )
-
-
-def _cnn_sequence_representation(
-    probabilities: keras.KerasTensor,
-    lengths: keras.KerasTensor,
-    *,
-    prefix: str,
-    max_length: int,
-    model_dim: int,
-    convolution_filters: int,
-    kernel_size: int,
-    dropout: float,
-) -> keras.KerasTensor:
-    """Build a small CNN representation for an independent audit model."""
-
-    mask = LengthMask(max_length, name=f"{prefix}_length_mask")(lengths)
-    states = ExpectedTokenEmbedding(
-        max_length,
-        model_dim,
-        name=f"{prefix}_expected_embedding",
-    )(probabilities)
-    states = ApplyLengthMask(name=f"{prefix}_conv_input_mask")((states, mask))
-    states = layers.Conv1D(
-        convolution_filters,
-        kernel_size,
-        padding="same",
-        activation="gelu",
-        name=f"{prefix}_conv_1",
-    )(states)
-    states = ApplyLengthMask(name=f"{prefix}_conv_1_mask")((states, mask))
-    states = layers.Dropout(dropout, name=f"{prefix}_dropout")(states)
-    states = layers.Conv1D(
-        convolution_filters,
-        kernel_size,
-        padding="same",
-        activation="gelu",
-        name=f"{prefix}_conv_2",
-    )(states)
-    states = ApplyLengthMask(name=f"{prefix}_conv_2_mask")((states, mask))
-    pooled = MaskedMeanPooling(name=f"{prefix}_pooling")(states, mask=mask)
-    return layers.LayerNormalization(
-        epsilon=1e-6,
-        name=f"{prefix}_output_norm",
-    )(pooled)
-
-
-def build_mic_audit_model(
-    *,
-    max_length: int,
-    species_count: int,
-    model_dim: int = 32,
-    convolution_filters: int = 64,
-    kernel_size: int = 5,
-    species_embedding_dim: int = 12,
-    dense_units: int = 64,
-    dropout: float = 0.10,
-) -> keras.Model:
-    """Build a species-conditioned CNN used only for independent checking."""
-
-    if max_length < 1 or species_count < 2:
-        raise ValueError("max_length must be positive and species_count at least two.")
-    if kernel_size < 1:
-        raise ValueError("kernel_size must be positive.")
-    probabilities = keras.Input(
-        shape=(max_length, VOCAB_SIZE),
-        dtype="float32",
-        name="amino_acid_probabilities",
-    )
-    lengths = keras.Input(shape=(), dtype="int32", name="sequence_lengths")
-    species = keras.Input(shape=(), dtype="int32", name="species_index")
-    sequence_features = _cnn_sequence_representation(
-        probabilities,
-        lengths,
-        prefix="audit_mic",
-        max_length=max_length,
-        model_dim=model_dim,
-        convolution_filters=convolution_filters,
-        kernel_size=kernel_size,
-        dropout=dropout,
-    )
-    species_features = layers.Embedding(
-        species_count,
-        species_embedding_dim,
-        name="audit_mic_species_embedding",
-    )(species)
-    combined = layers.Concatenate(name="audit_mic_conditioned_features")(
-        [sequence_features, species_features]
-    )
-    combined = layers.Dense(
-        dense_units,
-        activation="gelu",
-        name="audit_mic_dense",
-    )(combined)
-    combined = layers.Dropout(dropout, name="audit_mic_dense_dropout")(combined)
-    output = layers.Dense(1, name="audit_standardized_log10_mic")(combined)
-    return keras.Model(
-        [probabilities, lengths, species],
-        output,
-        name="audit_species_conditioned_mic_cnn",
-    )
-
-
-def build_hc50_audit_model(
-    *,
-    max_length: int,
-    model_dim: int = 32,
-    convolution_filters: int = 64,
-    kernel_size: int = 5,
-    dense_units: int = 64,
-    dropout: float = 0.10,
-) -> keras.Model:
-    """Build a sequence CNN used only for independent HC50 checking."""
-
-    if max_length < 1 or kernel_size < 1:
-        raise ValueError("max_length and kernel_size must be positive.")
-    probabilities = keras.Input(
-        shape=(max_length, VOCAB_SIZE),
-        dtype="float32",
-        name="amino_acid_probabilities",
-    )
-    lengths = keras.Input(shape=(), dtype="int32", name="sequence_lengths")
-    sequence_features = _cnn_sequence_representation(
-        probabilities,
-        lengths,
-        prefix="audit_hc50",
-        max_length=max_length,
-        model_dim=model_dim,
-        convolution_filters=convolution_filters,
-        kernel_size=kernel_size,
-        dropout=dropout,
-    )
-    combined = layers.Dense(
-        dense_units,
-        activation="gelu",
-        name="audit_hc50_dense",
-    )(sequence_features)
-    combined = layers.Dropout(dropout, name="audit_hc50_dense_dropout")(combined)
-    output = layers.Dense(1, name="audit_standardized_log10_hc50")(combined)
-    return keras.Model(
-        [probabilities, lengths],
-        output,
-        name="audit_hc50_cnn",
     )
 
 
@@ -940,10 +735,16 @@ def pairwise_ranking_loss(
     activity_maximum: float | None = None,
     sequence_lengths: tf.Tensor | None = None,
     length_tolerance: int = 3,
+    pair_mode: str = "all",
+    selection_targets: tf.Tensor | None = None,
 ) -> tf.Tensor:
     """Penalize clearly reversed pairs, optionally within matching groups."""
 
-    target = tf.reshape(targets, [-1])
+    if pair_mode not in {"all", "low_mic_length_matched"}:
+        raise ValueError("Unsupported ranking pair mode.")
+    target = tf.reshape(
+        targets if selection_targets is None else selection_targets, [-1],
+    )
     prediction = tf.reshape(predictions, [-1])
     target_difference = target[:, None] - target[None, :]
     prediction_difference = prediction[:, None] - prediction[None, :]
@@ -954,13 +755,32 @@ def pairwise_ranking_loss(
     )
     diagonal = tf.eye(tf.shape(target_difference)[0], dtype=tf.bool)
     mask = upper & ~diagonal
-    mask &= tf.abs(target_difference) >= tf.cast(
+    gap_tolerance = 1e-6 if pair_mode == "low_mic_length_matched" else 0.0
+    mask &= tf.abs(target_difference) + gap_tolerance >= tf.cast(
         minimum_target_difference,
         target_difference.dtype,
     )
     if group_ids is not None:
         groups = tf.reshape(group_ids, [-1])
         mask &= groups[:, None] == groups[None, :]
+    if pair_mode == "low_mic_length_matched":
+        if (
+            group_ids is None or sequence_lengths is None
+            or activity_maximum is None or not math.isfinite(activity_maximum)
+            or not math.isfinite(minimum_target_difference)
+            or minimum_target_difference <= 0.0
+            or isinstance(length_tolerance, bool)
+            or not isinstance(length_tolerance, int) or length_tolerance < 0
+            or threshold_pair_weight != 1.0
+        ):
+            raise ValueError(
+                "Low-MIC pairs require species, lengths, a finite limit "
+                "and unit pair weights."
+            )
+        active = target <= tf.cast(activity_maximum, target.dtype)
+        lengths = tf.reshape(sequence_lengths, [-1])
+        mask &= active[:, None] & active[None, :]
+        mask &= tf.abs(lengths[:, None] - lengths[None, :]) <= length_tolerance
     signed_margin = tf.sign(target_difference) * prediction_difference
     losses = tf.boolean_mask(tf.nn.softplus(-signed_margin), mask)
     if not math.isfinite(threshold_pair_weight) or threshold_pair_weight < 1.0:
@@ -1003,6 +823,7 @@ def regression_loss(
     ranking_activity_max_raw: float | None = None,
     ranking_lengths: tf.Tensor | None = None,
     ranking_length_tolerance: int = 3,
+    ranking_pair_mode: str = "all",
 ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor]:
     """Return a robust regression loss with a small ranking term."""
 
@@ -1026,9 +847,13 @@ def regression_loss(
         raise ValueError("Raw ranking targets and predictions must be supplied together.")
     if ranking_threshold_raw is not None and ranking_targets_raw is None:
         raise ValueError("Threshold pair weighting requires raw log targets.")
+    matched_pairs = ranking_pair_mode == "low_mic_length_matched"
+    if matched_pairs and ranking_targets_raw is None:
+        raise ValueError("Low-MIC pair selection requires raw measured log targets.")
     ranking = pairwise_ranking_loss(
-        targets if ranking_targets_raw is None else ranking_targets_raw,
-        predictions if ranking_predictions_raw is None else ranking_predictions_raw,
+        targets if matched_pairs or ranking_targets_raw is None else ranking_targets_raw,
+        predictions if matched_pairs or ranking_predictions_raw is None
+        else ranking_predictions_raw,
         minimum_target_difference=ranking_minimum_difference,
         group_ids=ranking_group_ids,
         target_threshold=ranking_threshold_raw,
@@ -1036,9 +861,71 @@ def regression_loss(
         activity_maximum=ranking_activity_max_raw,
         sequence_lengths=ranking_lengths,
         length_tolerance=ranking_length_tolerance,
+        pair_mode=ranking_pair_mode,
+        selection_targets=ranking_targets_raw if matched_pairs else None,
     )
     total = huber + tf.cast(ranking_weight, huber.dtype) * ranking
     return total, huber, ranking
+
+
+def mic_pair_ranking_metrics(
+    rows: pd.DataFrame,
+    predictions: np.ndarray,
+    *,
+    maximum_mic_um: float = 20.0,
+    minimum_log_difference: float = 0.15,
+    length_tolerance: int = 3,
+) -> dict[str, dict[str, dict[str, float | int | None]]]:
+    """Evaluate same-species, low measured-MIC pairs; predictions use log10 µM.
+
+    Pair counts share sequences and must not be treated as independent samples.
+    Tied predictions count as incorrect; empty pair populations return None.
+    """
+    if (
+        not math.isfinite(maximum_mic_um) or maximum_mic_um <= 0.0
+        or not math.isfinite(minimum_log_difference) or minimum_log_difference <= 0.0
+        or isinstance(length_tolerance, bool)
+        or not isinstance(length_tolerance, int) or length_tolerance < 0
+    ):
+        raise ValueError("Invalid low-MIC pair evaluation settings.")
+    if not {"Sequence", "Species", "Log10MIC_uM"}.issubset(rows):
+        raise ValueError("Low-MIC metrics require measured labels, sequences and species.")
+    observed = rows["Log10MIC_uM"].to_numpy(dtype=np.float64)
+    predicted = np.asarray(predictions, dtype=np.float64).reshape(-1)
+    if (
+        predicted.shape != observed.shape or not np.isfinite(predicted).all()
+        or not np.isfinite(observed).all()
+    ):
+        raise ValueError("Low-MIC observations and predictions must be finite and aligned.")
+    species = rows["Species"].astype(str).to_numpy()
+    lengths = rows["Sequence"].astype(str).str.len().to_numpy()
+    result: dict[str, dict[str, dict[str, float | int | None]]] = {}
+    for name in sorted(set(species)):
+        result[name] = {}
+        for scope, length_mask in (
+            ("all_lengths", np.ones(len(rows), dtype=bool)),
+            ("21_to_30_aa", (lengths >= 21) & (lengths <= 30)),
+        ):
+            selected = (
+                (species == name) & length_mask
+                & (observed <= math.log10(maximum_mic_um))
+            )
+            truth = observed[selected]
+            scores = predicted[selected]
+            selected_lengths = lengths[selected]
+            left, right = np.triu_indices(len(truth), k=1)
+            difference = truth[left] - truth[right]
+            valid = (np.abs(difference) + 1e-6 >= minimum_log_difference)
+            valid &= np.abs(selected_lengths[left] - selected_lengths[right]) <= length_tolerance
+            margins = difference[valid] * (scores[left[valid]] - scores[right[valid]])
+            count = len(margins)
+            result[name][scope] = {
+                "n_rows": int(selected.sum()), "n_pairs": count,
+                "pair_accuracy": float(np.mean(margins > 0.0)) if count else None,
+                "inversion_fraction": float(np.mean(margins < 0.0)) if count else None,
+                "tie_fraction": float(np.mean(margins == 0.0)) if count else None,
+            }
+    return result
 
 
 def regression_metrics(
@@ -1129,6 +1016,15 @@ def _feature_extractor(model: keras.Model, layer_name: str) -> keras.Model:
     )
 
 
+def mic_support_layer_name(model: keras.Model) -> str:
+    """Locate the sequence-only support representation of either MIC encoder."""
+    names = {layer.name for layer in model.layers}
+    for name in ("mic_output_norm", "audit_mic_output_norm"):
+        if name in names:
+            return name
+    raise ValueError(f"MIC model {model.name!r} has no supported sequence feature layer.")
+
+
 class DifferentiablePropertyPredictor:
     """Load frozen ensembles and expose two robust minimization objectives."""
 
@@ -1143,6 +1039,9 @@ class DifferentiablePropertyPredictor:
         support_path: str | Path | None = None,
         objective_config: RobustObjectiveConfig | None = None,
         backend: str = "measured",
+        prott5_microbatch: int | None = None,
+        prott5_dtype: str | None = None,
+        prott5_matmul_precision: str | None = None,
     ) -> None:
         self.objective_config = objective_config or RobustObjectiveConfig()
         self.mic_model_paths = tuple(
@@ -1201,6 +1100,30 @@ class DifferentiablePropertyPredictor:
                for metadata in (mic_metadata, hc50_metadata)):
             raise ValueError("Only measured-label predictor artifacts are supported.")
         self.backend = backend
+        self.prott5 = mic_metadata.get("prott5")
+        if prott5_microbatch is not None:
+            if self.prott5 is None or isinstance(prott5_microbatch, bool) or not isinstance(prott5_microbatch, int) or prott5_microbatch < 1:
+                raise ValueError("prott5_microbatch requires a ProtT5 model and a positive integer")
+            self.prott5 = {**self.prott5, "microbatch": prott5_microbatch}
+        for key, value, choices in (("dtype", prott5_dtype, {"float16", "float32"}),
+                                    ("matmul_precision", prott5_matmul_precision, {"highest", "high"})):
+            if value is not None:
+                if self.prott5 is None or not isinstance(value, str) or value not in choices:
+                    raise ValueError(f"Invalid ProtT5 {key} override")
+                self.prott5 = {**self.prott5, key: value}
+        self._prott5_client = None
+        if self.prott5 is not None:
+            from .prott5 import get_client
+            checkpoint = Path(self.prott5["model_path"]) / "pytorch_model.bin"
+            if _sha256_file(checkpoint) != self.prott5["checkpoint_sha256"]:
+                raise ValueError("ProtT5 pretrained weights differ from the training record.")
+            # TensorFlow's current device identifies this predictor replica.
+            current = tf.constant(0).device
+            logical_index = int(current.rsplit("GPU:", 1)[1]) if "GPU:" in current else 0
+            import os
+            visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")
+            physical = visible[logical_index].strip() if "GPU:" in current else "-1"
+            self._prott5_client = get_client(self.prott5, physical)
 
         self.species = tuple(str(value) for value in mic_metadata["species_order"])
         self.objective_species = tuple(
@@ -1311,6 +1234,10 @@ class DifferentiablePropertyPredictor:
                 "numpy": str(np.__version__),
             },
         }
+        if self.prott5 is not None:
+            self.cache_signature["prott5"] = self.prott5
+            self.cache_signature["prott5_worker"] = self._prott5_client.info
+            self.cache_signature["prott5_adapter_sha256"] = _sha256_file(Path(__file__).with_name("prott5.py"))
 
     def _load_support_artifact(self, path: Path) -> None:
         with np.load(path, allow_pickle=False) as artifact:
@@ -1363,7 +1290,7 @@ class DifferentiablePropertyPredictor:
         ):
             raise ValueError("Support artifact has fewer references than support_k.")
         self._mic_feature_extractors = tuple(
-            _feature_extractor(model, "mic_output_norm")
+            _feature_extractor(model, mic_support_layer_name(model))
             for model in self.mic_models
         )
         self._hc50_feature_extractors = tuple(
@@ -1480,7 +1407,11 @@ class DifferentiablePropertyPredictor:
     ) -> dict[str, tf.Tensor]:
         """Return raw predictions and robust bounded objective components."""
 
-        mic_member_z = self._member_standardized_mic(probabilities, lengths)
+        mic_inputs = probabilities
+        if getattr(self, "_prott5_client", None) is not None:
+            from .prott5 import tensorflow_embeddings
+            mic_inputs = tensorflow_embeddings(self._prott5_client, probabilities, lengths)
+        mic_member_z = self._member_standardized_mic(mic_inputs, lengths)
         mic_means = tf.convert_to_tensor(self.mic_means, dtype=mic_member_z.dtype)
         mic_scales = tf.convert_to_tensor(self.mic_scales, dtype=mic_member_z.dtype)
         mic_member_log = (
@@ -1503,10 +1434,16 @@ class DifferentiablePropertyPredictor:
             mic_member_log,
             axis=0,
         )
+        # Keep the conservative forward score identical. The opt-in diagnostic
+        # removes only the direct uncertainty gradient from the MIC objective.
+        mic_risk_uncertainty = (
+            mic_log_uncertainty if self.objective_config.mic_uncertainty_gradient
+            else tf.stop_gradient(mic_log_uncertainty)
+        )
         robust_mic_log = mic_log + tf.cast(
             self.objective_config.uncertainty_weight,
             mic_log.dtype,
-        ) * mic_log_uncertainty
+        ) * mic_risk_uncertainty
         member_broad_mic = (
             self.mean_weight * tf.reduce_mean(objective_member_log, axis=2)
             + self.weakest_weight * tf.reduce_max(objective_member_log, axis=2)
@@ -1581,7 +1518,7 @@ class DifferentiablePropertyPredictor:
             )
 
         mic_support_distance, mic_support_excess = self._support_distance(
-            probabilities,
+            mic_inputs,
             lengths,
             extractors=self._mic_feature_extractors,
             references=self._mic_support,
@@ -1629,30 +1566,6 @@ class DifferentiablePropertyPredictor:
             "hc50_ood_penalty": hc50_ood_penalty,
             "objectives": objectives,
         }
-
-    def standardized_mic_predictions(
-        self,
-        probabilities: tf.Tensor,
-        lengths: tf.Tensor,
-    ) -> tf.Tensor:
-        """Predict standardized log10 MIC for every configured species."""
-
-        return tf.reduce_mean(
-            self._member_standardized_mic(probabilities, lengths),
-            axis=0,
-        )
-
-    def standardized_hc50_predictions(
-        self,
-        probabilities: tf.Tensor,
-        lengths: tf.Tensor,
-    ) -> tf.Tensor:
-        """Predict standardized log10 HC50."""
-
-        return tf.reduce_mean(
-            self._member_standardized_hc50(probabilities, lengths),
-            axis=0,
-        )
 
     def calibrate_objective_scales(
         self,
@@ -1864,13 +1777,12 @@ __all__ = [
     "PropertyPrediction",
     "RobustObjectiveConfig",
     "SoftPhysicochemicalFeatures",
-    "build_hc50_audit_model",
     "build_hc50_model",
-    "build_mic_audit_model",
     "build_mic_model",
     "load_hc50_rows",
     "load_mic_rows",
-    "load_pretrained_property_encoder",
+    "mic_pair_ranking_metrics",
+    "mic_support_layer_name",
     "one_hot_inputs",
     "pairwise_ranking_loss",
     "per_species_statistics",

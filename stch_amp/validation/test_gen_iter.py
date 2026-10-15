@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import csv
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -9,15 +8,11 @@ import pytest
 import stch_amp.gen_iter as pipeline
 from stch_amp.gen_iter import (
     VAEPopulationResult,
-    _write_independent_audit,
     _write_scored_batch,
-    generate_directional_vae_population,
     generate_fixed_vae_samples,
-    generate_vae_population,
 )
 from stch_amp.generation.candidate_evaluator import EvaluationBatch
 from stch_amp.generation.candidate_quality import CandidateQualityConfig
-from stch_amp.predictors.property_model import RobustObjectiveConfig
 from stch_amp.vae.decoder_utils import infer_decoder_lengths, sample_decoder
 from stch_amp.vae.tchebycheff import (
     LatentGuidanceResult,
@@ -132,8 +127,10 @@ def test_vae_population_generation_is_repeatable(tmp_path):
     path = tmp_path / "decoder.keras"
     _save_toy_decoder(path)
 
-    first = generate_vae_population(
+    first = pipeline._generate_vae_population_result(
         path,
+        property_predictor=None,
+        guidance_config=TchebycheffConfig(enabled=False, show_progress=False),
         latent_dim=4,
         population_size=4,
         max_length=8,
@@ -142,8 +139,10 @@ def test_vae_population_generation_is_repeatable(tmp_path):
         max_batches=2,
         seed=9,
     )
-    repeated = generate_vae_population(
+    repeated = pipeline._generate_vae_population_result(
         path,
+        property_predictor=None,
+        guidance_config=TchebycheffConfig(enabled=False, show_progress=False),
         latent_dim=4,
         population_size=4,
         max_length=8,
@@ -153,9 +152,9 @@ def test_vae_population_generation_is_repeatable(tmp_path):
         seed=9,
     )
 
-    assert len(first) >= 4
-    assert all(len(sequence) == 6 for sequence in first)
-    assert first == repeated
+    assert len(first.sequences) >= 4
+    assert all(len(sequence) == 6 for sequence in first.sequences)
+    assert first.sequences == repeated.sequences
 
 
 def test_fixed_sampling_retains_duplicates_and_is_repeatable(tmp_path):
@@ -265,10 +264,10 @@ def test_directional_generation_optimizes_each_latent_batch(monkeypatch):
 
     monkeypatch.setattr(pipeline, "optimize_latents", fake_optimize)
     monkeypatch.setattr(pipeline, "sample_decoder", fake_decode)
-    result = generate_directional_vae_population(
+    result = pipeline._generate_vae_population_result(
         "decoder.keras",
         property_predictor=object(),
-        tchebycheff_config=TchebycheffConfig(
+        guidance_config=TchebycheffConfig(
             steps=1, min_steps=1,
             guidance_input_mode="soft",
             show_progress=False,
@@ -428,76 +427,3 @@ def test_scored_batch_marks_infeasible_unpredicted_sequence_as_low_quality(
     assert row["target_quality_candidate"] == "False"
 
 
-def test_independent_audit_records_disagreement_without_changing_objectives(
-    tmp_path,
-):
-    class FakeAuditPredictor:
-        def predict(self, sequences):
-            assert sequences == ("ACDEFG", "HIKLMN")
-            return SimpleNamespace(
-                broad_log10_mic_score=np.asarray([1.0, 1.5]),
-                log10_hc50=np.asarray([2.2, 1.8]),
-            )
-
-    sequences = ("ACDEFG", "HIKLMN")
-    objectives = np.asarray([[0.1, 0.2], [0.3, 0.4]], dtype=np.float64)
-    records = (
-        {
-            "broad_log10_mic_score": 1.0,
-            "robust_broad_log10_mic": 1.1,
-            "log10_hc50": 2.2,
-            "robust_log10_hc50": 2.1,
-        },
-        {
-            "broad_log10_mic_score": 1.0,
-            "robust_broad_log10_mic": 1.1,
-            "log10_hc50": 2.2,
-            "robust_log10_hc50": 2.1,
-        },
-    )
-    path = tmp_path / "candidate_audit.csv"
-
-    summary = _write_independent_audit(
-        path,
-        sequences,
-        objectives,
-        records,
-        FakeAuditPredictor(),
-        RobustObjectiveConfig(
-            mic_target_um=16.0,
-            hc50_target_um=100.0,
-        ),
-    )
-
-    with path.open(newline="", encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
-    assert summary["candidate_count"] == 2
-    assert summary["disagreement_count"] == 1
-    assert rows[0]["F1"] == "0.1"
-    assert rows[1]["audit_target_agreement"] == "False"
-
-    compact_path = tmp_path / "all_candidates_audited.csv"
-    passed_path = tmp_path / "final_candidates.csv"
-    compact_summary = _write_independent_audit(
-        compact_path,
-        sequences,
-        objectives,
-        records,
-        FakeAuditPredictor(),
-        RobustObjectiveConfig(
-            mic_target_um=16.0,
-            hc50_target_um=100.0,
-        ),
-        final_candidates_path=passed_path,
-    )
-
-    with compact_path.open(newline="", encoding="utf-8") as handle:
-        compact_rows = list(csv.DictReader(handle))
-    with passed_path.open(newline="", encoding="utf-8") as handle:
-        passed_rows = list(csv.DictReader(handle))
-    assert compact_summary["both_models_target_pass_count"] == 1
-    assert len(compact_rows[0]) == 23
-    assert len(passed_rows) == 1
-    assert passed_rows[0]["sequence"] == sequences[0]
-    assert passed_rows[0]["both_models_targets_met"] == "True"
-    assert passed_path.with_suffix(".fasta").is_file()

@@ -1,2 +1,0 @@
-"""Uniform random peptide baseline."""
-

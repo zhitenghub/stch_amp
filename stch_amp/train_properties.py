@@ -11,7 +11,6 @@ import subprocess
 import sys
 import time
 from collections import deque
-from hashlib import sha256
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -20,15 +19,13 @@ import pandas as pd
 import tensorflow as tf
 from tensorflow import keras
 
-from .config_io import load_config, resolve_path
+from .config_io import file_digest, load_config, read_json, resolve_path, write_json
 from .predictors.property_model import (
     DEFAULT_SPECIES,
-    SoftPhysicochemicalFeatures,
     build_hc50_model,
-    build_mic_model,
     load_hc50_rows,
     load_mic_rows,
-    load_pretrained_property_encoder,
+    mic_pair_ranking_metrics,
     one_hot_inputs,
     per_species_statistics,
     regression_loss,
@@ -43,14 +40,6 @@ from .sequence.sequence_constraints import net_charge
 PROJECT_DIR = Path(__file__).resolve().parent
 
 
-def _sha256_file(path: Path) -> str:
-    digest = sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Train species-conditioned MIC and independent HC50 models."
@@ -60,9 +49,19 @@ def parse_args() -> argparse.Namespace:
         default=str(PROJECT_DIR / "configs" / "property_model.json"),
         help="Path to config JSON.",
     )
-    parser.add_argument("--member", choices=("mic", "hc50"), help=argparse.SUPPRESS)
+    parser.add_argument("--member", choices=("hc50",), help=argparse.SUPPRESS)
     parser.add_argument("--member-seed", type=int, help=argparse.SUPPRESS)
-    return parser.parse_args()
+    parser.add_argument("--prott5-mic", action="store_true", help="Train frozen-ProtT5 MIC heads using the existing measured-label splits.")
+    parser.add_argument("--source-experiment", type=Path, help="Completed experiment supplying the frozen HC50 ensemble.")
+    parser.add_argument("--output-dir", type=Path, help="Separate directory for the ProtT5 MIC experiment.")
+    parser.add_argument("--prott5-finalize", action="store_true", help="Finalize an existing complete set of ProtT5 heads without retraining.")
+    parser.add_argument("--prott5-lora-from", type=Path, help="Short supervised LoRA adaptation of a completed frozen-ProtT5 baseline.")
+    args = parser.parse_args()
+    if args.prott5_finalize and not args.prott5_mic:
+        parser.error("--prott5-finalize requires --prott5-mic")
+    if (args.output_dir is not None or args.source_experiment is not None) and not (args.prott5_mic or args.prott5_lora_from):
+        parser.error("ProtT5 output/source options require a ProtT5 training mode")
+    return args
 
 
 def _batched_indices(
@@ -207,6 +206,11 @@ def _model_batch(
         tf.convert_to_tensor(probabilities, dtype=tf.float32),
         tf.convert_to_tensor(lengths, dtype=tf.int32),
     ]
+    embedding_store = rows.attrs.get("prott5_embeddings")
+    if embedding_store is not None:
+        inputs[0] = tf.convert_to_tensor(
+            embedding_store.lookup(selected["Sequence"].astype(str)), dtype=tf.float32,
+        )
     ranking_groups: tf.Tensor | None = None
     if species_to_index is not None:
         species_indices = np.asarray(
@@ -346,6 +350,7 @@ def _regression_with_consistency(
     ranking_activity_max_raw: float | None = None,
     ranking_lengths: tf.Tensor | None = None,
     ranking_length_tolerance: int = 3,
+    ranking_pair_mode: str = "all",
 ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
     """Return supervised loss plus soft-input prediction consistency."""
 
@@ -374,6 +379,7 @@ def _regression_with_consistency(
         ranking_activity_max_raw=ranking_activity_max_raw,
         ranking_lengths=ranking_lengths,
         ranking_length_tolerance=ranking_length_tolerance,
+        ranking_pair_mode=ranking_pair_mode,
     )
     if consistency_weight > 0.0:
         softened_inputs = _soften_model_inputs(
@@ -413,6 +419,101 @@ def _mic_activity_training_weights(
     return weighted
 
 
+def _mic_ranking_rows(
+    rows: pd.DataFrame, *, species_to_index: Mapping[str, int],
+    means: np.ndarray, scales: np.ndarray,
+) -> pd.DataFrame:
+    """Attach measured pair labels using the existing train-only normalization."""
+    if not {"Log10MIC_uM", "Species", "StandardizedTarget"}.issubset(rows):
+        raise ValueError("Low-MIC pair training requires measured log MIC labels.")
+    indices = np.asarray([species_to_index[str(name)] for name in rows["Species"]])
+    mean = np.asarray(means)[indices]
+    scale = np.asarray(scales)[indices]
+    target = rows["Log10MIC_uM"].to_numpy(dtype=np.float64)
+    if (
+        not np.isfinite(target).all() or not np.isfinite(mean).all()
+        or not np.isfinite(scale).all() or np.any(scale <= 0.0)
+    ):
+        raise ValueError("Low-MIC labels and normalization must be finite with positive scales.")
+    if not np.allclose((target - mean) / scale, rows["StandardizedTarget"], atol=1e-5):
+        raise ValueError("Low-MIC normalization differs from the regression targets.")
+    result = rows.copy()
+    result["RankingTarget"] = target
+    result["RankingMean"] = mean
+    result["RankingScale"] = scale
+    return result
+
+
+def _mic_local_difference_pairs(
+    rows: pd.DataFrame, *, minimum_identity: float = 0.9,
+    minimum_fold_difference: float = 2.0, maximum_active_um: float = 20.0,
+) -> pd.DataFrame:
+    """Find distinct same-species measured pairs; returned indices address rows.
+
+    Only equal-length substitution neighbours are used. Duplicate bootstrap
+    rows are collapsed for the auxiliary pairs, without changing regression.
+    No held-out rows or external predictions enter this function.
+    """
+    if not (0 < minimum_identity < 1) or not math.isfinite(minimum_fold_difference) or minimum_fold_difference <= 1:
+        raise ValueError("Local pairs require identity in (0,1) and a fold difference >1.")
+    if not math.isfinite(maximum_active_um) or maximum_active_um <= 0:
+        raise ValueError("Local pair activity limit must be finite and positive.")
+    required = {"Sequence", "Species", "Log10MIC_uM"}
+    if not required.issubset(rows):
+        raise ValueError("Local pairs require measured sequence, species and log MIC.")
+    working = rows.reset_index(drop=True).copy()
+    if not np.isfinite(working.Log10MIC_uM.to_numpy(float)).all():
+        raise ValueError("Local pair measured labels must be finite.")
+    conflicts = working.groupby(["Species", "Sequence"]).Log10MIC_uM.nunique()
+    if (conflicts > 1).any():
+        raise ValueError("Conflicting measured labels for the same sequence/species.")
+    working = working.drop_duplicates(["Species", "Sequence"])
+    result = []
+    minimum_gap = math.log10(minimum_fold_difference)
+    active_limit = math.log10(maximum_active_um)
+    for (species, length), group in working.groupby(["Species", working.Sequence.str.len()], sort=True):
+        sequences = group.Sequence.tolist()
+        labels = group.Log10MIC_uM.to_numpy(float)
+        indices = group.index.to_numpy()
+        encoded = np.asarray([list(s) for s in sequences])
+        maximum_changes = math.floor(length * (1 - minimum_identity) + 1e-8)
+        for i in range(len(group) - 1):
+            changes = (encoded[i + 1:] != encoded[i]).sum(axis=1)
+            eligible = (changes > 0) & (changes <= maximum_changes)
+            eligible &= np.abs(labels[i + 1:] - labels[i]) >= minimum_gap - 1e-8
+            eligible &= np.minimum(labels[i + 1:], labels[i]) <= active_limit + 1e-8
+            for j in np.flatnonzero(eligible) + i + 1:
+                result.append({"left_index": int(indices[i]), "right_index": int(indices[j]),
+                               "Species": str(species), "left_sequence": sequences[i],
+                               "right_sequence": sequences[j], "length": int(length),
+                               "substitutions": int(changes[j - i - 1]),
+                               "measured_log10_difference": float(labels[j] - labels[i])})
+    return pd.DataFrame(result, columns=["left_index", "right_index", "Species", "left_sequence",
+        "right_sequence", "length", "substitutions", "measured_log10_difference"])
+
+
+def _local_difference_loss(
+    predictions: tf.Tensor, targets: tf.Tensor, *, huber_delta: float,
+) -> tf.Tensor:
+    """Huber error of right-minus-left differences in standardized log MIC.
+
+    Inputs have equal even length: all left rows, followed by all right rows.
+    Standardization uses each species' train-only scale, as in regression.
+    """
+    predictions = tf.reshape(predictions, [-1])
+    targets = tf.cast(tf.reshape(targets, [-1]), predictions.dtype)
+    tf.debugging.assert_equal(tf.size(predictions), tf.size(targets))
+    tf.debugging.assert_positive(tf.size(targets))
+    tf.debugging.assert_equal(tf.size(targets) % 2, 0)
+    midpoint = tf.size(targets) // 2
+    errors = ((predictions[midpoint:] - predictions[:midpoint])
+              - (targets[midpoint:] - targets[:midpoint]))
+    absolute = tf.abs(errors)
+    delta = tf.cast(huber_delta, errors.dtype)
+    return tf.reduce_mean(tf.where(absolute <= delta, .5 * tf.square(errors),
+                                  delta * (absolute - .5 * delta)))
+
+
 def train_regressor(
     model: keras.Model,
     train_rows: pd.DataFrame,
@@ -445,6 +546,12 @@ def train_regressor(
     mic_activity_batch_fractions: Sequence[float] = (),
     mic_hard_pair_weight: float = 1.0,
     mic_pair_length_tolerance: int = 3,
+    mic_ranking_pair_mode: str = "all",
+    mic_ranking_maximum_um: float = 20.0,
+    mic_ranking_minimum_log_difference: float = 0.15,
+    mic_normalization: tuple[np.ndarray, np.ndarray] | None = None,
+    mic_local_difference_weight: float = 0.0,
+    mic_local_pair_batch_size: int = 32,
 ) -> list[dict[str, float | int]]:
     """Train one scalar regressor with early stopping."""
 
@@ -499,9 +606,64 @@ def train_regressor(
             [train_rows, *([focused_train] * mic_focus_repeat_count)],
             ignore_index=True,
         )
+    if not math.isfinite(mic_local_difference_weight) or mic_local_difference_weight < 0:
+        raise ValueError("Local difference weight must be finite and non-negative.")
+    local_pairs = pd.DataFrame()
+    local_rng = np.random.default_rng(seed + 49157)
+    if mic_local_difference_weight:
+        if species_to_index is None or ranking_weight != 0 or mic_ranking_pair_mode != "all":
+            raise ValueError("Local difference training replaces MIC ranking, with measured labels only.")
+        if mic_activity_batch_fractions:
+            raise ValueError("Local difference training cannot change activity sampling.")
+        if balanced_mic_batches or mic_focus_repeat_count or mic_low_activity_weight != 1:
+            raise ValueError("Local difference training requires unchanged regression sampling.")
+        if mic_local_pair_batch_size < len(species_to_index):
+            raise ValueError("Local pair batch size must cover every species.")
+        local_pairs = _mic_local_difference_pairs(train_rows)
+        missing = set(species_to_index) - set(local_pairs.Species)
+        if missing:
+            raise ValueError(f"No eligible measured local pairs for species: {sorted(missing)}")
     optimizer = keras.optimizers.Adam(learning_rate)
     trainable_variables = list(model.trainable_weights)
     activity_batches = bool(mic_activity_batch_fractions)
+    if mic_ranking_pair_mode not in {"all", "low_mic_length_matched"}:
+        raise ValueError("Unsupported MIC ranking pair mode.")
+    matched_pairs = (
+        species_to_index is not None
+        and mic_ranking_pair_mode == "low_mic_length_matched"
+    )
+    regression_validation_rows = validation_rows
+    if matched_pairs:
+        if (
+            activity_batches or balanced_mic_batches or mic_focus_repeat_count
+            or mic_low_activity_weight != 1.0 or mic_threshold_pair_weight != 1.0
+            or mic_hard_pair_weight != 1.0
+        ):
+            raise ValueError("Low-MIC pair-only training cannot also change sampling or pair weights.")
+        if (
+            not math.isfinite(mic_ranking_maximum_um) or mic_ranking_maximum_um <= 0.0
+            or not math.isfinite(mic_ranking_minimum_log_difference)
+            or mic_ranking_minimum_log_difference <= 0.0
+        ):
+            raise ValueError("Low-MIC pair limits must be positive and finite.")
+        normalization = mic_normalization
+        if normalization is None:
+            normalization = train_rows.attrs.get("normalization")
+        if normalization is None:
+            raise ValueError("Low-MIC pairs require existing train-only normalization.")
+        means, scales = normalization
+        train_rows = _mic_ranking_rows(
+            train_rows, species_to_index=species_to_index, means=means, scales=scales,
+        )
+        validation_rows = _mic_ranking_rows(
+            validation_rows, species_to_index=species_to_index, means=means, scales=scales,
+        )
+    pair_mode = "low_mic_length_matched" if matched_pairs else "all"
+    pair_minimum_difference = (
+        mic_ranking_minimum_log_difference if matched_pairs
+        else ranking_minimum_difference
+    )
+    pair_activity_limit = math.log10(mic_ranking_maximum_um) if matched_pairs else None
     if activity_batches and (species_to_index is None or balanced_mic_batches or mic_low_activity_weight != 1.0 or mic_threshold_pair_weight != 1.0):
         raise ValueError("Activity stratification requires MIC training without other batch/activity weighting.")
     if not math.isfinite(mic_hard_pair_weight) or mic_hard_pair_weight < 1 or mic_pair_length_tolerance < 0:
@@ -527,6 +689,9 @@ def train_regressor(
     history: list[dict[str, float | int]] = []
     for epoch in range(1, epochs + 1):
         batch_losses: list[tuple[float, float, float, float]] = []
+        local_losses = []
+        training_pair_count = 0
+        batches_without_pairs = 0
         batches = (
             _activity_mic_batches(train_rows, batch_size, rng=rng, fractions=mic_activity_batch_fractions)
             if activity_batches else (
@@ -552,6 +717,31 @@ def train_regressor(
             )
             if use_balanced_batches and not activity_weighting:
                 weights = tf.ones_like(weights)
+            if matched_pairs:
+                selected_rows = batch_rows.iloc[batch_indices]
+                pair_counts = mic_pair_ranking_metrics(
+                    selected_rows, selected_rows["Log10MIC_uM"].to_numpy(),
+                    maximum_mic_um=mic_ranking_maximum_um,
+                    minimum_log_difference=mic_ranking_minimum_log_difference,
+                    length_tolerance=mic_pair_length_tolerance,
+                )
+                count = sum(
+                    value["all_lengths"]["n_pairs"] for value in pair_counts.values()
+                )
+                training_pair_count += count
+                batches_without_pairs += int(count == 0)
+            pair_inputs = pair_targets = None
+            if not local_pairs.empty:
+                chosen = []
+                names = sorted(species_to_index)
+                for index, name in enumerate(names):
+                    pool = local_pairs.loc[local_pairs.Species.eq(name)]
+                    pair_count = mic_local_pair_batch_size // len(names) + int(index < mic_local_pair_batch_size % len(names))
+                    chosen.append(pool.iloc[local_rng.integers(len(pool), size=pair_count)])
+                sampled_pairs = pd.concat(chosen, ignore_index=True)
+                pair_indices = np.concatenate([sampled_pairs.left_index, sampled_pairs.right_index]).astype(np.int32)
+                pair_inputs, pair_targets, *_ = _model_batch(
+                    train_rows, pair_indices, max_length=max_length, species_to_index=species_to_index)
             with tf.GradientTape() as tape:
                 losses = _regression_with_consistency(
                     model,
@@ -559,7 +749,7 @@ def train_regressor(
                     targets,
                     huber_delta=huber_delta,
                     ranking_weight=ranking_weight,
-                    ranking_minimum_difference=ranking_minimum_difference,
+                    ranking_minimum_difference=pair_minimum_difference,
                     ranking_group_ids=ranking_groups,
                     sample_weights=weights,
                     consistency_weight=soft_input_consistency_weight,
@@ -570,11 +760,21 @@ def train_regressor(
                     ranking_scales=raw_scales,
                     ranking_threshold_raw=math.log10(mic_activity_threshold_um) if threshold_weighting or activity_batches else None,
                     ranking_threshold_pair_weight=mic_hard_pair_weight if activity_batches else (mic_threshold_pair_weight if threshold_weighting else 1.0),
-                    ranking_activity_max_raw=math.log10(20.) if activity_batches else None,
-                    ranking_lengths=inputs[1] if activity_batches else None,
+                    ranking_activity_max_raw=(
+                        pair_activity_limit if matched_pairs
+                        else (math.log10(20.) if activity_batches else None)
+                    ),
+                    ranking_lengths=inputs[1] if activity_batches or matched_pairs else None,
                     ranking_length_tolerance=mic_pair_length_tolerance,
+                    ranking_pair_mode=pair_mode,
                 )
                 loss = losses[0]
+                if pair_inputs is not None:
+                    local_loss = _local_difference_loss(model(pair_inputs, training=True), pair_targets,
+                                                        huber_delta=huber_delta)
+                    loss += tf.cast(mic_local_difference_weight, loss.dtype) * local_loss
+                    losses = (loss, *losses[1:])
+                    local_losses.append(float(local_loss.numpy()))
             gradients = tape.gradient(loss, trainable_variables)
             pairs = [
                 (gradient, weight)
@@ -598,7 +798,7 @@ def train_regressor(
         train_losses = np.asarray(batch_losses, dtype=np.float64).mean(axis=0)
         validation_losses = _evaluate_loss(
             model,
-            validation_rows,
+            regression_validation_rows,
             max_length=max_length,
             batch_size=batch_size,
             species_to_index=species_to_index,
@@ -619,6 +819,38 @@ def train_regressor(
             "val_ranking_loss": validation_losses[2],
             "val_consistency_loss": validation_losses[3],
         }
+        if local_losses:
+            record["local_difference_loss"] = float(np.mean(local_losses))
+            record["training_local_pair_draws"] = len(batches) * mic_local_pair_batch_size
+        if matched_pairs:
+            record["training_low_mic_pairs"] = training_pair_count
+            record["training_batches_without_low_mic_pairs"] = batches_without_pairs
+            if training_pair_count == 0:
+                raise RuntimeError("No eligible low-MIC training pairs occurred in this epoch.")
+            standardized = _predict_standardized(
+                model, validation_rows, max_length=max_length,
+                batch_size=batch_size, species_to_index=species_to_index,
+            )
+            raw_predictions = (
+                standardized * validation_rows["RankingScale"].to_numpy()
+                + validation_rows["RankingMean"].to_numpy()
+            )
+            validation_pair_metrics = mic_pair_ranking_metrics(
+                validation_rows, raw_predictions,
+                maximum_mic_um=mic_ranking_maximum_um,
+                minimum_log_difference=mic_ranking_minimum_log_difference,
+                length_tolerance=mic_pair_length_tolerance,
+            )
+            for name, scopes in validation_pair_metrics.items():
+                prefix = f"val_mic_species_{species_to_index[name]}"
+                for scope, metrics in scopes.items():
+                    record[f"{prefix}_{scope}_pair_count"] = metrics["n_pairs"]
+                    if metrics["pair_accuracy"] is not None:
+                        record[f"{prefix}_{scope}_pair_accuracy"] = metrics["pair_accuracy"]
+                selected = validation_rows["Species"].eq(name).to_numpy()
+                record[f"{prefix}_mae_log10_um"] = float(np.mean(np.abs(
+                    raw_predictions[selected] - validation_rows.loc[selected, "Log10MIC_uM"].to_numpy()
+                )))
         if activity_batches:
             sampled = pd.concat(batches, ignore_index=True)
             region = np.digitize(sampled.RankingTarget.to_numpy(), [1., math.log10(20.)], right=True)
@@ -753,58 +985,6 @@ def _stratified_regression_metrics(
         },
         "net_charge_definition": "K + R + 0.1H - D - E",
     }
-
-
-def _mic_metrics(
-    models: Sequence[keras.Model],
-    rows: pd.DataFrame,
-    *,
-    species: Sequence[str],
-    model_species: Sequence[str] | None = None,
-    means: np.ndarray,
-    scales: np.ndarray,
-    max_length: int,
-    batch_size: int,
-    include_stratified: bool = False,
-) -> dict[str, object]:
-    prediction_species = tuple(model_species or species)
-    species_to_index = {
-        name: index for index, name in enumerate(prediction_species)
-    }
-    standardized, standardized_uncertainty = _predict_standardized_ensemble(
-        models,
-        rows,
-        max_length=max_length,
-        batch_size=batch_size,
-        species_to_index=species_to_index,
-    )
-    species_indices = np.asarray(
-        [species_to_index[str(value)] for value in rows["Species"]],
-        dtype=np.int32,
-    )
-    predictions = standardized * scales[species_indices] + means[species_indices]
-    observed = rows["Log10MIC_uM"].to_numpy(dtype=np.float64)
-    result: dict[str, object] = {
-        "overall": regression_metrics(observed, predictions),
-        "by_species": {},
-        "scale": "log10(MIC_uM); lower is stronger",
-        "mean_standardized_ensemble_std": float(
-            standardized_uncertainty.mean()
-        ),
-    }
-    for name in species:
-        mask = rows["Species"].to_numpy(dtype=str) == name
-        result["by_species"][name] = regression_metrics(
-            observed[mask],
-            predictions[mask],
-        )
-    if include_stratified:
-        result["stratified"] = _stratified_regression_metrics(
-            rows,
-            observed,
-            predictions,
-        )
-    return result
 
 
 def _hc50_metrics(
@@ -980,34 +1160,17 @@ def _prepare_mic_splits(
     species: Sequence[str],
     benchmark_manifest: pd.DataFrame,
     split_config: Mapping[str, object],
-    auxiliary_rows: pd.DataFrame | None = None,
-    auxiliary_species: Sequence[str] = (),
-    auxiliary_total_weight: float = 0.0,
 ) -> dict[str, pd.DataFrame]:
-    """Prepare fixed target splits and optional development-only auxiliary rows."""
+    """Prepare target-species splits with train-only normalization and weights."""
 
-    target_species = tuple(species)
-    auxiliary_species = tuple(auxiliary_species)
-    model_species = (*target_species, *auxiliary_species)
+    model_species = tuple(species)
     if len(model_species) != len(set(model_species)):
-        raise ValueError("Target and auxiliary MIC species must be unique.")
-    if auxiliary_rows is None and auxiliary_species:
-        raise ValueError("auxiliary_species requires auxiliary_rows.")
-    if auxiliary_rows is not None and not auxiliary_species:
-        raise ValueError("auxiliary_rows requires auxiliary_species.")
-    if auxiliary_rows is not None and not 0.0 < auxiliary_total_weight < 1.0:
-        raise ValueError(
-            "auxiliary_total_weight must be in (0, 1) when auxiliary rows are used."
-        )
+        raise ValueError("MIC species must be unique.")
     manifest_roles = set(benchmark_manifest["Role"].astype(str))
     if manifest_roles == {"train", "validation", "test"}:
-        if auxiliary_rows is not None:
-            raise ValueError(
-                "esAMPMIC official splits do not support auxiliary MIC rows."
-            )
         splits = _official_mic_splits(
             rows,
-            species=target_species,
+            species=model_species,
             manifest=benchmark_manifest,
         )
     else:
@@ -1017,75 +1180,12 @@ def _prepare_mic_splits(
             split_config=split_config,
             required_column="Species",
         )
-    if auxiliary_rows is not None:
-        held_sequences = set(splits["validation"]["Sequence"]).union(
-            splits["test"]["Sequence"]
-        )
-        auxiliary_assigned = auxiliary_rows.merge(
-            benchmark_manifest.loc[:, ["Sequence", "Role"]],
-            on="Sequence",
-            how="left",
-            validate="many_to_one",
-        )
-        if bool(auxiliary_assigned["Role"].isna().any()):
-            missing_count = int(auxiliary_assigned["Role"].isna().sum())
-            raise ValueError(
-                "QMAP split manifest is missing "
-                f"{missing_count} auxiliary MIC rows."
-            )
-        auxiliary_train = auxiliary_assigned.loc[
-            auxiliary_assigned["Role"].eq("development")
-            & ~auxiliary_assigned["Sequence"].isin(held_sequences)
-        ].drop(columns="Role").copy()
-        if auxiliary_train.empty:
-            raise ValueError("No auxiliary MIC rows remain after leakage exclusion.")
-        missing_auxiliary_species = set(auxiliary_species).difference(
-            auxiliary_train["Species"].astype(str)
-        )
-        if missing_auxiliary_species:
-            raise ValueError(
-                "Auxiliary MIC training rows are missing species: "
-                f"{sorted(missing_auxiliary_species)}"
-            )
-        next_group = int(splits["train"]["SimilarityGroup"].max()) + 1
-        auxiliary_train["SimilarityGroup"] = np.arange(
-            next_group,
-            next_group + len(auxiliary_train),
-            dtype=np.int32,
-        )
-        auxiliary_train["Split"] = "train_auxiliary"
-        splits["train"] = _concat_without_attrs(
-            (splits["train"], auxiliary_train)
-        )
-        splits["train"].attrs["auxiliary_training"] = {
-            "method": (
-                "QMAP development-only auxiliary rows; exact target validation "
-                "and test sequence exclusion"
-            ),
-            "rows": int(len(auxiliary_train)),
-            "rows_by_species": {
-                name: int(np.count_nonzero(auxiliary_train["Species"] == name))
-                for name in auxiliary_species
-            },
-            "total_weight": float(auxiliary_total_weight),
-        }
     means, scales = per_species_statistics(splits["train"], model_species)
     species_to_index = {name: index for index, name in enumerate(model_species)}
     training_counts = splits["train"]["Species"].value_counts()
-    if auxiliary_rows is None:
-        unscaled_weights = {
-            name: 1.0 / float(training_counts[name]) for name in model_species
-        }
-    else:
-        target_total_weight = 1.0 - auxiliary_total_weight
-        unscaled_weights = {
-            name: (
-                target_total_weight / len(target_species)
-                if name in target_species
-                else auxiliary_total_weight / len(auxiliary_species)
-            ) / float(training_counts[name])
-            for name in model_species
-        }
+    unscaled_weights = {
+        name: 1.0 / float(training_counts[name]) for name in model_species
+    }
     normalization = sum(
         unscaled_weights[str(value)] for value in splits["train"]["Species"]
     ) / len(splits["train"])
@@ -1105,33 +1205,6 @@ def _prepare_mic_splits(
     splits["train"].attrs["species_weights"] = species_weights
     splits["train"].attrs["model_species"] = model_species
     return splits
-
-
-def _mic_physicochemical_statistics(
-    training_rows: pd.DataFrame, *, max_length: int,
-) -> dict[str, object]:
-    """Fit descriptor statistics on unique training peptides only."""
-    sequences = tuple(training_rows["Sequence"].drop_duplicates())
-    if not sequences:
-        raise ValueError("MIC descriptor normalization requires training sequences.")
-    probabilities, lengths = one_hot_inputs(sequences, max_length)
-    values = np.asarray(
-        SoftPhysicochemicalFeatures(max_length)((probabilities, lengths)),
-        dtype=np.float64,
-    )
-    return {
-        "fit_split": "unique training sequences only",
-        "sequence_count": len(sequences),
-        "mean": values.mean(axis=0).tolist(),
-        "variance": np.maximum(values.var(axis=0), 1e-6).tolist(),
-        "variance_floor": 1e-6,
-        "feature_order": [
-            *list("ACDEFGHIKLMNPQRSTVWY"),
-            "mean_hydrophobicity", "approximate_net_charge",
-            "hydrophobic_fraction", "aromatic_fraction", "positive_fraction",
-            "hydrophobic_moment_100_degrees", "normalized_length",
-        ],
-    }
 
 
 def _prepare_hc50_splits(
@@ -1480,7 +1553,8 @@ def _build_support_artifact(
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         path,
-        mic_reference_embeddings=np.stack(mic_reference_embeddings),
+        mic_reference_embeddings=(np.stack(mic_reference_embeddings) if mic_reference_embeddings
+                                  else np.empty((0, 0, 0), dtype=np.float32)),
         hc50_reference_embeddings=np.stack(hc50_reference_embeddings),
         mic_distance_thresholds=np.asarray(mic_thresholds, dtype=np.float32),
         hc50_distance_thresholds=np.asarray(hc50_thresholds, dtype=np.float32),
@@ -1538,125 +1612,17 @@ def _training_arguments(config: Mapping[str, object]) -> dict[str, object]:
         "mic_activity_batch_fractions": tuple(config.get("mic_activity_batch_fractions", ())),
         "mic_hard_pair_weight": float(config.get("mic_hard_pair_weight", 1.0)),
         "mic_pair_length_tolerance": int(config.get("mic_pair_length_tolerance", 3)),
+        "mic_ranking_pair_mode": str(config.get("mic_ranking_pair_mode", "all")),
+        "mic_ranking_maximum_um": float(config.get("mic_ranking_maximum_um", 20.0)),
+        "mic_ranking_minimum_log_difference": float(config.get("mic_ranking_minimum_log_difference", 0.15)),
     }
-
-
-def _initialize_trainable_weights(
-    target_model: keras.Model,
-    source_path: Path,
-) -> dict[str, object]:
-    """Initialize trainable variables while retaining target data statistics."""
-
-    source_model = keras.models.load_model(source_path, compile=False)
-    copied_variables = 0
-    for target_layer in target_model.layers:
-        target_variables = target_layer.trainable_weights
-        if not target_variables:
-            continue
-        try:
-            source_layer = source_model.get_layer(target_layer.name)
-        except ValueError as error:
-            raise ValueError(
-                f"Initialization model lacks layer {target_layer.name!r}: "
-                f"{source_path}"
-            ) from error
-        source_variables = source_layer.trainable_weights
-        if len(source_variables) != len(target_variables):
-            raise ValueError(
-                f"Layer {target_layer.name!r} has incompatible trainable "
-                f"variable counts in {source_path}."
-            )
-        for source_variable, target_variable in zip(
-            source_variables,
-            target_variables,
-            strict=True,
-        ):
-            if source_variable.shape != target_variable.shape:
-                raise ValueError(
-                    f"Layer {target_layer.name!r} has incompatible variable "
-                    f"shapes in {source_path}: {source_variable.shape} versus "
-                    f"{target_variable.shape}."
-                )
-            target_variable.assign(source_variable)
-            copied_variables += 1
-    if copied_variables == 0:
-        raise ValueError(f"No trainable variables were copied from {source_path}.")
-    return {
-        "source_model": str(source_path),
-        "source_sha256": _sha256_file(source_path),
-        "copied_trainable_variables": copied_variables,
-        "retained_target_non_trainable_variables": True,
-    }
-
-
-def _qmap_pretraining_splits(
-    config: Mapping[str, object], base_dir: Path,
-) -> dict[str, pd.DataFrame]:
-    """Prepare QMAP splits excluding exact downstream held-out sequences."""
-    model_config = config["model"]
-    source = model_config["mic_pretraining"]
-    species = tuple(config["data"].get("species", DEFAULT_SPECIES))
-    rows = load_mic_rows(
-        resolve_path(base_dir, source["mic_csv"]), species,
-        max_length=int(model_config["max_length"]),
-    )
-    downstream = pd.read_csv(resolve_path(base_dir, config["data"]["split_manifest"]))
-    if set(downstream["Role"].astype(str)) != {"train", "validation", "test"}:
-        raise ValueError("QMAP pretraining requires the downstream official MIC split.")
-    held_out = set(downstream.loc[
-        downstream["Role"].isin(["validation", "test"]), "Sequence"
-    ].astype(str).str.strip().str.upper())
-    rows = rows.loc[~rows["Sequence"].isin(held_out)].copy()
-    manifest = pd.read_csv(resolve_path(base_dir, source["split_manifest"]))
-    return _prepare_mic_splits(
-        rows, species=species, benchmark_manifest=manifest,
-        split_config=config["split"]["mic"],
-    )
-
-
-def _pretrain_qmap_member(
-    config: Mapping[str, object], base_dir: Path, seed: int, output_path: Path,
-) -> None:
-    """Train a fresh QMAP MIC member before downstream fine-tuning."""
-    output_root = resolve_path(base_dir, config["training"]["output_dir"])
-    if not output_path.resolve().is_relative_to(output_root.resolve()):
-        raise ValueError("Fresh QMAP weights must be saved inside this run's property output.")
-    if output_path.exists():
-        raise FileExistsError(f"Refusing to overwrite QMAP pretraining weights: {output_path}")
-    splits = _qmap_pretraining_splits(config, base_dir)
-    model_config = config["model"]
-    training = config["training"]
-    max_length = int(model_config["max_length"])
-    species = tuple(config["data"].get("species", DEFAULT_SPECIES))
-    statistics = _mic_physicochemical_statistics(splits["train"], max_length=max_length)
-    model = build_mic_model(
-        max_length=max_length, species_count=len(species), pretrained_encoder=None,
-        physicochemical_mean=statistics["mean"],
-        physicochemical_variance=statistics["variance"], **model_config["mic"],
-    )
-    train_rows = splits["train"]
-    if training.get("bootstrap_similarity_groups", True):
-        train_rows = _bootstrap_similarity_groups(train_rows, seed=seed, required_column="Species")
-    arguments = _training_arguments(training)
-    arguments["seed"] = seed
-    arguments["mic_focus_repeat_count"] = 0
-    arguments["checkpoint_metric"] = "val_loss"
-    print(f"Training QMAP MIC seed={seed} from random initialization", flush=True)
-    history = train_regressor(
-        model, train_rows, splits["validation"], max_length=max_length,
-        species_to_index={name: index for index, name in enumerate(species)}, **arguments,
-    )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    model.save(output_path)
-    _write_history(output_path.parent / f"mic_training_log_seed_{seed}.csv", history)
-    _concat_without_attrs(tuple(splits.values())).to_csv(
-        output_path.parent / f"mic_split_manifest_seed_{seed}.csv", index=False,
-    )
 
 
 def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed: int) -> None:
-    """Train one measured-label ensemble member in a process restricted to one GPU."""
+    """Train one HC50 ensemble member in a process restricted to one GPU."""
 
+    if kind != "hc50":
+        raise ValueError("Legacy MIC workers are retired; train MIC with ProtT5.")
     devices = configure_visible_gpus(tf)
     set_global_determinism(seed, tf)
     print(
@@ -1670,93 +1636,28 @@ def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed:
     model_config = config["model"]
     training = config["training"]
     max_length = int(model_config["max_length"])
-    species = tuple(data.get("species", DEFAULT_SPECIES))
-    auxiliary_species = tuple(data.get("auxiliary_species", ()))
-    model_species = (*species, *auxiliary_species)
-    pretrained = model_config.get("pretrained_encoder_path")
-    encoder = (
-        load_pretrained_property_encoder(resolve_path(base_dir, pretrained), max_length=max_length)
-        if pretrained else None
+    if model_config.get("pretrained_encoder_path"):
+        raise ValueError("Custom masked-encoder pretraining is retired; use ProtT5 MIC training.")
+    rows = load_hc50_rows(resolve_path(base_dir, data["hc50_csv"]), max_length=max_length)
+    splits = _prepare_hc50_splits(
+        rows, split_config=config["split"]["hc50"],
     )
-    if kind == "mic":
-        if (model_config.get("mic_pretraining") is not None):
-            initial_path = resolve_path(base_dir, model_config["mic_initial_model_paths"][str(seed)])
-            _pretrain_qmap_member(config, base_dir, seed, initial_path)
-            set_global_determinism(seed, tf)
-        manifest = pd.read_csv(resolve_path(base_dir, data["split_manifest"]))
-        rows = load_mic_rows(
-            resolve_path(base_dir, data["mic_csv"]), species, max_length=max_length,
-        )
-        auxiliary_rows = (
-            load_mic_rows(
-                resolve_path(base_dir, data["mic_csv"]),
-                auxiliary_species,
-                max_length=max_length,
-            )
-            if auxiliary_species
-            else None
-        )
-        splits = _prepare_mic_splits(
-            rows, species=species, benchmark_manifest=manifest,
-            split_config=config["split"]["mic"],
-            auxiliary_rows=auxiliary_rows,
-            auxiliary_species=auxiliary_species,
-            auxiliary_total_weight=float(data.get("auxiliary_total_weight", 0.0)),
-        )
-        statistics = _mic_physicochemical_statistics(splits["train"], max_length=max_length)
-        model = build_mic_model(
-            max_length=max_length,
-            species_count=len(model_species),
-            pretrained_encoder=encoder,
-            physicochemical_mean=statistics["mean"],
-            physicochemical_variance=statistics["variance"],
-            **model_config["mic"],
-        )
-        initialization_paths = model_config.get("mic_initial_model_paths", {})
-        if not isinstance(initialization_paths, Mapping):
-            raise ValueError("model.mic_initial_model_paths must be an object.")
-        initialization_value = initialization_paths.get(str(seed))
-        if initialization_value is None:
-            if model_config.get("mic_pretraining") is not None or initialization_paths:
-                raise ValueError(f"No MIC initialization model is configured for seed {seed}.")
-            print(f"Training MIC seed={seed} from random initialization", flush=True)
-        else:
-            if not isinstance(initialization_value, str) or not initialization_value.strip():
-                raise ValueError(f"MIC initialization path for seed {seed} must be a string.")
-            initialization_path = resolve_path(base_dir, initialization_value)
-            if not initialization_path.is_file():
-                raise FileNotFoundError(
-                    f"MIC initialization model was not found: {initialization_path}"
-                )
-            initialization = _initialize_trainable_weights(model, initialization_path)
-            print(
-                f"Initialized MIC seed={seed} from {initialization_path}; "
-                f"copied {initialization['copied_trainable_variables']} trainable variables",
-                flush=True,
-            )
-        species_to_index = {
-            name: index for index, name in enumerate(model_species)
-        }
-    else:
-        rows = load_hc50_rows(resolve_path(base_dir, data["hc50_csv"]), max_length=max_length)
-        splits = _prepare_hc50_splits(
-            rows, split_config=config["split"]["hc50"],
-        )
-        model = build_hc50_model(
-            max_length=max_length, pretrained_encoder=encoder,
-            **model_config["hc50"],
-        )
-        species_to_index = None
+    model = build_hc50_model(
+        max_length=max_length,
+        **model_config["hc50"],
+    )
+    species_to_index = None
     train_rows = splits["train"]
     if training.get("bootstrap_similarity_groups", True):
         train_rows = _bootstrap_similarity_groups(
-            train_rows, seed=seed, required_column="Species" if kind == "mic" else None,
+            train_rows, seed=seed, required_column=None,
         )
     arguments = _training_arguments(training)
     arguments["seed"] = seed
     history = train_regressor(
         model, train_rows, splits["validation"], max_length=max_length,
-        species_to_index=species_to_index, **arguments,
+        species_to_index=species_to_index,
+        **arguments,
     )
     output = resolve_path(base_dir, training["output_dir"])
     output.mkdir(parents=True, exist_ok=True)
@@ -1766,9 +1667,12 @@ def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed:
 
 def _run_member_jobs(
     config_path: str, config: Mapping[str, object], base_dir: Path,
+    *, kinds: Sequence[str] = ("hc50",),
 ) -> None:
-    """Schedule isolated model jobs, at most one per visible GPU; reap on failure."""
+    """Schedule HC50 jobs, at most one per visible GPU; reap on failure."""
 
+    if tuple(kinds) != ("hc50",):
+        raise ValueError("Only HC50 member jobs are supported; train MIC with ProtT5.")
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     devices = (
         [value.strip() for value in visible.split(",") if value.strip() and value.strip() != "-1"]
@@ -1780,7 +1684,7 @@ def _run_member_jobs(
         raise ValueError("CUDA_VISIBLE_DEVICES must not repeat a GPU.")
     training = config["training"]
     jobs = deque()
-    for kind in ("mic", "hc50"):
+    for kind in kinds:
         seeds = tuple(int(value) for value in training.get(f"{kind}_ensemble_seeds", [training["seed"]]))
         if not seeds or len(seeds) != len(set(seeds)):
             raise ValueError(f"{kind}_ensemble_seeds must contain unique integer seeds.")
@@ -1836,9 +1740,319 @@ def _run_member_jobs(
                 process.wait()
 
 
+def _save_prott5_support(models, store, training_rows, training, previous_path, destination):
+    from .predictors.property_model import _feature_extractor
+    unique = sorted(set(training_rows.Sequence))
+    rng = np.random.default_rng(int(training.get("support_seed", 131)))
+    indices = rng.choice(len(unique), min(int(training.get("support_reference_count", 1024)), len(unique)), replace=False)
+    references = [unique[i] for i in indices]
+    reference_positions = {sequence: i for i, sequence in enumerate(references)}
+    support, thresholds = [], []
+    for model in models:
+        extractor = _feature_extractor(model, "mic_output_norm")
+        def features(seqs):
+            blocks = []
+            for start in range(0, len(seqs), 128):
+                batch = seqs[start:start + 128]
+                value = np.asarray(extractor([store.lookup(batch), np.asarray([len(s) for s in batch], np.int32)], training=False))
+                blocks.append(value / np.maximum(np.linalg.norm(value, axis=1, keepdims=True), 1e-12))
+            return np.concatenate(blocks)
+        reference = features(references); distances = []
+        for start in range(0, len(unique), 128):
+            batch = unique[start:start + 128]; value = features(batch)
+            d = np.maximum(2 - 2 * value @ reference.T, 0)
+            for i, seq in enumerate(batch):
+                if seq in reference_positions:
+                    d[i, reference_positions[seq]] = np.inf
+            nearest = np.partition(d, 4, axis=1)[:, :5]
+            distances.extend(np.sqrt(nearest).mean(axis=1))
+        support.append(reference)
+        thresholds.append(max(float(np.quantile(distances, float(training.get("support_distance_quantile", .95)))), 1e-6))
+    with np.load(previous_path, allow_pickle=False) as previous:
+        np.savez_compressed(destination, mic_reference_embeddings=np.stack(support),
+                            mic_distance_thresholds=np.asarray(thresholds, np.float32),
+                            hc50_reference_embeddings=previous["hc50_reference_embeddings"],
+                            hc50_distance_thresholds=previous["hc50_distance_thresholds"])
+    return {"fit_split": "unique train sequences only", "support_k": 5,
+            "reference_count": len(references), "distance_quantile": float(training.get("support_distance_quantile", .95))}
+
+
+def _train_prott5_lora(config, base_dir: Path, baseline: Path, output: Path):
+    """Adapt Q/V only, with frozen baseline heads and measured-label supervision."""
+    from .config_io import file_digest, read_json, write_json
+    from .predictors.prott5 import get_client, tensorflow_embeddings, prepare_embedding_store
+
+    configure_visible_gpus(tf)
+    baseline, output = baseline.resolve(), output.resolve()
+    if output.exists() and any(output.iterdir()):
+        raise ValueError("LoRA requires a fresh output directory")
+    output.mkdir(parents=True, exist_ok=True)
+    prior = read_json(baseline / "training_summary.json")
+    metadata = read_json(baseline / "mic_metadata.json")
+    if metadata.get("prott5", {}).get("lora"):
+        raise ValueError("Start the short LoRA trial from the frozen baseline")
+    data, training = config["data"], config["training"]
+    species = tuple(metadata["species_order"]); mapping = {name: i for i, name in enumerate(species)}
+    rows = load_mic_rows(resolve_path(base_dir, data["mic_csv"]), species, max_length=40)
+    splits = _prepare_mic_splits(rows, species=species,
+        benchmark_manifest=pd.read_csv(resolve_path(base_dir, data["split_manifest"])), split_config=config["split"]["mic"])
+    means, scales = splits["train"].attrs["normalization"]
+    if not np.array_equal(means, metadata["normalization"]["mean_by_species"]) or not np.array_equal(scales, metadata["normalization"]["std_by_species"]):
+        raise ValueError("LoRA labels/normalization differ from the frozen baseline")
+    splits = {role: _mic_ranking_rows(frame, species_to_index=mapping, means=means, scales=scales)
+              for role, frame in splits.items()}
+    settings = dict(metadata["prott5"])
+    signature = {"rank": 8, "alpha": 16., "learning_rate": 1e-5, "epochs": 3, "batch_size": 16,
+                 "seed": 91, "supervision": "measured MIC only; no external prediction labels",
+                 "head_weights_frozen": True, "baseline": str(baseline),
+                 "inputs": {path: file_digest(Path(path)) for path in prior["mic_models"]},
+                 "data_sha256": file_digest(resolve_path(base_dir, data["mic_csv"])),
+                 "split_sha256": file_digest(resolve_path(base_dir, data["split_manifest"])),
+                 "source_sha256": file_digest(Path(__file__)),
+                 "worker_sha256": file_digest(Path(__file__).parent / "predictors/prott5.py")}
+    write_json(output / "input_signature.json", signature)
+    set_global_determinism(signature["seed"], tf)
+    # The encoder is on physical GPU 0; small TensorFlow heads use GPU 1.
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")
+    client = get_client(settings, visible[0].strip())
+    info = client.request("train_lora", rank=8, alpha=16., learning_rate=1e-5)
+    write_json(output / "lora_parameters.json", info)
+    print(f"LoRA trainable parameters: {info['trainable_parameters']}; heads frozen", flush=True)
+    with tf.device("/GPU:1" if len(visible) > 1 else "/GPU:0"):
+        models = [keras.models.load_model(path, compile=False) for path in prior["mic_models"]]
+        for model in models:
+            model.trainable = False
+
+        @tf.function(autograph=False, reduce_retracing=True)
+        def train_step(p, lengths, strain, targets, weights, raw, mean, scale):
+            with tf.GradientTape(watch_accessed_variables=False) as tape:
+                tape.watch(p)
+                embeddings = tensorflow_embeddings(client, p, lengths)
+                losses = []
+                for model in models:
+                    total, *_ = _regression_with_consistency(model, [embeddings, lengths, strain], targets,
+                        huber_delta=float(training["huber_delta"]), ranking_weight=float(training["ranking_weight"]),
+                        ranking_minimum_difference=float(training["mic_ranking_minimum_log_difference"]),
+                        ranking_group_ids=strain, sample_weights=weights, consistency_weight=0., consistency_epsilon=.05,
+                        training=False, ranking_targets_raw=raw, ranking_means=mean, ranking_scales=scale,
+                        ranking_activity_max_raw=math.log10(float(training["mic_ranking_maximum_um"])),
+                        ranking_lengths=lengths, ranking_length_tolerance=int(training["mic_pair_length_tolerance"]),
+                        ranking_pair_mode="low_mic_length_matched")
+                    losses.append(total)
+                loss = tf.reduce_mean(tf.stack(losses))
+            grad = tape.gradient(loss, p)
+            tf.debugging.assert_all_finite(grad, "Non-finite LoRA input gradient")
+            return loss, tf.reduce_sum(tf.square(grad))
+
+        def measured_validation(frame):
+            predictions = []
+            for start in range(0, len(frame), 64):
+                batch = frame.iloc[start:start + 64]
+                inputs, *_ = _model_batch(batch, np.arange(len(batch)), max_length=40, species_to_index=mapping)
+                h = tensorflow_embeddings(client, inputs[0], inputs[1])
+                values = np.stack([np.asarray(model([h, inputs[1], inputs[2]], training=False)).reshape(-1) for model in models])
+                predictions.extend(values.mean(axis=0))
+            predicted = np.asarray(predictions)
+            residual = (predicted-frame.StandardizedTarget.to_numpy()).astype(np.float64)
+            weights = frame.SampleWeight.to_numpy()
+            delta = float(training["huber_delta"])
+            huber = np.where(np.abs(residual) <= delta, .5*residual**2, delta*(np.abs(residual)-.5*delta))
+            return float(np.average(huber, weights=weights))
+
+        initial = measured_validation(splits["validation"])
+        best_value, best_path = initial, output / "adapter_epoch_000.npz"
+        client.request("save_lora", path=str(best_path))
+        history = [{"epoch": 0, "val_huber_loss": initial, "train_loss": None}]
+        rng = np.random.default_rng(signature["seed"])
+        for epoch in range(1, 4):
+            losses = []
+            for indices in _batched_indices(len(splits["train"]), 16, rng=rng):
+                batch = splits["train"].iloc[indices]
+                inputs, targets, _, weights, raw, mean, scale = _model_batch(batch, np.arange(len(batch)), max_length=40, species_to_index=mapping)
+                loss, gradient_norm = train_step(inputs[0], inputs[1], inputs[2], targets, weights, raw, mean, scale)
+                if not math.isfinite(float(loss)) or not math.isfinite(float(gradient_norm)):
+                    raise RuntimeError("Non-finite LoRA training step")
+                client.request("lora_step")
+                losses.append(float(loss))
+            value = measured_validation(splits["validation"])
+            path = output / f"adapter_epoch_{epoch:03d}.npz"
+            client.request("save_lora", path=str(path))
+            history.append({"epoch": epoch, "val_huber_loss": value, "train_loss": float(np.mean(losses))})
+            if value < best_value:
+                best_value, best_path = value, path
+            write_json(output / "training_history.json", history)
+            print(f"LoRA epoch={epoch}/3 train_loss={np.mean(losses):.6f} val_huber={value:.6f}", flush=True)
+        write_json(output / "training_resources.json", client.request("stats"))
+    client.close()
+    settings["lora"] = {"rank": 8, "alpha": 16., "path": str(best_path), "sha256": file_digest(best_path)}
+    cache_settings = {**settings, "microbatch": 64}
+    store = prepare_embedding_store(output / "embeddings", sorted(set(rows.Sequence)), cache_settings)
+    metrics = {}
+    for role, frame in splits.items():
+        frame.attrs["prott5_embeddings"] = store
+        mean, std = _predict_standardized_ensemble(models, frame, max_length=40, batch_size=128, species_to_index=mapping)
+        prediction = mean * frame.RankingScale.to_numpy() + frame.RankingMean.to_numpy()
+        metrics[role] = {"overall": regression_metrics(frame.Log10MIC_uM.to_numpy(), prediction),
+            "by_species": {name: regression_metrics(frame.loc[frame.Species.eq(name), "Log10MIC_uM"].to_numpy(),
+                                    prediction[frame.Species.eq(name).to_numpy()]) for name in species},
+            "scale": "log10(MIC_uM); lower is stronger"}
+    support = _save_prott5_support(models, store, splits["train"], training, prior["support_artifact"], output / "property_support.npz")
+    metadata.update(prott5=settings, metrics=metrics, support_region=support)
+    metadata["training"]["lora"] = {**signature, "best_epoch": int(best_path.stem.rsplit("_", 1)[1]),
+                                      "best_validation_huber": best_value, "trainable_parameters": info["trainable_parameters"]}
+    write_json(output / "mic_metadata.json", metadata)
+    summary = {**prior, "mic_metadata": str(output / "mic_metadata.json"),
+               "support_artifact": str(output / "property_support.npz"), "prott5": settings}
+    write_json(output / "training_summary.json", summary)
+    generation = read_json(baseline / "generation_config.json")
+    generation["predictor"].update(mic_metadata_path=summary["mic_metadata"], support_path=summary["support_artifact"])
+    write_json(output / "generation_config.json", generation)
+    print(json.dumps({"status": "complete", "best_epoch": metadata["training"]["lora"]["best_epoch"],
+                      "test": metrics["test"]}), flush=True)
+
+
+def _train_prott5_mic(config, base_dir: Path, source_experiment: Path, output: Path, *, finalize=False):
+    """Frozen ProtT5 baseline; measured MIC labels, original splits and head ensemble."""
+    from .config_io import file_digest, read_json, write_json
+    from .predictors.prott5 import prepare_embedding_store, build_mic_head
+
+    configure_visible_gpus(tf)
+    output, source_experiment = output.resolve(), source_experiment.resolve()
+    if (output / "training_summary.json").exists():
+        raise ValueError("ProtT5 baseline is already complete; use a new output directory")
+    output.mkdir(parents=True, exist_ok=True)
+    data, training = config["data"], config["training"]
+    species = tuple(data.get("species", DEFAULT_SPECIES))
+    mapping = {name: i for i, name in enumerate(species)}
+    rows = load_mic_rows(resolve_path(base_dir, data["mic_csv"]), species, max_length=40)
+    manifest = pd.read_csv(resolve_path(base_dir, data["split_manifest"]))
+    splits = _prepare_mic_splits(rows, species=species, benchmark_manifest=manifest,
+                                 split_config=config["split"]["mic"])
+    means, scales = splits["train"].attrs["normalization"]
+    splits = {role: _mic_ranking_rows(frame, species_to_index=mapping, means=means, scales=scales)
+              for role, frame in splits.items()}
+    old = read_json(source_experiment / "training/properties/training_summary.json")
+    metadata = read_json(source_experiment / "training/properties/mic_metadata.json")
+    python = Path(os.environ.get("CONDA_EXE", "/data/zzt/app/miniconda3/bin/conda")).resolve().parent.parent / "envs/mic_hc50/bin/python"
+    settings = {"model_path": str(resolve_path(base_dir, "external/esampmic/prot_t5_xl_half_uniref50_enc")),
+                "python_executable": str(python), "dtype": "float16", "microbatch": 64}
+    signature = {"config": config, "source": str(source_experiment),
+                 "data": file_digest(resolve_path(base_dir, data["mic_csv"])),
+                 "split": file_digest(resolve_path(base_dir, data["split_manifest"])),
+                 "source_hc50": {path: file_digest(Path(path)) for path in old["hc50_models"]},
+                 "implementation": file_digest(Path(__file__)),
+                 "prott5_implementation": file_digest(Path(__file__).parent / "predictors/prott5.py")}
+    signature_path = output / "input_signature.json"
+    if finalize:
+        original = read_json(signature_path)
+        retained = {k: v for k, v in signature.items() if not k.endswith("implementation")}
+        prior = {k: v for k, v in original.items() if not k.endswith("implementation")}
+        if retained != prior or any(not (output / f"mic_member_seed_{seed}.json").is_file()
+                                    for seed in training["mic_ensemble_seeds"]):
+            raise ValueError("Finalization requires unchanged data/config/source and all saved heads")
+        write_json(output / "finalization_signature.json", signature)
+    else:
+        if signature_path.exists() and read_json(signature_path) != signature:
+            raise ValueError("ProtT5 baseline inputs changed; use a new output directory")
+        write_json(signature_path, signature)
+    sequences = sorted(set(rows.Sequence))
+    print(f"Preparing frozen ProtT5 features for {len(sequences)} unique sequences on two GPUs", flush=True)
+    store = prepare_embedding_store(output / "embeddings", sequences, settings)
+    for frame in splits.values():
+        frame.attrs["prott5_embeddings"] = store
+    arguments = _training_arguments(training)
+    # Cached frozen features have no amino-acid probability axis. Retain the
+    # measured-label regression/ranking loss; do not perturb protein features
+    # using an unrelated amino-acid consistency operation.
+    arguments.update(soft_input_consistency_weight=0., verbose=0)
+    models, members, model_paths = [], [], []
+    for seed in training["mic_ensemble_seeds"]:
+        model_path = output / f"mic_model_seed_{seed}.keras"
+        history_path = output / f"mic_training_log_seed_{seed}.csv"
+        member_path = output / f"mic_member_seed_{seed}.json"
+        if model_path.exists() and history_path.exists() and member_path.exists():
+            member = read_json(member_path)
+            if member["model_sha256"] != file_digest(model_path):
+                raise ValueError("Saved ProtT5 head changed")
+            model = keras.models.load_model(model_path, compile=False)
+        else:
+            if model_path.exists() or history_path.exists():
+                raise ValueError("Incomplete ProtT5 head checkpoint; use a new output directory")
+            set_global_determinism(int(seed), tf)
+            model = build_mic_head(len(species), dense_units=int(config["model"]["mic"]["dense_units"]),
+                                   dropout=float(config["model"]["mic"]["dropout"]))
+            sampled = _bootstrap_similarity_groups(splits["train"], seed=int(seed), required_column="Species")
+            sampled.attrs["prott5_embeddings"] = store
+            print(f"Training frozen-ProtT5 MIC head seed={seed}", flush=True)
+            history = train_regressor(model, sampled, splits["validation"], max_length=40,
+                                       species_to_index=mapping, mic_normalization=(means, scales), seed=int(seed),
+                                       **{k: v for k, v in arguments.items() if k != "seed"})
+            if not all(math.isfinite(float(v)) for row in history for v in row.values()):
+                raise RuntimeError("Non-finite ProtT5 training metrics")
+            model.save(model_path)
+            _write_history(history_path, history)
+            member = {"seed": int(seed), "model_file": model_path.name, "epochs_completed": len(history),
+                      "best_validation_loss": min(row["val_loss"] for row in history),
+                      "model_sha256": file_digest(model_path)}
+            write_json(member_path, member)
+        print(f"Completed head seed={seed}: epochs={member['epochs_completed']} val_loss={member['best_validation_loss']:.6f}", flush=True)
+        models.append(model); members.append(member); model_paths.append(str(model_path))
+    metrics = {}
+    for role, frame in splits.items():
+        mean, std = _predict_standardized_ensemble(models, frame, max_length=40,
+                                                    batch_size=128, species_to_index=mapping)
+        prediction = mean * frame.RankingScale.to_numpy() + frame.RankingMean.to_numpy()
+        metrics[role] = {"overall": regression_metrics(frame.Log10MIC_uM.to_numpy(), prediction),
+            "by_species": {name: regression_metrics(frame.loc[frame.Species.eq(name), "Log10MIC_uM"].to_numpy(),
+                                    prediction[frame.Species.eq(name).to_numpy()]) for name in species},
+            "scale": "log10(MIC_uM); lower is stronger"}
+    support = _save_prott5_support(models, store, splits["train"], training, old["support_artifact"], output / "property_support.npz")
+    metadata.update(model_type="prott5_species_conditioned_head_ensemble", pretrained_encoder="ProtT5",
+                    mic_initialization_mode="frozen_pretrained_prott5_random_heads", metrics=metrics)
+    metadata["normalization"] = {"fit_split": "train only", "mean_by_species": means.tolist(),
+                                  "std_by_species": scales.tolist()}
+    metadata.pop("physicochemical_features", None)
+    metadata["prott5"] = {**settings, "microbatch": 8,
+                           "checkpoint_sha256": read_json(output / "embeddings/manifest.json")["checkpoint_sha256"]}
+    metadata["training"] = {**metadata["training"], "members": members,
+                             "soft_input_consistency_weight": 0., "encoder_trainable": False,
+                             "loss": "Huber + existing low-MIC ranking; frozen cached ProtT5 features"}
+    metadata["support_region"] = support
+    write_json(output / "mic_metadata.json", metadata)
+    summary = {**old, "mic_models": model_paths, "mic_metadata": str(output / "mic_metadata.json"),
+               "support_artifact": str(output / "property_support.npz"), "mic_initialization_mode": metadata["mic_initialization_mode"],
+               "prott5": metadata["prott5"], "source_experiment": str(source_experiment)}
+    write_json(output / "training_summary.json", summary)
+    generation = read_json(source_experiment / "intermediate/reproducibility/input_configs/iterative_generation.json")
+    generation["project_root"] = str(base_dir)
+    generation["vae"].update(encoder_path=str(source_experiment / "training/vae/encoder.keras"),
+                              decoder_path=str(source_experiment / "training/vae/decoder.keras"))
+    generation["predictor"]["objective_calibration"].update(
+        mic_manifest_path=str(source_experiment / "training/properties/mic_split_manifest.csv"),
+        hc50_manifest_path=str(source_experiment / "training/properties/hc50_split_manifest.csv"))
+    generation["predictor"].update(mic_model_paths=model_paths, mic_metadata_path=summary["mic_metadata"],
+                                   hc50_model_paths=old["hc50_models"], hc50_metadata_path=old["hc50_metadata"],
+                                   support_path=summary["support_artifact"])
+    write_json(output / "generation_config.json", generation)
+    print(json.dumps({"status": "complete", "test": metrics["test"], "output": str(output)}), flush=True)
+
+
 def main() -> None:
     args = parse_args()
     config, base_dir = load_config(args.config)
+    if (getattr(args, "prott5_mic", False) or getattr(args, "prott5_lora_from", None)) and config["data"].get("mode", "measured") != "measured":
+        raise ValueError("Only measured-label property training is supported.")
+    if getattr(args, "prott5_lora_from", None) is not None:
+        if args.output_dir is None or args.prott5_mic or args.member is not None:
+            raise ValueError("--prott5-lora-from requires --output-dir without --prott5-mic or --member")
+        _train_prott5_lora(config, base_dir, args.prott5_lora_from, args.output_dir)
+        return
+    if getattr(args, "prott5_mic", False):
+        if args.source_experiment is None or args.output_dir is None or args.member is not None:
+            raise ValueError("--prott5-mic requires --source-experiment and --output-dir, without --member.")
+        _train_prott5_mic(config, base_dir, args.source_experiment, args.output_dir,
+                          finalize=getattr(args, "prott5_finalize", False))
+        return
     if args.member is not None:
         if args.member_seed is None:
             raise ValueError("--member requires --member-seed.")
@@ -1846,7 +2060,6 @@ def main() -> None:
         return
     if config["data"].get("mode", "measured") != "measured":
         raise ValueError("Only measured-label property training is supported.")
-    _run_member_jobs(args.config, config, base_dir)
     configure_visible_gpus(tf)
     data_config = config["data"]
     split_config = config["split"]
@@ -1886,89 +2099,22 @@ def main() -> None:
             f"{sorted(unknown_objective_species)}"
         )
     max_length = int(model_config["max_length"])
-    pretrained_encoder_value = model_config.get("pretrained_encoder_path")
-    pretrained_encoder_path = None
-    pretrained_encoder_record = None
-    if pretrained_encoder_value is not None:
-        if not isinstance(pretrained_encoder_value, str) or not (
-            pretrained_encoder_value.strip()
-        ):
-            raise ValueError(
-                "model.pretrained_encoder_path must name the pretrained "
-                "property_encoder.keras artifact."
-            )
-        pretrained_encoder_path = resolve_path(
-            base_dir,
-            pretrained_encoder_value,
-        )
-        if not pretrained_encoder_path.is_file():
-            raise FileNotFoundError(
-                f"Pretrained property encoder was not found: "
-                f"{pretrained_encoder_path}. Run property-encoder pretraining first."
-            )
-        pretrained_encoder_metadata_path = (
-            pretrained_encoder_path.parent / "property_encoder_metadata.json"
-        )
-        pretrained_encoder_record = {
-            "model_file": str(pretrained_encoder_path),
-            "model_sha256": _sha256_file(pretrained_encoder_path),
-            "metadata_file": (
-                str(pretrained_encoder_metadata_path)
-                if pretrained_encoder_metadata_path.is_file()
-                else None
-            ),
-            "metadata_sha256": (
-                _sha256_file(pretrained_encoder_metadata_path)
-                if pretrained_encoder_metadata_path.is_file()
-                else None
-            ),
-            "ensemble_initialization": (
-                "fresh model load for every MIC and HC50 ensemble member"
-            ),
-            "supervised_training": "encoder and property-specific head are fine-tuned",
-        }
-    mic_initial_model_values = model_config.get("mic_initial_model_paths", {})
-    if not isinstance(mic_initial_model_values, Mapping):
-        raise ValueError("model.mic_initial_model_paths must be an object.")
-    mic_seeds = tuple(
-        int(value)
-        for value in training_config.get("mic_ensemble_seeds", [seed])
-    )
-    expected_initialization_keys = {str(value) for value in mic_seeds}
-    if set(mic_initial_model_values) != expected_initialization_keys and not (
-        model_config.get("mic_pretraining") is None and not mic_initial_model_values
-    ):
-        raise ValueError(
-            "model.mic_initial_model_paths must be empty for random initialization "
-            "or contain exactly the configured MIC ensemble seeds: "
-            f"{sorted(expected_initialization_keys)}."
-        )
-    mic_initialization_record = {}
-    if mic_initial_model_values:
-        for member_seed in mic_seeds:
-            initialization_value = mic_initial_model_values[str(member_seed)]
-            if not isinstance(initialization_value, str) or not initialization_value.strip():
-                raise ValueError(
-                    f"MIC initialization path for seed {member_seed} must be a string."
-                )
-            initialization_path = resolve_path(base_dir, initialization_value)
-            if not initialization_path.is_file():
-                raise FileNotFoundError(
-                    f"QMAP MIC initialization model was not found: {initialization_path}"
-                )
-            mic_initialization_record[str(member_seed)] = {
-                "model_file": str(initialization_path),
-                "model_sha256": _sha256_file(initialization_path),
-            }
-    if model_config.get("mic_pretraining") is not None:
-        mic_initialization_mode = "qmap_pretrained"
-    elif mic_initialization_record:
-        mic_initialization_mode = "existing_model"
-    else:
-        mic_initialization_mode = "random"
+    if model_config.get("pretrained_encoder_path"):
+        raise ValueError("Custom masked-encoder pretraining is retired; use ProtT5 MIC training.")
+    if max_length != 40 or auxiliary_species or set(species) != set(DEFAULT_SPECIES):
+        raise ValueError("Current ProtT5 MIC training requires max_length=40 and the three target species only.")
+    if model_config.get("mic_initial_model_paths") or model_config.get("mic_pretraining") is not None:
+        raise ValueError("Current MIC training uses pretrained ProtT5; legacy MIC initialization is unsupported.")
+    mic_seeds = tuple(int(value) for value in training_config["mic_ensemble_seeds"])
+    if not mic_seeds or len(set(mic_seeds)) != len(mic_seeds):
+        raise ValueError("mic_ensemble_seeds must contain unique integer seeds.")
     output_dir = resolve_path(base_dir, training_config["output_dir"])
-    output_dir.mkdir(parents=True, exist_ok=True)
-
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise FileExistsError("Predictor training requires a fresh output directory; use --predictor-run to reuse weights.")
+    source_experiment = output_dir.parent.parent
+    snapshot = source_experiment / "intermediate/reproducibility/input_configs/iterative_generation.json"
+    if not snapshot.is_file():
+        raise FileNotFoundError("Prepare experiment configs with run.sh or run_stage.sh before training predictors.")
     benchmark_manifest_path = resolve_path(base_dir, data_config["split_manifest"])
     if not benchmark_manifest_path.is_file():
         raise FileNotFoundError(
@@ -1981,88 +2127,11 @@ def main() -> None:
         species,
         max_length=max_length,
     )
-    auxiliary_mic_rows = (
-        load_mic_rows(
-            resolve_path(base_dir, data_config["mic_csv"]),
-            auxiliary_species,
-            max_length=max_length,
-        )
-        if auxiliary_species
-        else None
-    )
-    mic_excluded_over_max_length = int(
-        mic_rows.attrs.get("excluded_over_max_length", 0)
-    )
-    mic_splits = _prepare_mic_splits(
-        mic_rows,
-        species=species,
-        benchmark_manifest=benchmark_manifest,
-        split_config=split_config["mic"],
-        auxiliary_rows=auxiliary_mic_rows,
-        auxiliary_species=auxiliary_species,
-        auxiliary_total_weight=float(data_config.get("auxiliary_total_weight", 0.0)),
-    )
+    mic_excluded_over_max_length = int(mic_rows.attrs.get("excluded_over_max_length", 0))
+    mic_splits = _prepare_mic_splits(mic_rows, species=species, benchmark_manifest=benchmark_manifest,
+                                    split_config=split_config["mic"])
     mic_means, mic_scales = mic_splits["train"].attrs["normalization"]
-    mic_descriptor_statistics = _mic_physicochemical_statistics(
-        mic_splits["train"], max_length=max_length,
-    )
-    mic_species_weights = mic_splits["train"].attrs["species_weights"]
-    species_to_index = {name: index for index, name in enumerate(model_species)}
-    if not mic_seeds or len(mic_seeds) != len(set(mic_seeds)):
-        raise ValueError("mic_ensemble_seeds must contain unique integer seeds.")
-    mic_models: list[keras.Model] = []
-    mic_histories: list[list[dict[str, float | int]]] = []
-    mic_model_paths: list[Path] = []
-    mic_bootstrap: list[dict[str, object]] = []
-    for member_index, member_seed in enumerate(mic_seeds, start=1):
-        print(
-            f"Loading trained MIC ensemble member {member_index}/{len(mic_seeds)} "
-            f"with seed {member_seed}"
-        )
-        model_path = output_dir / f"mic_model_seed_{member_seed}.keras"
-        mic_model = keras.models.load_model(model_path, compile=False)
-        member_train_rows = (
-            _bootstrap_similarity_groups(
-                mic_splits["train"],
-                seed=member_seed,
-                required_column="Species",
-            )
-            if bootstrap_groups
-            else mic_splits["train"]
-        )
-        history = pd.read_csv(output_dir / f"mic_training_log_seed_{member_seed}.csv").to_dict("records")
-        mic_models.append(mic_model)
-        mic_histories.append(history)
-        mic_model_paths.append(model_path)
-        mic_bootstrap.append(
-            dict(
-                member_train_rows.attrs.get(
-                    "bootstrap",
-                    {
-                        "seed": member_seed,
-                        "method": "disabled",
-                        "rows": int(len(member_train_rows)),
-                    },
-                )
-            )
-        )
-    mic_evaluation_splits = {
-        name: frame for name, frame in mic_splits.items()
-    }
-    mic_metrics = {
-        name: _mic_metrics(
-            mic_models,
-            frame,
-            species=species,
-            model_species=model_species,
-            means=mic_means,
-            scales=mic_scales,
-            max_length=max_length,
-            batch_size=int(training_config["batch_size"]),
-            include_stratified=name == "test",
-        )
-        for name, frame in mic_evaluation_splits.items()
-    }
+    output_dir.mkdir(parents=True, exist_ok=True)
     mic_manifest = _concat_without_attrs(tuple(mic_splits.values()))
     mic_manifest.to_csv(output_dir / "mic_split_manifest.csv", index=False)
     mic_rows.to_csv(output_dir / "normalized_mic.csv", index=False)
@@ -2071,136 +2140,32 @@ def main() -> None:
     )
     mic_benchmark = dict(mic_splits["train"].attrs.get("benchmark", {}))
     mic_metadata = {
-        "data_mode": "measured",
-        "target_kind": "measured_label",
-        "physicochemical_features": mic_descriptor_statistics,
-        "model_type": (
-            "species_conditioned_differentiable_transformer_ensemble"
-        ),
-        "pretrained_encoder": pretrained_encoder_record,
-        "target_provenance": (
-            "measured MIC labels"
-        ),
-        "qmap_initialization": {
-            "enabled": bool(mic_initialization_record),
-            "members": mic_initialization_record,
-            "transfer": "trainable variables only" if mic_initialization_record else "none",
-            "normalization": (
-                "refit on esAMPMIC train split"
-            ),
-            "fine_tuning": (
-                "esAMPMIC train with validation early stopping"
-                if mic_initialization_record
-                else "not applicable; trained on esAMPMIC from random weights"
-            ),
-        },
-        "mic_initialization_mode": mic_initialization_mode,
-        "target": "log10(MIC_uM)",
-        "target_conversion": "log10 of explicit MIC in micromolar",
-        "target_direction": "lower is stronger",
-        "species_order": list(model_species),
-        "objective_species": list(objective_species),
-        "max_length": max_length,
-        "normalization": {
-            "fit_split": "train only",
-            "mean_by_species": [float(value) for value in mic_means],
-            "std_by_species": [float(value) for value in mic_scales],
-        },
-        "broad_spectrum_aggregation": {
-            "mean_weight": mean_weight,
-            "weakest_weight": weakest_weight,
-            "formula": (
-                "mean_weight * mean(log10 MIC_uM) + "
-                "weakest_weight * max(log10 MIC_uM)"
-            ),
-        },
-        "data": {
-            "source_csv": str(resolve_path(base_dir, data_config["mic_csv"])),
-            "rows": int(len(mic_rows)) + (
-                0 if auxiliary_mic_rows is None else int(len(auxiliary_mic_rows))
-            ),
-            "excluded_over_max_length": mic_excluded_over_max_length,
-            "rows_by_species": {
-                name: int(
-                    np.count_nonzero(mic_rows["Species"] == name)
-                    + (
-                        0
-                        if auxiliary_mic_rows is None
-                        else np.count_nonzero(auxiliary_mic_rows["Species"] == name)
-                    )
-                )
-                for name in model_species
-            },
-            "mic_um_range": [
-                float(mic_rows["MIC_uM"].min()),
-                float(mic_rows["MIC_uM"].max()),
-            ],
-        },
-        "split": {
-            "method": (
-                "QMAP fixed test split with >=0.60 global-identity exclusion; "
-                "development train/validation use connected k-mer groups"
-            ),
-            "manifest": str(benchmark_manifest_path),
-            **_similarity_config(split_config["mic"]),
-            **mic_grouping,
-            **mic_benchmark,
-            "rows": {
-                name: int(len(frame)) for name, frame in mic_splits.items()
-            },
-        },
-        "training": {
-            "epochs_requested": int(training_config["epochs"]),
-            "ensemble_size": len(mic_models),
-            "member_seeds": list(mic_seeds),
-            "members": [
-                {
-                    "seed": member_seed,
-                    "model_file": model_path.name,
-                    "epochs_completed": len(history),
-                    "best_validation_loss": float(
-                        min(row["val_loss"] for row in history)
-                    ),
-                    "bootstrap": bootstrap,
-                }
-                for member_seed, model_path, history, bootstrap in zip(
-                    mic_seeds,
-                    mic_model_paths,
-                    mic_histories,
-                    mic_bootstrap,
-                )
-            ],
-            "loss": (
-                "Huber + same-species pairwise ranking + "
-                "soft-input consistency"
-            ),
-            "species_balance": {
-                "method": (
-                    "equal-count species batches with unit sample weights"
-                    if training_config.get("balanced_mic_batches", False)
-                    else "inverse training-row count, normalized to mean one"
-                ),
-                "sample_weight_by_species": {
-                    name: (
-                        1.0
-                        if training_config.get("balanced_mic_batches", False)
-                        else float(mic_species_weights[name])
-                    )
-                    for name in model_species
-                },
-            },
-            "auxiliary_training": dict(
-                mic_splits["train"].attrs.get("auxiliary_training", {})
-            ),
-            "ranking_weight": float(training_config["ranking_weight"]),
-            "soft_input_consistency_weight": float(
-                training_config.get("soft_input_consistency_weight", 0.05)
-            ),
-            "soft_input_consistency_epsilon": float(
-                training_config.get("soft_input_consistency_epsilon", 0.05)
-            ),
-        },
-        "metrics": mic_metrics,
+        "data_mode": "measured", "target_kind": "measured_label",
+        "target_provenance": "measured MIC labels; no external prediction labels",
+        "model_type": "prott5_species_conditioned_head_ensemble", "pretrained_encoder": "ProtT5",
+        "mic_initialization_mode": "frozen_pretrained_prott5_random_heads",
+        "target": "log10(MIC_uM)", "target_conversion": "log10 of explicit MIC in micromolar",
+        "target_direction": "lower is stronger", "species_order": list(species),
+        "objective_species": list(objective_species), "max_length": max_length,
+        "normalization": {"fit_split": "train only", "mean_by_species": mic_means.tolist(),
+                          "std_by_species": mic_scales.tolist()},
+        "broad_spectrum_aggregation": {"mean_weight": mean_weight, "weakest_weight": weakest_weight,
+            "formula": "mean_weight * mean(log10 MIC_uM) + weakest_weight * max(log10 MIC_uM)"},
+        "data": {"source_csv": str(resolve_path(base_dir, data_config["mic_csv"])),
+                 "rows": len(mic_rows), "excluded_over_max_length": mic_excluded_over_max_length,
+                 "rows_by_species": {name: int(mic_rows.Species.eq(name).sum()) for name in species},
+                 "mic_um_range": [float(mic_rows.MIC_uM.min()), float(mic_rows.MIC_uM.max())]},
+        "split": {"method": "esAMPMIC official species splits with grouped training/validation isolation",
+                  "manifest": str(benchmark_manifest_path), **_similarity_config(split_config["mic"]),
+                  **mic_grouping, **mic_benchmark,
+                  "rows": {name: len(frame) for name, frame in mic_splits.items()}},
+        "training": {"epochs_requested": int(training_config["epochs"]), "ensemble_size": len(mic_seeds),
+                     "member_seeds": list(mic_seeds), "members": [],
+                     "ranking_weight": float(training_config["ranking_weight"]),
+                     "ranking_pairs": {"mode": training_config.get("mic_ranking_pair_mode", "all"),
+                         "maximum_mic_um": training_config.get("mic_ranking_maximum_um", 20.),
+                         "minimum_log_difference": training_config.get("mic_ranking_minimum_log_difference", .15),
+                         "length_tolerance": training_config.get("mic_pair_length_tolerance", 3)}},
     }
 
     hc50_rows = load_hc50_rows(
@@ -2221,6 +2186,7 @@ def main() -> None:
     )
     if not hc50_seeds or len(hc50_seeds) != len(set(hc50_seeds)):
         raise ValueError("hc50_ensemble_seeds must contain unique integer seeds.")
+    _run_member_jobs(args.config, config, base_dir, kinds=("hc50",))
     hc50_models: list[keras.Model] = []
     hc50_histories: list[list[dict[str, float | int]]] = []
     hc50_model_paths: list[Path] = []
@@ -2290,7 +2256,7 @@ def main() -> None:
         "model_type": (
             "differentiable_transformer_physicochemical_ensemble"
         ),
-        "pretrained_encoder": pretrained_encoder_record,
+        "pretrained_encoder": None,
         "target": "log10(HC50_uM)",
         "target_direction": "higher is safer",
         "max_length": max_length,
@@ -2344,6 +2310,7 @@ def main() -> None:
                 {
                     "seed": member_seed,
                     "model_file": model_path.name,
+                    "model_sha256": file_digest(model_path),
                     "epochs_completed": len(history),
                     "best_validation_loss": float(
                         min(row["val_loss"] for row in history)
@@ -2372,7 +2339,7 @@ def main() -> None:
     support_path = output_dir / "property_support.npz"
     support_metadata = _build_support_artifact(
         support_path,
-        mic_models=mic_models,
+        mic_models=(),  # HC50 support is ready before ProtT5 heads are trained.
         hc50_models=hc50_models,
         mic_train=mic_splits["train"],
         mic_calibration=mic_splits["validation"],
@@ -2397,20 +2364,46 @@ def main() -> None:
             "broad-spectrum log10 MIC; minimize",
             "log10 HC50; maximize",
         ],
-        "mic_models": [str(path) for path in mic_model_paths],
+        "status": "hc50_ready",
+        "source_experiment": str(source_experiment),
+        "mic_models": [],
         "mic_metadata": str(output_dir / "mic_metadata.json"),
         "hc50_models": [str(path) for path in hc50_model_paths],
         "hc50_metadata": str(output_dir / "hc50_metadata.json"),
         "support_artifact": str(support_path),
-        "pretrained_property_encoder": pretrained_encoder_record,
-        "qmap_mic_initialization": mic_initialization_record,
-        "mic_initialization_mode": mic_initialization_mode,
+        "mic_initialization_mode": "frozen_pretrained_prott5_random_heads",
         "cnn_audit_enabled": False,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
     }
     _write_json(output_dir / "training_summary.json", summary)
-    print(f"Saved {len(mic_model_paths)} MIC predictors to {output_dir}")
-    print(f"Saved {len(hc50_model_paths)} HC50 predictors to {output_dir}")
+    print(f"Saved {len(hc50_model_paths)} HC50 predictors to {output_dir}", flush=True)
+    baseline = output_dir / "prott5_baseline"
+    adapted = output_dir / "prott5_lora"
+    _train_prott5_mic(config, base_dir, source_experiment, baseline)
+    _train_prott5_lora(config, base_dir, baseline, adapted)
+    # Publish a single reusable predictor directory only after both stages finish.
+    final = read_json(adapted / "training_summary.json")
+    write_json(output_dir / "mic_metadata.json", read_json(adapted / "mic_metadata.json"))
+    import shutil
+    shutil.copy2(adapted / "property_support.npz", support_path)
+    final.update(status="complete", source_experiment=str(source_experiment),
+                 mic_metadata=str(output_dir / "mic_metadata.json"), support_artifact=str(support_path),
+                 predictor_architecture="ProtT5+LoRA MIC and Transformer HC50",
+                 predictor_training_config=str(Path(args.config).resolve()))
+    final.pop("reused_from", None)
+    write_json(output_dir / "training_summary.json", final)
+    generation = read_json(adapted / "generation_config.json")
+    generation["predictor"].update(mic_model_paths=final["mic_models"],
+        hc50_model_paths=final["hc50_models"], mic_metadata_path=final["mic_metadata"],
+        hc50_metadata_path=final["hc50_metadata"], support_path=final["support_artifact"],
+        prott5_dtype="float32", prott5_microbatch=32, prott5_matmul_precision="highest")
+    write_json(snapshot, generation)
+    write_json(output_dir / "generation_config.json", generation)
+    write_json(output_dir / "property_support_metadata.json", {
+        "mic": read_json(output_dir / "mic_metadata.json")["support_region"],
+        "hc50": hc50_metadata["support_region"],
+    })
+    print(f"Completed current predictors; reuse with --predictor-run {output_dir}", flush=True)
 
 
 if __name__ == "__main__":

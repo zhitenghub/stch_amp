@@ -8,7 +8,7 @@ OUTPUTS_DIR="${REPOSITORY_DIR}/outputs"
 VAE_CONFIG="${SCRIPT_DIR}/configs/pretrain_vae.json"
 PROPERTY_DATA_CONFIG="${SCRIPT_DIR}/configs/property_data.json"
 PROPERTY_CONFIG="${SCRIPT_DIR}/configs/property_model.json"
-GENERATION_CONFIG="${SCRIPT_DIR}/configs/iterative_generation_species_feedback_pilot.json"
+GENERATION_CONFIG="${SCRIPT_DIR}/configs/iterative_generation.json"
 ACTIVITY_CONFIG="${SCRIPT_DIR}/configs/measured_activity.json"
 RAW_UNIREF="${PROJECT_DIR}/data/pretraining/uniref-cropped.csv"
 QMAP_DIR="${PROJECT_DIR}/data/property_predictor/qmap"
@@ -25,13 +25,16 @@ RUN_TESTS=0
 DRY_RUN=0
 EXPERIMENT_NAME=""
 GENERATION_CONFIG_OVERRIDE=""
+PREDICTOR_RUN=""
+MASTER_SEED=""
+FINAL_SEED=194297
 
 usage() {
   printf '%s\n' \
-    "Usage: $0 [--experiment NAME] [--generation-config PATH] [--with-tests] [--dry-run]" \
+    "Usage: $0 [--experiment NAME] [--predictor-run PATH] [--seed INTEGER] [--generation-config PATH] [--with-tests] [--dry-run]" \
     "" \
-    "Prepares short-peptide, esAMPMIC, and HemoPI2 property data; trains the VAE and" \
-    "MIC/HC50 models, then" \
+    "Retrains the initial VAE from UniRef and trains ProtT5-LoRA MIC and HC50" \
+    "predictors. With --predictor-run, reuses predictors instead. Then" \
     "runs iterative Tchebycheff-guided generation, measured-activity fine-tuning," \
     "and frozen 10000-output external evaluation. Without --experiment, the" \
     "next experiment_NN is selected."
@@ -69,12 +72,28 @@ while (($#)); do
     --dry-run)
       DRY_RUN=1
       ;;
+    --seed)
+      if (($# < 2)) || [[ -z "$2" ]]; then
+        printf '%s\n' '--seed requires a nonnegative integer master seed.' >&2
+        exit 2
+      fi
+      MASTER_SEED="$2"
+      shift
+      ;;
     --generation-config)
       if (($# < 2)); then
         printf '%s\n' '--generation-config requires a JSON config path.' >&2
         exit 2
       fi
       GENERATION_CONFIG_OVERRIDE="$2"
+      shift
+      ;;
+    --predictor-run)
+      if (($# < 2)); then
+        printf '%s\n' '--predictor-run requires a completed ProtT5 predictor directory.' >&2
+        exit 2
+      fi
+      PREDICTOR_RUN="$2"
       shift
       ;;
     -h|--help)
@@ -89,6 +108,10 @@ while (($#)); do
   esac
   shift
 done
+
+if [[ -n "${PREDICTOR_RUN}" ]] && [[ "${PREDICTOR_RUN}" != /* ]]; then
+  PREDICTOR_RUN="${PROJECT_DIR}/${PREDICTOR_RUN}"
+fi
 
 if [[ -n "${GENERATION_CONFIG_OVERRIDE}" ]]; then
   if [[ "${GENERATION_CONFIG_OVERRIDE}" = /* ]]; then
@@ -108,12 +131,47 @@ fi
 
 OUTPUT_ROOT="${OUTPUTS_DIR}/${EXPERIMENT_NAME}"
 export AMP_OUTPUT_ROOT="${OUTPUT_ROOT}"
+cd "${REPOSITORY_DIR}"
+
+if [[ -n "${MASTER_SEED}" ]]; then
+  seed_values="$(python - "${MASTER_SEED}" <<'PY_SEED'
+import sys
+from stch_amp.config_io import derive_generator_seeds
+try:
+    master = int(sys.argv[1])
+    seeds = derive_generator_seeds(master)
+except ValueError as error:
+    raise SystemExit(f"Invalid --seed: {error}")
+print(master, seeds["final_sampling"])
+PY_SEED
+)"
+  read -r MASTER_SEED FINAL_SEED <<< "${seed_values}"
+  export PYTHONHASHSEED="${MASTER_SEED}"
+fi
+
+python - "${PREDICTOR_RUN}" "${OUTPUT_ROOT}" "${GENERATION_CONFIG}" "${MASTER_SEED}" "${VAE_CONFIG}" "${ACTIVITY_CONFIG}" "${PROPERTY_CONFIG}" <<'PY_PREFLIGHT'
+import sys
+from stch_amp.config_io import prepare_predictor_run
+result = prepare_predictor_run(sys.argv[1] or None, *sys.argv[2:4],
+    master_seed=int(sys.argv[4]) if sys.argv[4] else None,
+    vae_config=sys.argv[5], activity_config=sys.argv[6], property_config=sys.argv[7])
+if result["predictors_reused"]:
+    print("Reusing completed ProtT5-LoRA MIC and HC50 predictors:", result["predictor_run"])
+else:
+    print("Train new internal predictors: frozen ProtT5 MIC heads, MIC LoRA, and Transformer HC50.")
+print("Initial VAE: train from UniRef; no source VAE weights reused.")
+if result["stage_seeds"] is not None:
+    print("Generator master seed:", result["master_seed"])
+    print("Derived generator seeds:", result["stage_seeds"])
+if result["relocated_paths"]:
+    print("Resolved archived predictor paths:", result["relocated_paths"])
+PY_PREFLIGHT
 
 export PYTHONHASHSEED="${PYTHONHASHSEED:-20260716}"
 export TF_DETERMINISTIC_OPS="${TF_DETERMINISTIC_OPS:-1}"
 export TF_CUDNN_DETERMINISTIC="${TF_CUDNN_DETERMINISTIC:-1}"
 export CUBLAS_WORKSPACE_CONFIG="${CUBLAS_WORKSPACE_CONFIG:-:4096:8}"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
 
 run_command() {
   printf 'Running:'
@@ -294,30 +352,7 @@ print(
     "then remaining history shortage from current ranking. UniRef iterative training count: 0.",
     flush=True,
 )
-rank = config.get("rank_correction", {})
-if not rank.get("enabled", False):
-    raise SystemExit(0)
-missing = []
-for key in (
-    "paired_scores_path",
-    "method_path",
-    "holdout_candidates_path",
-    "holdout_scores_path",
-):
-    value = rank.get(key)
-    if not value:
-        missing.append(f"rank_correction.{key}")
-        continue
-    path = Path(value)
-    if not path.is_absolute():
-        path = Path.cwd() / path
-    if not path.is_file():
-        missing.append(str(path))
-if missing:
-    print("Rank-correction inputs are missing:", file=sys.stderr)
-    for path in missing:
-        print(f"  {path}", file=sys.stderr)
-    raise SystemExit(1)
+
 PY
 then
   :
@@ -388,7 +423,15 @@ if ((DRY_RUN == 0)); then
     stch_amp/configs/property_model.json
     "${GENERATION_CONFIG}"
     "${ACTIVITY_CONFIG}"
-    analysis/stch_activity_objective_pilot.py
+    analysis/stch_eval.py
+    stch_amp/train.py
+    stch_amp/train_properties.py
+    stch_amp/gen_iter.py
+    stch_amp/generation/pipeline.py
+    stch_amp/config_io.py
+    stch_amp/predictors/prott5.py
+    stch_amp/predictors/property_model.py
+    stch_amp/generation/candidate_evaluator.py
     data/pretraining/uniref-cropped.csv
     data/property_predictor/labels_esampmic/mic.csv
     data/property_predictor/labels/hc50.csv
@@ -410,34 +453,65 @@ if ((DRY_RUN == 0)); then
     "${OUTPUT_ROOT}/intermediate/reproducibility/input_checksums.sha256"
   config_snapshot_dir="${OUTPUT_ROOT}/intermediate/reproducibility/input_configs"
   mkdir -p "${config_snapshot_dir}"
-  cp "${VAE_CONFIG}" "${config_snapshot_dir}/pretrain_vae.json"
   cp "${PROPERTY_DATA_CONFIG}" "${config_snapshot_dir}/property_data.json"
-  cp "${PROPERTY_CONFIG}" "${config_snapshot_dir}/property_model.json"
-  cp "${GENERATION_CONFIG}" \
-    "${config_snapshot_dir}/iterative_generation.json"
-  cp "${ACTIVITY_CONFIG}" "${config_snapshot_dir}/measured_activity.json"
+  if [[ -n "${PREDICTOR_RUN}" ]]; then
+    cp "${PREDICTOR_RUN}/training_summary.json" "${config_snapshot_dir}/predictor_training_summary.json"
+    sha256sum "${PREDICTOR_RUN}/training_summary.json" \
+      stch_amp/predictors/prott5.py >> "${OUTPUT_ROOT}/intermediate/reproducibility/input_checksums.sha256"
+  fi
   cd "${REPOSITORY_DIR}"
 fi
 
-run_command python -m analysis.stch_activity_objective_pilot \
-  --trial measured_activity_pipeline --stage check --experiment-dir "${OUTPUT_ROOT}"
+run_command python - "${PREDICTOR_RUN}" "${OUTPUT_ROOT}" "${GENERATION_CONFIG}" "${MASTER_SEED}" "${VAE_CONFIG}" "${ACTIVITY_CONFIG}" "${PROPERTY_CONFIG}" <<'PY_SETUP'
+import sys
+from stch_amp.config_io import prepare_predictor_run
+print(prepare_predictor_run(sys.argv[1] or None, *sys.argv[2:4], write=True,
+    master_seed=int(sys.argv[4]) if sys.argv[4] else None,
+    vae_config=sys.argv[5], activity_config=sys.argv[6], property_config=sys.argv[7]))
+PY_SETUP
+GENERATION_CONFIG="${OUTPUT_ROOT}/intermediate/reproducibility/input_configs/iterative_generation.json"
+VAE_CONFIG="${OUTPUT_ROOT}/intermediate/reproducibility/input_configs/pretrain_vae.json"
+ACTIVITY_CONFIG="${OUTPUT_ROOT}/intermediate/reproducibility/input_configs/measured_activity.json"
+PROPERTY_CONFIG="${OUTPUT_ROOT}/intermediate/reproducibility/input_configs/property_model.json"
+if ((DRY_RUN == 0)); then
+  sha256sum "${VAE_CONFIG}" "${ACTIVITY_CONFIG}" "${PROPERTY_CONFIG}" >> "${OUTPUT_ROOT}/intermediate/reproducibility/input_checksums.sha256"
+  if [[ -n "${MASTER_SEED}" ]]; then
+    sha256sum "${OUTPUT_ROOT}/intermediate/reproducibility/generator_seeds.json" >> "${OUTPUT_ROOT}/intermediate/reproducibility/input_checksums.sha256"
+  fi
+fi
+
+run_command python -m analysis.stch_eval \
+  --stage check --experiment-dir "${OUTPUT_ROOT}" --activity-config "${ACTIVITY_CONFIG}"
 
 run_command python -m stch_amp.train \
   --config "${VAE_CONFIG}"
 
-run_command python -m stch_amp.train_properties \
-  --config "${PROPERTY_CONFIG}"
+if [[ -z "${PREDICTOR_RUN}" ]]; then
+  run_command python -m stch_amp.train_properties --config "${PROPERTY_CONFIG}"
+fi
+if ((DRY_RUN == 0)); then
+  sha256sum "${GENERATION_CONFIG}" \
+    "${OUTPUT_ROOT}/training/properties/training_summary.json" \
+    "${OUTPUT_ROOT}/training/properties/mic_metadata.json" \
+    "${OUTPUT_ROOT}/training/properties/hc50_metadata.json" \
+    "${OUTPUT_ROOT}/training/properties/property_support.npz" >> "${OUTPUT_ROOT}/intermediate/reproducibility/input_checksums.sha256"
+fi
 
 run_command python -m stch_amp.gen_iter \
   --config "${GENERATION_CONFIG}"
 
-run_command python -m analysis.stch_activity_objective_pilot \
-  --trial measured_activity_pipeline --stage all --experiment-dir "${OUTPUT_ROOT}" \
-  --final-seed 194297
+run_command python -m stch_amp.train \
+  --measured-activity-from "${OUTPUT_ROOT}" --stage all --final-seed "${FINAL_SEED}" --activity-config "${ACTIVITY_CONFIG}"
+
+run_command python -m stch_amp.gen_iter \
+  --activity-from "${OUTPUT_ROOT}" --final-seed "${FINAL_SEED}" --activity-config "${ACTIVITY_CONFIG}"
+
+run_command python -m analysis.stch_eval \
+  --experiment-dir "${OUTPUT_ROOT}" --stage all --activity-config "${ACTIVITY_CONFIG}"
 
 if ((DRY_RUN == 1)); then
   printf 'Dry run completed; no training command was executed.\n'
 else
-  printf 'Full reproduction completed: %s\n' "${OUTPUT_ROOT}"
+  printf 'ProtT5-LoRA STCH-AMP run completed: %s\n' "${OUTPUT_ROOT}"
   printf 'Performance acceptance: %s\n' "${OUTPUT_ROOT}/analysis/measured_activity/acceptance.json"
 fi
