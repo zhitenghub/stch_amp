@@ -16,8 +16,6 @@ import numpy as np
 
 CANONICAL_AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
 HYDROPHOBIC_AMINO_ACIDS = frozenset("AILMFWYV")
-POSITIVE_AMINO_ACIDS = frozenset("KR")
-NEGATIVE_AMINO_ACIDS = frozenset("DE")
 
 
 @dataclass(frozen=True)
@@ -36,7 +34,7 @@ class ConstraintConfig:
     max_hydrophobic_fraction: float = 0.75
     min_net_charge: float = -2.0
     max_net_charge: float = 8.0
-    repair_rounds: int = 12
+    repair_rounds: int = 12  # Retained for loading historical generation configs.
     max_rkw_fraction: float = 1.0
     max_trp_fraction: float = 1.0
     max_charge_density: float = 1.0
@@ -274,213 +272,10 @@ def composition_limits_metrics(sequence: str) -> dict[str, float]:
     }
 
 
-def _replacement_residue(
-    sequence: list[str],
-    index: int,
-    alphabet: tuple[str, ...],
-    rng: np.random.Generator,
-    preferred: tuple[str, ...] | None = None,
-) -> str:
-    candidates = preferred or alphabet
-    forbidden = {sequence[index]}
-    if index > 0:
-        forbidden.add(sequence[index - 1])
-    if index + 1 < len(sequence):
-        forbidden.add(sequence[index + 1])
-    allowed = [residue for residue in candidates if residue not in forbidden]
-    if not allowed:
-        allowed = [residue for residue in alphabet if residue != sequence[index]]
-    return str(rng.choice(allowed))
-
-
-def repair_sequence(
-    sequence: str,
-    config: ConstraintConfig | None = None,
-    rng: np.random.Generator | None = None,
-) -> str:
-    """Repair syntax, repeats, complexity, and extreme chemistry.
-
-    Repair is stochastic but deterministic for a supplied NumPy generator.  A
-    caller must still inspect :func:`evaluate_sequence`; an unusual input may
-    remain infeasible when conservative repair cannot satisfy every rule.
-    Length is never changed: out-of-domain sequences remain infeasible and
-    must be rejected or resampled by the caller.
-    """
-
-    config = config or ConstraintConfig()
-    rng = rng or np.random.default_rng()
-    alphabet = tuple(config.alphabet)
-    alphabet_set = frozenset(alphabet)
-    residues = [
-        residue
-        for residue in _normalized_sequence(sequence)
-        if residue in alphabet_set
-    ]
-
-    if not config.min_length <= len(residues) <= config.max_length:
-        return "".join(residues)
-
-    hydrophobic = tuple(
-        residue for residue in alphabet if residue in HYDROPHOBIC_AMINO_ACIDS
-    )
-    polar = tuple(
-        residue
-        for residue in alphabet
-        if residue not in HYDROPHOBIC_AMINO_ACIDS
-        and residue not in POSITIVE_AMINO_ACIDS
-        and residue not in NEGATIVE_AMINO_ACIDS
-    )
-    positive = tuple(residue for residue in alphabet if residue in "KR")
-
-    for _ in range(config.repair_rounds):
-        current = evaluate_sequence("".join(residues), config)
-        if current.feasible:
-            return current.sequence
-
-        # Break homopolymers before composition adjustments.
-        run = 1
-        for index in range(1, len(residues)):
-            run = run + 1 if residues[index] == residues[index - 1] else 1
-            if run > config.max_run_length:
-                residues[index] = _replacement_residue(
-                    residues, index, alphabet, rng
-                )
-                run = 1
-
-        counts = Counter(residues)
-        required_unique_residues = min(
-            config.min_unique_residues,
-            len(residues),
-        )
-        while len(counts) < required_unique_residues:
-            absent = [residue for residue in alphabet if residue not in counts]
-            dominant = max(counts, key=counts.get)
-            positions = [
-                index for index, residue in enumerate(residues) if residue == dominant
-            ]
-            index = int(rng.choice(positions))
-            residues[index] = str(rng.choice(absent))
-            counts = Counter(residues)
-
-        # Reduce excessive single-residue dominance and increase entropy.
-        for _inner in range(len(residues)):
-            counts = Counter(residues)
-            dominant, count = counts.most_common(1)[0]
-            dominant_fraction = count / len(residues)
-            entropy = _normalized_entropy("".join(residues), len(alphabet))
-            if (
-                dominant_fraction <= config.max_dominant_fraction
-                and entropy >= config.min_normalized_entropy
-            ):
-                break
-            positions = [
-                index for index, residue in enumerate(residues) if residue == dominant
-            ]
-            index = int(rng.choice(positions))
-            least_used = tuple(
-                residue
-                for residue in alphabet
-                if counts.get(residue, 0) == min(counts.get(aa, 0) for aa in alphabet)
-            )
-            residues[index] = _replacement_residue(
-                residues, index, alphabet, rng, least_used
-            )
-
-        # Correct broad hydrophobicity only at the violated side.
-        current = evaluate_sequence("".join(residues), config)
-        hydro_fraction = float(current.metrics["hydrophobic_fraction"])
-        if hydro_fraction < config.min_hydrophobic_fraction and hydrophobic:
-            candidates = [
-                index
-                for index, residue in enumerate(residues)
-                if residue not in HYDROPHOBIC_AMINO_ACIDS
-            ]
-            if candidates:
-                index = int(rng.choice(candidates))
-                residues[index] = _replacement_residue(
-                    residues, index, alphabet, rng, hydrophobic
-                )
-        elif hydro_fraction > config.max_hydrophobic_fraction and polar:
-            candidates = [
-                index
-                for index, residue in enumerate(residues)
-                if residue in HYDROPHOBIC_AMINO_ACIDS
-            ]
-            if candidates:
-                index = int(rng.choice(candidates))
-                residues[index] = _replacement_residue(
-                    residues, index, alphabet, rng, polar
-                )
-
-        # Correct only clearly extreme charge; MIC remains a model objective
-        # rather than a hand-written positive-charge requirement.
-        current = evaluate_sequence("".join(residues), config)
-        charge = float(current.metrics["net_charge"])
-        if charge > config.max_net_charge and polar:
-            candidates = [
-                index for index, residue in enumerate(residues) if residue in "KRH"
-            ]
-            if candidates:
-                index = int(rng.choice(candidates))
-                residues[index] = _replacement_residue(
-                    residues, index, alphabet, rng, polar
-                )
-        elif charge < config.min_net_charge and positive:
-            candidates = [
-                index for index, residue in enumerate(residues) if residue in "DE"
-            ] or list(range(len(residues)))
-            index = int(rng.choice(candidates))
-            residues[index] = _replacement_residue(
-                residues, index, alphabet, rng, positive
-            )
-
-        # Break a dominant repeated dipeptide with one local substitution.
-        current_sequence = "".join(residues)
-        if _max_dipeptide_fraction(current_sequence) > config.max_dipeptide_fraction:
-            pairs = Counter(
-                current_sequence[index : index + 2]
-                for index in range(len(current_sequence) - 1)
-            )
-            repeated = pairs.most_common(1)[0][0]
-            positions = [
-                index + 1
-                for index in range(len(current_sequence) - 1)
-                if current_sequence[index : index + 2] == repeated
-            ]
-            index = int(rng.choice(positions))
-            residues[index] = _replacement_residue(residues, index, alphabet, rng)
-
-    return "".join(residues)
-
-
-def random_feasible_sequence(
-    config: ConstraintConfig | None = None,
-    rng: np.random.Generator | None = None,
-    *,
-    max_attempts: int = 1000,
-) -> str:
-    """Draw a uniformly composed sequence satisfying all basic constraints."""
-
-    config = config or ConstraintConfig()
-    rng = rng or np.random.default_rng()
-    alphabet = np.asarray(tuple(config.alphabet))
-    for _ in range(max_attempts):
-        length = int(rng.integers(config.min_length, config.max_length + 1))
-        sequence = "".join(rng.choice(alphabet, size=length).tolist())
-        if evaluate_sequence(sequence, config).feasible:
-            return sequence
-    raise RuntimeError(
-        f"Could not sample a feasible sequence in {max_attempts} attempts; "
-        "review ConstraintConfig."
-    )
-
-
 __all__ = [
     "CANONICAL_AMINO_ACIDS",
     "ConstraintConfig",
     "SequenceConstraintEvaluation",
     "evaluate_sequence",
     "net_charge",
-    "random_feasible_sequence",
-    "repair_sequence",
 ]

@@ -705,10 +705,6 @@ def _collect_local_hc50(
     }
 
 
-def _values_differ(first: float, second: float) -> bool:
-    return not math.isclose(first, second, rel_tol=1e-9, abs_tol=1e-12)
-
-
 def _build_qmap_mic_rows(
     qmap: Mapping[tuple[str, str], LabelGroup],
 ) -> tuple[list[dict[str, Any]], dict[str, int | str]]:

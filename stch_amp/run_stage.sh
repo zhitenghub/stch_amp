@@ -7,7 +7,7 @@ REPOSITORY_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 
 usage() {
   printf '%s\n' \
-    "Usage: $0 {data|property-data|vae|properties|generate} experiment_NN" \
+    "Usage: $0 {data|property-data|vae|properties|generate} experiment_NN [--predictor-run PATH]" \
     "" \
     "Run one stage after activating the iter environment."
 }
@@ -17,7 +17,7 @@ if (($# == 1)) && [[ "$1" == "-h" || "$1" == "--help" ]]; then
   exit 0
 fi
 
-if (($# != 2)); then
+if (($# != 2 && $# != 4)); then
   usage >&2
   exit 2
 fi
@@ -30,6 +30,15 @@ if [[ ! "${EXPERIMENT_NAME}" =~ ^experiment_[0-9]+$ ]]; then
 fi
 OUTPUT_ROOT="${REPOSITORY_DIR}/outputs/${EXPERIMENT_NAME}"
 export AMP_OUTPUT_ROOT="${OUTPUT_ROOT}"
+PREDICTOR_RUN=""
+if (($# == 4)); then
+  if [[ "$3" != "--predictor-run" || "$1" != "properties" ]]; then
+    usage >&2
+    exit 2
+  fi
+  PREDICTOR_RUN="$4"
+  [[ "${PREDICTOR_RUN}" = /* ]] || PREDICTOR_RUN="${PROJECT_DIR}/${PREDICTOR_RUN}"
+fi
 
 case "$1" in
   data)
@@ -48,14 +57,12 @@ case "$1" in
     STAGE_OUTPUT="${OUTPUT_ROOT}/training/vae"
     ;;
   properties)
-    MODULE_NAME="stch_amp.train_properties"
-    CONFIG_PATH="${SCRIPT_DIR}/configs/property_model.json"
-    MODULE_ARGS=(--config "${CONFIG_PATH}")
+    CONFIG_PATH="${SCRIPT_DIR}/configs/iterative_generation.json"
     STAGE_OUTPUT="${OUTPUT_ROOT}/training/properties"
     ;;
   generate)
     MODULE_NAME="stch_amp.gen_iter"
-    CONFIG_PATH="${SCRIPT_DIR}/configs/iterative_generation.json"
+    CONFIG_PATH="${OUTPUT_ROOT}/intermediate/reproducibility/input_configs/iterative_generation.json"
     MODULE_ARGS=(--config "${CONFIG_PATH}")
     STAGE_OUTPUT="${OUTPUT_ROOT}/generation"
     ;;
@@ -70,7 +77,7 @@ export PYTHONHASHSEED="${PYTHONHASHSEED:-20260716}"
 export TF_DETERMINISTIC_OPS="${TF_DETERMINISTIC_OPS:-1}"
 export TF_CUDNN_DETERMINISTIC="${TF_CUDNN_DETERMINISTIC:-1}"
 export CUBLAS_WORKSPACE_CONFIG="${CUBLAS_WORKSPACE_CONFIG:-:4096:8}"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
 
 if [[ "${CONDA_DEFAULT_ENV:-}" != "iter" ]]; then
   printf 'Activate the iter environment first: conda activate iter\n' >&2
@@ -95,7 +102,7 @@ if [[ "$1" == "data" ]]; then
       exit 1
     fi
   done
-  printf 'UniRef pretraining and replay input verified.\n'
+  printf 'UniRef initial pretraining input verified.\n'
   exit 0
 elif [[ "$1" == "property-data" ]]; then
   property_count=0
@@ -150,5 +157,21 @@ if [[ "$1" == "property-data" ]]; then
       'QMAP download is incomplete; restore all six fixed-revision files.' >&2
     exit 1
   fi
+fi
+if [[ "$1" == "properties" ]]; then
+  python - "${PREDICTOR_RUN}" "${OUTPUT_ROOT}" "${CONFIG_PATH}" "${SCRIPT_DIR}" <<'PY'
+import sys
+from pathlib import Path
+from stch_amp.config_io import prepare_predictor_run
+configs = Path(sys.argv[4]) / "configs"
+print(prepare_predictor_run(sys.argv[1] or None, *sys.argv[2:4], write=True,
+    vae_config=configs / "pretrain_vae.json", activity_config=configs / "measured_activity.json",
+    property_config=configs / "property_model.json"))
+PY
+  if [[ -z "${PREDICTOR_RUN}" ]]; then
+    exec python -m stch_amp.train_properties \
+      --config "${OUTPUT_ROOT}/intermediate/reproducibility/input_configs/property_model.json"
+  fi
+  exit 0
 fi
 exec python -m "${MODULE_NAME}" "${MODULE_ARGS[@]}"

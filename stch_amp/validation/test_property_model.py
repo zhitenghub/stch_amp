@@ -13,26 +13,18 @@ from stch_amp.predictors.property_model import (
     DEFAULT_SPECIES,
     DifferentiablePropertyPredictor,
     RobustObjectiveConfig,
-    SoftPhysicochemicalFeatures,
-    one_hot_inputs,
-    build_hc50_audit_model,
     build_hc50_model,
-    build_mic_audit_model,
     build_mic_model,
     load_hc50_rows,
     load_mic_rows,
-    load_pretrained_property_encoder,
     pairwise_ranking_loss,
     regression_metrics,
     smooth_target_loss,
     smooth_worst_log_gap,
 )
-from stch_amp.predictors.pretrain_encoder import build_property_encoder
 from stch_amp.train_properties import (
     _benchmark_aware_splits,
     _balanced_mic_batched_indices,
-    _mic_physicochemical_statistics,
-    _initialize_trainable_weights,
     _prepare_mic_splits,
     _prepare_hc50_splits,
     _bootstrap_similarity_groups,
@@ -112,36 +104,6 @@ def test_hc50_hemopi2_split_preserves_independent_test_and_training_statistics()
         _prepare_hc50_splits(pd.concat([rows, rows.iloc[[0]]]), split_config=settings)
 
 
-def test_mic_descriptor_normalization_and_serialization(tmp_path):
-    tf = pytest.importorskip("tensorflow")
-    rows = pd.DataFrame({"Sequence": ["KKLL", "ACDE", "KKLL", "WWAA"]})
-    stats = _mic_physicochemical_statistics(rows, max_length=6)
-    unique = _mic_physicochemical_statistics(rows.drop_duplicates(), max_length=6)
-    assert stats == unique
-    probabilities, lengths = one_hot_inputs(["KKLL", "ACDE", "WWAA"], 6)
-    raw = SoftPhysicochemicalFeatures(6)((probabilities, lengths)).numpy()
-    np.testing.assert_allclose(stats["mean"], raw.mean(axis=0), atol=1e-6)
-    model = build_mic_model(
-        max_length=6, species_count=3,
-        physicochemical_mean=stats["mean"],
-        physicochemical_variance=stats["variance"],
-        **_model_parameters(),
-    )
-    branch = tf.keras.Model(
-        model.inputs[:2], model.get_layer("mic_physicochemical_normalization").output
-    )
-    np.testing.assert_allclose(
-        branch([probabilities, lengths]).numpy(),
-        (raw - stats["mean"]) / np.sqrt(stats["variance"]), atol=1e-5,
-    )
-    inputs = [probabilities, lengths, np.arange(3, dtype=np.int32)]
-    expected = model(inputs, training=False).numpy()
-    path = tmp_path / "mic.keras"
-    model.save(path)
-    restored = tf.keras.models.load_model(path, compile=False)
-    np.testing.assert_allclose(restored(inputs, training=False), expected, atol=1e-6)
-
-
 def test_regression_ranking_threshold_can_use_raw_log_units():
     tf = pytest.importorskip("tensorflow")
     from stch_amp.predictors.property_model import regression_loss
@@ -164,165 +126,23 @@ def test_regression_ranking_threshold_can_use_raw_log_units():
     assert float(above_threshold.numpy()) > 0.0
 
 
-def test_mic_initialization_copies_only_trainable_variables(tmp_path):
-    tf = pytest.importorskip("tensorflow")
-    parameters = _model_parameters()
-    source = build_mic_model(
-        max_length=6,
-        species_count=3,
-        physicochemical_mean=np.zeros(27),
-        physicochemical_variance=np.ones(27),
-        **parameters,
-    )
-    target = build_mic_model(
-        max_length=6,
-        species_count=3,
-        physicochemical_mean=np.full(27, 4.0),
-        physicochemical_variance=np.full(27, 9.0),
-        **parameters,
-    )
-    for index, variable in enumerate(source.trainable_weights, start=1):
-        variable.assign(tf.ones_like(variable) * index)
-    normalization = target.get_layer("mic_physicochemical_normalization")
-    non_trainable_before = [value.numpy().copy() for value in normalization.weights]
-    source_path = tmp_path / "qmap_mic.keras"
-    source.save(source_path)
-
-    record = _initialize_trainable_weights(target, source_path)
-
-    assert record["copied_trainable_variables"] == len(target.trainable_weights)
-    for source_variable, target_variable in zip(
-        source.trainable_weights,
-        target.trainable_weights,
-        strict=True,
-    ):
-        np.testing.assert_allclose(target_variable.numpy(), source_variable.numpy())
-    for before, after in zip(non_trainable_before, normalization.weights, strict=True):
-        np.testing.assert_allclose(after.numpy(), before)
-
-
-def test_qmap_pretraining_excludes_downstream_heldout_sequences(tmp_path, monkeypatch):
+def test_legacy_mic_worker_is_rejected_before_loading_data(tmp_path):
     from stch_amp import train_properties as training
 
-    manifest = tmp_path / "official.csv"
-    pd.DataFrame({
-        "Sequence": ["ACDE", "FGHI", "KLMN"],
-        "Role": ["train", "validation", "test"],
-    }).to_csv(manifest, index=False)
-    rows = pd.DataFrame({"Sequence": ["ACDE", "FGHI", "KLMN", "PQRS"]})
-    monkeypatch.setattr(training, "load_mic_rows", lambda *a, **kw: rows)
-    monkeypatch.setattr(training, "_prepare_mic_splits", lambda rows, **kw: {"train": rows})
-    config = {
-        "data": {"split_manifest": str(manifest)},
-        "model": {"max_length": 6, "mic_pretraining": {
-            "mic_csv": "unused.csv", "split_manifest": str(manifest),
-        }},
-        "split": {"mic": {}},
-    }
-    splits = training._qmap_pretraining_splits(config, tmp_path)
-    assert set(splits["train"].Sequence) == {"ACDE", "PQRS"}
-
-
-def test_fresh_mic_worker_pretrains_then_finetunes(tmp_path, monkeypatch):
-    from stch_amp import train_properties as training
-
-    config = json.loads((Path(__file__).parents[1] / "configs/property_model.json").read_text())
-    output = tmp_path / "properties"
-    initial = output / "qmap_pretraining/mic_model_seed_29.keras"
-    config["model"].update(
-        max_length=6, mic=_model_parameters(),
-        mic_initial_model_paths={"29": str(initial)},
-        mic_pretraining={
-            "mic_csv": "unused.csv",
-            "split_manifest": str(tmp_path / "official.csv"),
-        },
-    )
-    config["training"].update(
-        output_dir=str(output), epochs=1, batch_size=3, verbose=0,
-        bootstrap_similarity_groups=False,
-    )
-    frame = pd.DataFrame({
-        "Sequence": ["ACDE", "FGHI", "KLMN"],
-        "Species": config["data"]["species"],
-        "StandardizedTarget": [-0.5, 0.0, 0.5],
-    })
-    splits = {"train": frame, "validation": frame, "test": frame.iloc[:0]}
-    manifest = tmp_path / "official.csv"
-    frame.to_csv(manifest, index=False)
-    config["data"]["split_manifest"] = str(manifest)
-    monkeypatch.setattr(training, "_qmap_pretraining_splits", lambda *a: splits)
-    monkeypatch.setattr(training, "load_mic_rows", lambda *a, **kw: frame)
-    monkeypatch.setattr(training, "_prepare_mic_splits", lambda *a, **kw: splits)
-    initialize = training._initialize_trainable_weights
-    copied = []
-
-    def check_initialization(model, path):
-        assert path == initial and path.is_file()
-        copied.append(initialize(model, path))
-        return copied[-1]
-
-    monkeypatch.setattr(training, "_initialize_trainable_weights", check_initialization)
-    training._train_member(config, tmp_path, "mic", 29)
-    assert len(copied) == 1
-    assert copied[0]["copied_trainable_variables"] > 0
-    assert (output / "mic_model_seed_29.keras").is_file()
-    assert (initial.parent / "mic_training_log_seed_29.csv").is_file()
-    assert (output / "mic_training_log_seed_29.csv").is_file()
-    with pytest.raises(FileExistsError, match="Refusing to overwrite"):
-        training._pretrain_qmap_member(config, tmp_path, 29, initial)
-    with pytest.raises(ValueError, match="inside this run"):
-        training._pretrain_qmap_member(config, tmp_path, 29, tmp_path / "old.keras")
-
-
-def test_fresh_mic_worker_trains_without_qmap_initialization(tmp_path, monkeypatch):
-    from stch_amp import train_properties as training
-
-    config = json.loads((Path(__file__).parents[1] / "configs/property_model.json").read_text())
-    output = tmp_path / "properties"
-    config["model"].update(
-        max_length=6, mic=_model_parameters(),
-        mic_initial_model_paths={}, mic_pretraining=None,
-    )
-    config["training"].update(
-        output_dir=str(output), epochs=1, batch_size=3, verbose=0,
-        bootstrap_similarity_groups=False,
-    )
-    frame = pd.DataFrame({
-        "Sequence": ["ACDE", "FGHI", "KLMN"],
-        "Species": config["data"]["species"],
-        "StandardizedTarget": [-0.5, 0.0, 0.5],
-    })
-    manifest = tmp_path / "official.csv"
-    frame.to_csv(manifest, index=False)
-    config["data"]["split_manifest"] = str(manifest)
-    monkeypatch.setattr(training, "load_mic_rows", lambda *a, **kw: frame)
-    monkeypatch.setattr(
-        training, "_prepare_mic_splits",
-        lambda *a, **kw: {"train": frame, "validation": frame},
-    )
-
-    def reject_pretraining(*args, **kwargs):
-        raise AssertionError("QMAP pretraining must not run")
-
-    monkeypatch.setattr(training, "_pretrain_qmap_member", reject_pretraining)
-    monkeypatch.setattr(training, "_initialize_trainable_weights", reject_pretraining)
-    training._train_member(config, tmp_path, "mic", 29)
-    assert (output / "mic_model_seed_29.keras").is_file()
-    assert (output / "mic_training_log_seed_29.csv").is_file()
-    assert not (output / "qmap_pretraining").exists()
-
+    with pytest.raises(ValueError, match="Legacy MIC workers are retired"):
+        training._train_member({}, tmp_path, "mic", 29)
 
 @pytest.mark.parametrize(
     ("initialization_kind", "expected_error"),
     [
         ("random", FileNotFoundError),
-        ("existing_model", FileNotFoundError),
-        ("qmap_pretrained", FileNotFoundError),
+        ("existing_model", ValueError),
+        ("qmap_pretrained", ValueError),
         ("incomplete", ValueError),
         ("qmap_without_paths", ValueError),
     ],
 )
-def test_main_validates_mic_initialization_before_loading_data(
+def test_main_rejects_legacy_initialization_before_loading_data(
     tmp_path, monkeypatch, initialization_kind, expected_error,
 ):
     from stch_amp import train_properties as training
@@ -344,7 +164,10 @@ def test_main_validates_mic_initialization_before_loading_data(
             {} if initialization_kind.startswith("qmap_") else None
         ),
     )
-    config["training"]["output_dir"] = str(tmp_path / "properties")
+    config["training"]["output_dir"] = str(tmp_path / "experiment/training/properties")
+    snapshot = tmp_path / "experiment/intermediate/reproducibility/input_configs/iterative_generation.json"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text("{}")
     config["data"]["split_manifest"] = str(tmp_path / "missing_manifest.csv")
     monkeypatch.setattr(
         training, "parse_args", lambda: SimpleNamespace(member=None, config="unused.json"),
@@ -354,11 +177,11 @@ def test_main_validates_mic_initialization_before_loading_data(
     monkeypatch.setattr(training, "configure_visible_gpus", lambda *args: None)
     monkeypatch.setattr(training, "set_global_determinism", lambda *args: None)
 
-    # Valid initialization must reach the subsequent data check without training.
+    # Fresh ProtT5 initialization reaches data checks; legacy MIC modes stop first.
     message = (
         "MIC split manifest was not found"
         if expected_error is FileNotFoundError
-        else "model.mic_initial_model_paths must be empty"
+        else "legacy MIC initialization is unsupported"
     )
     with pytest.raises(expected_error, match=message):
         training.main()
@@ -550,81 +373,6 @@ def test_both_soft_input_models_pass_gradient_and_reload(tmp_path, species_count
     assert result.log10_hc50_uncertainty.shape == (1,)
 
 
-def test_pretrained_encoder_is_freshly_loaded_for_each_property_model(tmp_path):
-    tf = pytest.importorskip("tensorflow")
-    encoder = build_property_encoder(
-        max_length=6,
-        model_dim=8,
-        num_heads=2,
-        feed_forward_dim=12,
-        transformer_blocks=1,
-        dropout=0.0,
-    )
-    encoder_path = tmp_path / "property_encoder.keras"
-    encoder.save(encoder_path)
-
-    mic_encoder = load_pretrained_property_encoder(
-        encoder_path,
-        max_length=6,
-    )
-    hc50_encoder = load_pretrained_property_encoder(
-        encoder_path,
-        max_length=6,
-    )
-    mic = build_mic_model(
-        max_length=6,
-        species_count=2,
-        species_embedding_dim=4,
-        pretrained_encoder=mic_encoder,
-        physicochemical_mean=np.zeros(27),
-        physicochemical_variance=np.ones(27),
-        **_model_parameters(),
-    )
-    hc50 = build_hc50_model(
-        max_length=6,
-        pretrained_encoder=hc50_encoder,
-        **_model_parameters(),
-    )
-
-    assert mic_encoder is not hc50_encoder
-    for mic_weight, hc50_weight in zip(
-        mic_encoder.get_weights(),
-        hc50_encoder.get_weights(),
-    ):
-        np.testing.assert_allclose(mic_weight, hc50_weight)
-
-    logits = tf.Variable(tf.zeros((1, 6, 21), dtype=tf.float32))
-    lengths = tf.constant([4], dtype=tf.int32)
-    with tf.GradientTape() as tape:
-        probabilities = tf.nn.softmax(logits)
-        prediction = mic(
-            [probabilities, lengths, tf.constant([0], dtype=tf.int32)]
-        )
-        prediction += hc50([probabilities, lengths])
-        loss = tf.reduce_sum(prediction)
-    gradient = tape.gradient(loss, logits)
-
-    assert gradient is not None
-    assert bool(tf.reduce_all(tf.math.is_finite(gradient)))
-    assert mic.get_layer("pretrained_property_encoder") is mic_encoder
-    assert hc50.get_layer("pretrained_property_encoder") is hc50_encoder
-
-    mic_path = tmp_path / "pretrained_mic.keras"
-    hc50_path = tmp_path / "pretrained_hc50.keras"
-    mic.save(mic_path)
-    hc50.save(hc50_path)
-    reloaded_mic = tf.keras.models.load_model(mic_path, compile=False)
-    reloaded_hc50 = tf.keras.models.load_model(hc50_path, compile=False)
-    assert reloaded_mic(
-        [
-            probabilities,
-            lengths,
-            tf.constant([0], dtype=tf.int32),
-        ]
-    ).shape == (1, 1)
-    assert reloaded_hc50([probabilities, lengths]).shape == (1, 1)
-
-
 def test_soft_input_consistency_perturbation_preserves_valid_distributions():
     tf = pytest.importorskip("tensorflow")
     probabilities = tf.one_hot(
@@ -645,38 +393,6 @@ def test_soft_input_consistency_perturbation_preserves_valid_distributions():
     np.testing.assert_allclose(softened[:, 3:].numpy(), 0.0)
     assert float(softened[0, 0, 1]) == pytest.approx(0.905)
     np.testing.assert_array_equal(softened_lengths.numpy(), lengths.numpy())
-
-
-def test_audit_cnns_use_a_different_soft_input_architecture():
-    tf = pytest.importorskip("tensorflow")
-    mic = build_mic_audit_model(
-        max_length=6,
-        species_count=2,
-        model_dim=8,
-        convolution_filters=8,
-        kernel_size=3,
-        species_embedding_dim=4,
-        dense_units=8,
-        dropout=0.0,
-    )
-    hc50 = build_hc50_audit_model(
-        max_length=6,
-        model_dim=8,
-        convolution_filters=8,
-        kernel_size=3,
-        dense_units=8,
-        dropout=0.0,
-    )
-    probabilities = tf.one_hot(
-        tf.constant([[1, 2, 3, 4, 0, 0]], dtype=tf.int32),
-        21,
-    )
-    lengths = tf.constant([4], dtype=tf.int32)
-
-    assert mic([probabilities, lengths, tf.constant([0])]).shape == (1, 1)
-    assert hc50([probabilities, lengths]).shape == (1, 1)
-    assert any("conv" in layer.name for layer in mic.layers)
-    assert not any("transformer" in layer.name for layer in mic.layers)
 
 
 def test_similarity_group_bootstrap_handles_array_attrs_and_is_repeatable():
@@ -750,62 +466,6 @@ def test_qmap_manifest_keeps_fixed_test_and_drops_similar_rows():
     )
     assert "FGHI" not in used_sequences
     assert splits["train"].attrs["benchmark"]["excluded_similar_rows"] == 1
-
-
-def test_mic_auxiliary_rows_stay_outside_target_validation_and_test():
-    target_rows = pd.DataFrame(
-        {
-            "Sequence": [
-                "AAAAA", "CCCCC", "DDDDD", "EEEEE", "FFFFF", "GGGGG",
-                "HHHHH", "IIIII", "KKKKK", "LLLLL", "MMMMM", "NNNNN",
-            ],
-            "Species": ["EC"] * 6 + ["PA"] * 6,
-            "MIC_uM": np.linspace(1.0, 12.0, 12),
-        }
-    )
-    target_rows["Log10MIC_uM"] = np.log10(target_rows["MIC_uM"])
-    auxiliary_rows = pd.DataFrame(
-        {
-            "Sequence": ["AAAAA", "PPPPP", "QQQQQ", "RRRRR"],
-            "Species": ["KP", "KP", "SE", "SE"],
-            "MIC_uM": [1.0, 2.0, 3.0, 4.0],
-        }
-    )
-    auxiliary_rows["Log10MIC_uM"] = np.log10(auxiliary_rows["MIC_uM"])
-    manifest = pd.DataFrame(
-        {
-            "Sequence": [*target_rows["Sequence"], "PPPPP", "QQQQQ", "RRRRR"],
-            "Role": [
-                "test", "development", "development", "development", "test", "test",
-                "development", "development", "development", "development", "test", "test",
-                "development", "development", "development",
-            ],
-        }
-    )
-
-    splits = _prepare_mic_splits(
-        target_rows,
-        species=("EC", "PA"),
-        benchmark_manifest=manifest,
-        split_config={
-            "train_fraction": 0.5,
-            "validation_fraction": 0.5,
-            "seed": 7,
-            "similarity_kmer_size": 2,
-            "similarity_jaccard_threshold": 1.0,
-        },
-        auxiliary_rows=auxiliary_rows,
-        auxiliary_species=("KP", "SE"),
-        auxiliary_total_weight=0.3,
-    )
-
-    held = set(splits["validation"]["Sequence"]).union(splits["test"]["Sequence"])
-    auxiliary_train = splits["train"].loc[
-        splits["train"]["Split"].eq("train_auxiliary")
-    ]
-    assert not set(auxiliary_train["Sequence"]).intersection(held)
-    assert set(auxiliary_train["Species"]) == {"KP", "SE"}
-    assert splits["train"].attrs["model_species"] == ("EC", "PA", "KP", "SE")
 
 
 def test_mic_uses_esampmic_official_roles_without_resplitting():
@@ -1056,6 +716,10 @@ def test_robust_objectives_are_pessimistic_smooth_and_differentiable(
     assert saturated.objectives[0, 1] == pytest.approx(
         saturated.hc50_ood_penalty[0] / 0.5,
     )
+    predictor.objective_config = replace(predictor.objective_config, hc50_target_um=100.)
+    below_target = predictor.predict(["ACDE"])
+    assert below_target.hc50_target_loss[0] == pytest.approx(2., abs=1e-5)
+    assert below_target.hc50_ood_penalty[0] > 0.
 
     logits = tf.Variable(tf.zeros((1, 6, 21), dtype=tf.float32))
     with tf.GradientTape() as tape:
@@ -1329,7 +993,7 @@ def test_parallel_property_failure_stops_other_workers(tmp_path, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     monkeypatch.setattr(training.subprocess, "Popen", Process)
     config = {"training": {"seed": 1, "mic_ensemble_seeds": [1, 2, 3],
-                           "hc50_ensemble_seeds": [4, 5, 6], "output_dir": str(tmp_path)}}
+                           "hc50_ensemble_seeds": [4, 5, 6, 7, 8, 9], "output_dir": str(tmp_path)}}
     with pytest.raises(RuntimeError, match="exited 1"):
         training._run_member_jobs(str(tmp_path / "config.json"), config, tmp_path)
     assert [process.device for process in processes] == ["0", "1", "2", "3"]
@@ -1464,3 +1128,474 @@ def test_activity_batches_train_with_unmodified_validation():
     assert len(history) == 1 and np.isfinite(history[0]['val_loss'])
     assert history[0]['max_family_per_species_batch'] <= 3
     assert history[0]['activity_stratum_0_rows'] == 9
+
+
+def test_low_mic_pairs_exclude_other_species_high_mic_and_different_lengths():
+    import tensorflow as tf
+    labels = tf.constant(np.log10([4., 12., 18., 40., 3.]), dtype=tf.float32)
+    predictions = tf.Variable([.8, -.6, 900., -900., 800.])
+    with tf.GradientTape() as tape:
+        loss = pairwise_ranking_loss(
+            labels, predictions, group_ids=tf.constant([0, 0, 0, 0, 1]),
+            minimum_target_difference=.15, activity_maximum=np.log10(20.),
+            sequence_lengths=tf.constant([22, 24, 30, 23, 23]),
+            pair_mode="low_mic_length_matched",
+        )
+    gradient = tape.gradient(loss, predictions).numpy()
+    assert float(loss) == pytest.approx(float(tf.nn.softplus(1.4)), abs=1e-6)
+    assert gradient[0] > 0 and gradient[1] < 0
+    np.testing.assert_array_equal(gradient[2:], np.zeros(3))
+
+
+def test_low_mic_pair_selection_preserves_regression_and_margin_units():
+    import tensorflow as tf
+    from stch_amp.predictors.property_model import regression_loss
+    labels = tf.constant([-.5, .5, 2.])
+    predictions = tf.constant([.5, -.5, 1.])
+    arguments = dict(huber_delta=1., ranking_weight=.05, ranking_minimum_difference=.15)
+    _, original_huber, _ = regression_loss(labels, predictions, **arguments)
+    total, huber, ranking = regression_loss(
+        labels, predictions, **arguments, ranking_group_ids=tf.constant([0, 0, 0]),
+        ranking_targets_raw=tf.constant(np.log10([4., 12., 40.]), tf.float32),
+        ranking_predictions_raw=tf.constant([.25, -.25, .5]),
+        ranking_activity_max_raw=np.log10(20.), ranking_lengths=tf.constant([22, 24, 23]),
+        ranking_pair_mode="low_mic_length_matched",
+    )
+    assert float(huber) == pytest.approx(float(original_huber))
+    assert float(ranking) == pytest.approx(float(tf.nn.softplus(1.)), abs=1e-6)
+    assert float(total) == pytest.approx(float(huber + .05 * ranking))
+
+
+def test_low_mic_pair_loss_is_zero_when_no_pairs_qualify():
+    import tensorflow as tf
+    loss = pairwise_ranking_loss(
+        tf.constant([1.5, 2.]), tf.constant([-.5, .5]),
+        group_ids=tf.constant([0, 0]), sequence_lengths=tf.constant([22, 22]),
+        activity_maximum=np.log10(20.), pair_mode="low_mic_length_matched",
+    )
+    assert float(loss) == 0.
+
+
+def test_low_mic_pair_metrics_report_reversals_ties_and_missing_pairs():
+    from stch_amp.predictors.property_model import mic_pair_ranking_metrics
+    rows = pd.DataFrame({
+        "Sequence": ["A" * 22, "K" * 24, "R" * 30, "L" * 23, "G" * 23],
+        "Species": ["SA", "SA", "SA", "SA", "PA"],
+        "Log10MIC_uM": np.log10([4., 12., 18., 40., 3.]),
+    })
+    metrics = mic_pair_ranking_metrics(rows, np.array([1., .5, 20., -10., 10.]))
+    assert metrics["SA"]["all_lengths"]["n_pairs"] == 1
+    assert metrics["SA"]["all_lengths"]["inversion_fraction"] == 1.
+    assert metrics["SA"]["21_to_30_aa"]["n_pairs"] == 1
+    assert metrics["PA"]["all_lengths"]["pair_accuracy"] is None
+    tied = mic_pair_ranking_metrics(rows, np.zeros(len(rows)))
+    assert tied["SA"]["all_lengths"]["pair_accuracy"] == 0.
+    assert tied["SA"]["all_lengths"]["tie_fraction"] == 1.
+
+
+def test_low_mic_pair_metrics_include_decimal_gap_boundary():
+    from stch_amp.predictors.property_model import mic_pair_ranking_metrics
+    rows = pd.DataFrame({"Sequence": ["A" * 21, "K" * 24],
+                         "Species": ["SA", "SA"], "Log10MIC_uM": [.8, .95]})
+    assert mic_pair_ranking_metrics(rows, np.array([.8, .95]))["SA"]["all_lengths"]["n_pairs"] == 1
+
+
+def test_low_mic_pair_training_keeps_rows_and_logs_validation_checks():
+    rows = pd.DataFrame({
+        "Sequence": ["AAKK", "LLRR", "KKAA", "RRLL"],
+        "Species": [DEFAULT_SPECIES[0]] * 4,
+        "Log10MIC_uM": np.log10([4., 12., 5., 16.]),
+        "SampleWeight": [1., 2., 1., 2.],
+        "SimilarityGroup": [0, 0, 1, 1],
+    })
+    rows["StandardizedTarget"] = (rows.Log10MIC_uM - 1.) / .4
+    rows.attrs["normalization"] = (np.ones(3), np.full(3, .4))
+    before = rows.copy(deep=True)
+    bootstrapped = _bootstrap_similarity_groups(rows, seed=29, required_column="Species")
+    model = build_mic_model(max_length=4, species_count=3,
+        physicochemical_mean=np.zeros(27), physicochemical_variance=np.ones(27), **_model_parameters())
+    history = train_regressor(
+        model, bootstrapped, rows.copy(), max_length=4,
+        species_to_index={name:i for i,name in enumerate(DEFAULT_SPECIES)},
+        epochs=1, batch_size=4, learning_rate=.0001, huber_delta=1., ranking_weight=.05,
+        ranking_minimum_difference=.1, patience=1, min_delta=0., gradient_clip_norm=1.,
+        seed=29, verbose=0, soft_input_consistency_weight=0.,
+        mic_ranking_pair_mode="low_mic_length_matched",
+        mic_normalization=rows.attrs["normalization"],
+    )
+    pd.testing.assert_frame_equal(rows, before)
+    assert history[0]["training_low_mic_pairs"] > 0
+    assert history[0]["training_batches_without_low_mic_pairs"] == 0
+    assert history[0]["val_mic_species_0_all_lengths_pair_count"] > 0
+    assert 0 <= history[0]["val_mic_species_0_all_lengths_pair_accuracy"] <= 1
+    assert np.isfinite(history[0]["val_mic_species_0_mae_log10_um"])
+
+
+def test_low_mic_pair_rows_reject_refitted_validation_statistics():
+    from stch_amp.train_properties import _mic_ranking_rows
+    rows = pd.DataFrame({"Species": ["SA"], "Log10MIC_uM": [1.], "StandardizedTarget": [.5]})
+    with pytest.raises(ValueError, match="differs from the regression"):
+        _mic_ranking_rows(rows, species_to_index={"SA": 0}, means=np.array([1.]), scales=np.array([.4]))
+
+
+def test_local_measured_pairs_use_neighbours_crossing_activity_threshold():
+    from stch_amp.train_properties import _mic_local_difference_pairs
+    rows = pd.DataFrame({
+        "Sequence":["A"*20, "A"*19+"K", "A"*18+"KK", "A"*17+"KKK", "A"*19, "A"*19+"R", "A"*20],
+        "Species":["SA"]*5+["PA","SA"], "Log10MIC_uM":np.log10([20,40,10,5,5,5,20])}, index=np.arange(7)+90)
+    pairs = _mic_local_difference_pairs(rows)
+    assert ((pairs.left_sequence.eq("A"*20)) & (pairs.right_sequence.eq("A"*19+"K"))).any()
+    assert pairs.length.eq(20).all()
+    assert pairs.Species.eq("SA").all()
+    assert pairs.substitutions.le(2).all()
+    assert not pairs.right_index.eq(6).any()
+    for pair in pairs.itertuples():
+        assert rows.iloc[pair.left_index].Sequence == pair.left_sequence
+        assert rows.iloc[pair.right_index].Sequence == pair.right_sequence
+        assert pair.measured_log10_difference == pytest.approx(rows.iloc[pair.right_index].Log10MIC_uM-rows.iloc[pair.left_index].Log10MIC_uM)
+    conflicted = rows.copy()
+    conflicted.iloc[6,conflicted.columns.get_loc("Log10MIC_uM")] = 0.
+    with pytest.raises(ValueError,match="Conflicting measured"):
+        _mic_local_difference_pairs(conflicted)
+
+
+def test_local_difference_loss_learns_magnitude_and_has_correct_gradients():
+    import tensorflow as tf
+    from stch_amp.train_properties import _local_difference_loss
+    targets = tf.constant([1., 0.])
+    predictions = tf.Variable([0., 1.])
+    with tf.GradientTape() as tape:
+        loss = _local_difference_loss(predictions,targets,huber_delta=1.)
+    assert float(loss) == pytest.approx(1.5)
+    gradient = tape.gradient(loss,predictions).numpy()
+    assert gradient[0] < 0 and gradient[1] > 0
+    assert float(_local_difference_loss(targets+3.,targets,huber_delta=1.)) == 0.
+    assert float(_local_difference_loss(tf.constant([.5,0.]),targets,huber_delta=1.)) > 0.
+
+
+def test_local_difference_training_updates_without_changing_regression_rows():
+    from stch_amp.train_properties import _mic_local_difference_pairs
+    rows = pd.DataFrame({"Sequence":["A"*20,"A"*19+"K"]*2,"Species":["SA","SA","PA","PA"],
+        "Log10MIC_uM":np.log10([20.,5.,20.,5.]),"SampleWeight":[1.,2.,1.,2.],"StandardizedTarget":[1.,0.,1.,0.]})
+    before = rows.copy(deep=True)
+    model = build_mic_model(max_length=20,species_count=2,
+        physicochemical_mean=np.zeros(27),physicochemical_variance=np.ones(27),**_model_parameters())
+    weights = [v.copy() for v in model.get_weights()]
+    history = train_regressor(model,rows,rows,max_length=20,species_to_index={"SA":0,"PA":1},
+        epochs=1,batch_size=4,learning_rate=.0001,huber_delta=1.,ranking_weight=0.,ranking_minimum_difference=.1,
+        patience=1,min_delta=0.,gradient_clip_norm=1.,seed=29,verbose=0,soft_input_consistency_weight=.05,
+        mic_local_difference_weight=.05,mic_local_pair_batch_size=2)
+    pd.testing.assert_frame_equal(rows,before)
+    assert len(_mic_local_difference_pairs(rows)) == 2
+    assert history[0]["training_local_pair_draws"] == 2
+    assert np.isfinite(history[0]["local_difference_loss"])
+    assert any(not np.array_equal(v,w) for v,w in zip(weights,model.get_weights()))
+
+
+def test_mic_ensemble_mean_and_gradients_reach_latents(tmp_path):
+    import tensorflow as tf
+    from stch_amp.predictors.property_model import mic_support_layer_name
+    tf.keras.utils.set_random_seed(6821)
+    paths = []
+    for member in range(3):
+        model = build_mic_model(max_length=6, species_count=3,
+            physicochemical_mean=np.zeros(27), physicochemical_variance=np.ones(27),
+            **_model_parameters())
+        assert mic_support_layer_name(model) == "mic_output_norm"
+        path = tmp_path / f"mic_{member}.keras"
+        model.save(path)
+        paths.append(path)
+    hc = build_hc50_model(max_length=6,**_model_parameters())
+    hc.save(tmp_path / "hc.keras")
+    means,scales = np.array([1.,1.2,.8],np.float32),np.array([.7,.8,.9],np.float32)
+    (tmp_path / "mic.json").write_text(json.dumps({"species_order":list(DEFAULT_SPECIES),"max_length":6,
+        "normalization":{"mean_by_species":means.tolist(),"std_by_species":scales.tolist()},
+        "broad_spectrum_aggregation":{"mean_weight":.7,"weakest_weight":.3}}))
+    (tmp_path / "hc.json").write_text(json.dumps({"max_length":6,"normalization":{"mean":2.,"std":1.}}))
+    np.savez_compressed(tmp_path / "support.npz",mic_reference_embeddings=np.ones((3,5,8),np.float32)/np.sqrt(8),
+        hc50_reference_embeddings=np.ones((1,5,8),np.float32)/np.sqrt(8),
+        mic_distance_thresholds=np.ones(3,np.float32),hc50_distance_thresholds=np.ones(1,np.float32))
+    predictor = DifferentiablePropertyPredictor(mic_model_paths=paths,mic_metadata_path=tmp_path / "mic.json",
+        hc50_model_paths=[tmp_path / "hc.keras"],hc50_metadata_path=tmp_path / "hc.json",support_path=tmp_path / "support.npz",
+        objective_config=RobustObjectiveConfig(ood_penalty_weight=.25,hc50_saturate_at_target=True))
+    logits = tf.Variable(tf.random.normal((2,6,21)))
+    with tf.GradientTape(persistent=True) as tape:
+        probabilities = tf.nn.softmax(logits,axis=-1)
+        components = predictor.objective_components(probabilities,tf.constant([4,6]))
+        member_logs = predictor._member_standardized_mic(probabilities,tf.constant([4,6]))*scales+means
+        ensemble_total = tf.reduce_sum(components["mic_log"])
+        member_totals = tf.unstack(tf.reduce_sum(member_logs, axis=[1, 2]))
+    np.testing.assert_allclose(components["mic_log"], tf.reduce_mean(member_logs, axis=0), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(components["robust_mic_log"],tf.reduce_mean(member_logs,axis=0)+tf.math.reduce_std(member_logs,axis=0),rtol=1e-5,atol=1e-6)
+    gradient = tape.gradient(ensemble_total, logits)
+    member_gradients = [tape.gradient(total, logits) for total in member_totals]
+    assert all(float(tf.linalg.norm(value)) > 0 for value in member_gradients)
+    np.testing.assert_allclose(gradient, tf.reduce_mean(member_gradients, axis=0), rtol=1e-4, atol=1e-6)
+    decoder = tf.keras.Sequential([tf.keras.Input((2,)),tf.keras.layers.Dense(6*21),tf.keras.layers.Reshape((6,21))])
+    latents = tf.Variable([[.1,.2],[.3,.4]],dtype=tf.float32)
+    with tf.GradientTape() as latent_tape:
+        soft = tf.nn.softmax(decoder(latents),axis=-1)
+        loss = tf.reduce_sum(predictor.guidance_objectives(soft,tf.constant([4,6])))
+    latent_gradient = latent_tape.gradient(loss,latents)
+    assert latent_gradient is not None and np.isfinite(latent_gradient.numpy()).all()
+    assert float(tf.linalg.norm(latent_gradient)) > 0
+    before = predictor.objective_components(probabilities,tf.constant([4,6]))
+    predictor.objective_config = replace(predictor.objective_config,mic_uncertainty_gradient=False)
+    after = predictor.objective_components(probabilities,tf.constant([4,6]))
+    for key in before:
+        np.testing.assert_array_equal(before[key],after[key])
+    with tf.GradientTape() as detached_tape:
+        detached_loss = tf.reduce_sum(predictor.guidance_objectives(tf.nn.softmax(decoder(latents),axis=-1),tf.constant([4,6])))
+    detached_gradient = detached_tape.gradient(detached_loss,latents)
+    assert detached_gradient is not None and np.isfinite(detached_gradient.numpy()).all()
+    assert float(tf.linalg.norm(detached_gradient)) > 0
+
+
+def test_only_mic_uncertainty_gradient_is_detached_and_all_forward_values_remain():
+    import tensorflow as tf
+    predictor = DifferentiablePropertyPredictor.__new__(DifferentiablePropertyPredictor)
+    predictor.mic_means,predictor.mic_scales = np.zeros(2,np.float32),np.ones(2,np.float32)
+    predictor._objective_species_indices = np.arange(2,dtype=np.int32)
+    predictor.mean_weight,predictor.weakest_weight = .7,.3
+    predictor.hc50_mean,predictor.hc50_scale = 0.,1.
+    predictor._mic_feature_extractors = predictor._hc50_feature_extractors = ()
+    predictor._mic_support = predictor._hc50_support = None
+    predictor._mic_support_thresholds = predictor._hc50_support_thresholds = None
+    predictor.objective_config = RobustObjectiveConfig(uncertainty_weight=1.,ood_penalty_weight=.25,hc50_saturate_at_target=True)
+    def mic_members(probabilities,lengths):
+        del lengths
+        mean = probabilities[:,0,0]
+        disagreement = .5+probabilities[:,0,1]
+        return tf.stack([tf.stack([mean+disagreement]*2,axis=1),tf.stack([mean-disagreement]*2,axis=1)])
+    def hc_members(probabilities,lengths):
+        del lengths
+        disagreement = .2+probabilities[:,0,2]
+        return tf.stack([1.+disagreement,1.-disagreement])
+    def support(probabilities,lengths,**kwargs):
+        del lengths,kwargs
+        return probabilities[:,0,2],probabilities[:,0,2]
+    predictor._member_standardized_mic = mic_members
+    predictor._member_standardized_hc50 = hc_members
+    predictor._support_distance = support
+    values = tf.Variable([[[1.,.5,1.]]],dtype=tf.float32)
+    with tf.GradientTape(persistent=True) as tape:
+        original = predictor.objective_components(values,tf.constant([1]))
+        original_mic = tf.reduce_sum(original["mic_target_loss"])
+        original_hc = tf.reduce_sum(original["objectives"][:,1])
+        predictor.objective_config = replace(predictor.objective_config,mic_uncertainty_gradient=False)
+        detached = predictor.objective_components(values,tf.constant([1]))
+        detached_mic = tf.reduce_sum(detached["mic_target_loss"])
+        detached_hc = tf.reduce_sum(detached["objectives"][:,1])
+        ood = tf.reduce_sum(detached["mic_ood_penalty"])
+        reported_uncertainty = tf.reduce_sum(detached["mic_log_uncertainty"])
+    for key in original:
+        np.testing.assert_array_equal(original[key],detached[key])
+    grad_original,grad_detached = tape.gradient(original_mic,values).numpy(),tape.gradient(detached_mic,values).numpy()
+    assert grad_original[0,0,1] > 0 and grad_detached[0,0,1] == 0.
+    assert grad_detached[0,0,0] == pytest.approx(grad_original[0,0,0]) and grad_detached[0,0,0] > 0
+    np.testing.assert_array_equal(tape.gradient(original_hc,values),tape.gradient(detached_hc,values))
+    assert tape.gradient(detached_hc,values).numpy()[0,0,2] > 0
+    assert tape.gradient(ood,values).numpy()[0,0,2] > 0
+    assert tape.gradient(reported_uncertainty,values).numpy()[0,0,1] > 0
+
+
+@pytest.mark.parametrize("value",[1,"false",None])
+def test_mic_uncertainty_gradient_flag_requires_boolean(value):
+    with pytest.raises(TypeError,match="mic_uncertainty_gradient"):
+        RobustObjectiveConfig(mic_uncertainty_gradient=value)
+
+
+def test_prott5_bridge_preserves_upstream_and_compiled_chain_gradient():
+    import tensorflow as tf
+    from stch_amp.predictors.prott5 import tensorflow_embeddings
+
+    class AnalyticWorker:
+        def embeddings(self, probabilities, lengths):
+            p = np.asarray(probabilities)
+            h = np.zeros((*p.shape[:2], 1024), np.float32)
+            h[:, :, 0] = p[:, :, 1] ** 2
+            return h
+
+        def vjp(self, probabilities, lengths, upstream):
+            p = np.asarray(probabilities)
+            result = np.zeros_like(p)
+            result[:, :, 1] = 2 * p[:, :, 1] * np.asarray(upstream)[:, :, 0]
+            return result
+
+    @tf.function(autograph=False)
+    def evaluate(x):
+        with tf.GradientTape() as tape:
+            tape.watch(x)
+            p = tf.concat([tf.zeros([1, 40, 1]), tf.broadcast_to(x, [1, 40, 1]),
+                           tf.zeros([1, 40, 19])], axis=-1)
+            h = tensorflow_embeddings(AnalyticWorker(), p, tf.constant([40]))
+            loss = tf.reduce_sum(h[:, :, 0] * tf.range(1, 41, dtype=tf.float32))
+        return loss, tape.gradient(loss, x)
+    loss, gradient = evaluate(tf.constant(.3))
+    assert float(loss) == pytest.approx(.3**2 * 820, rel=1e-6)
+    assert float(gradient) == pytest.approx(2 * .3 * 820, rel=1e-6)
+    left, _ = evaluate(tf.constant(.299))
+    right, _ = evaluate(tf.constant(.301))
+    assert float(gradient) == pytest.approx(float((right-left)/.002), rel=1e-4)
+
+
+def test_prott5_head_masks_padding_and_survives_save_reload(tmp_path):
+    import tensorflow as tf
+    from stch_amp.predictors.prott5 import build_mic_head
+    model = build_mic_head(3, dense_units=8, dropout=0.)
+    values = np.random.default_rng(7).normal(size=(2, 40, 1024)).astype(np.float32)
+    lengths = np.array([5, 40], np.int32)
+    species = np.array([0, 2], np.int32)
+    expected = np.asarray(model([values, lengths, species]))
+    changed = values.copy(); changed[0, 5:] = 1000
+    np.testing.assert_allclose(model([changed, lengths, species]), expected, rtol=1e-5, atol=1e-6)
+    path = tmp_path / "prott5_head.keras"
+    model.save(path)
+    restored = tf.keras.models.load_model(path, compile=False)
+    np.testing.assert_allclose(restored([values, lengths, species]), expected, rtol=1e-5, atol=1e-6)
+
+
+def test_prott5_store_preserves_row_order_without_copying_cache(tmp_path):
+    from copy import deepcopy
+    from stch_amp.predictors.prott5 import EmbeddingStore
+    from stch_amp.train_properties import _model_batch
+    path = tmp_path / "embeddings.npy"
+    values = np.zeros((2, 40, 1024), np.float16)
+    values[0] = 3; values[1] = 7
+    np.save(path, values)
+    store = EmbeddingStore(path, ["ACDEFG", "KLMNPQ"])
+    assert deepcopy(store) is store
+    frame = pd.DataFrame({"Sequence": ["KLMNPQ", "ACDEFG"], "Species": ["EC", "SA"],
+                          "StandardizedTarget": [0., 1.]})
+    frame.attrs["prott5_embeddings"] = store
+    inputs, *_ = _model_batch(frame, np.array([0, 1]), max_length=40, species_to_index={"EC": 0, "SA": 1})
+    np.testing.assert_array_equal(np.asarray(inputs[0])[:, 0, 0], [7, 3])
+    np.testing.assert_array_equal(inputs[2], [0, 1])
+
+
+def test_current_predictor_training_builds_a_reusable_run_without_history(tmp_path, monkeypatch):
+    """Exercise HC50/head training and publication; replace the large T5/LoRA worker."""
+    import shutil
+    import sys
+    import stch_amp.train_properties as training
+    import stch_amp.predictors.prott5 as prott5
+    from stch_amp.config_io import prepare_predictor_run, read_json, write_json, file_digest
+
+    configs = Path(__file__).parents[1] / "configs"
+    config = read_json(configs / "property_model.json")
+    config["project_root"] = str(tmp_path)
+    config["model"]["hc50"] = _model_parameters()
+    config["model"]["mic"].update(dense_units=8, dropout=0.)
+    config["training"].update(epochs=1, batch_size=8, verbose=0,
+        mic_ensemble_seeds=[29], hc50_ensemble_seeds=[31], bootstrap_similarity_groups=False,
+        support_reference_count=8)
+    alphabet = np.asarray(list("ACDEFGHIKLMNPQRSTVWY"))
+    rng = np.random.default_rng(512)
+    sequences = ["".join(row) for row in rng.choice(alphabet, size=(42, 6))]
+    roles = ["train"] * 6 + ["validation"] * 3 + ["test"] * 3
+    mic_rows = [{"Sequence": seq, "Species": species, "MIC_uM": 10**(i/4), "Source": "esAMPMIC"}
+                for species in config["data"]["species"] for i, seq in enumerate(sequences[:12])]
+    mic = tmp_path / "mic.csv"
+    pd.DataFrame(mic_rows).to_csv(mic, index=False)
+    manifest = tmp_path / "mic_roles.csv"
+    pd.DataFrame([{"Sequence": seq, "Species": species, "Role": role}
+        for species in config["data"]["species"] for seq, role in zip(sequences[:12], roles)]).to_csv(manifest, index=False)
+    hc50 = tmp_path / "hc50.csv"
+    pd.DataFrame({"Sequence": sequences[12:], "Source": "HemoPI2",
+        "DatasetRole": ["development"] * 24 + ["test"] * 6,
+        "HC50_uM": np.geomspace(1, 1000, 30)}).to_csv(hc50, index=False)
+    config["data"].update(mic_csv=str(mic), hc50_csv=str(hc50), split_manifest=str(manifest))
+    property_config = tmp_path / "property_model.json"
+    write_json(property_config, config)
+    generation = read_json(configs / "iterative_generation.json")
+    generation["project_root"] = str(tmp_path)
+    generation_config = tmp_path / "generation.json"
+    write_json(generation_config, generation)
+    conda = tmp_path / "conda"
+    python = conda / "envs/mic_hc50/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"test interpreter")
+    monkeypatch.setenv("CONDA_EXE", str(conda / "bin/conda"))
+    weights = tmp_path / "external/esampmic/prot_t5_xl_half_uniref50_enc/pytorch_model.bin"
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"test pretrained encoder")
+    experiment = tmp_path / "outputs/experiment_01"
+    prepared = prepare_predictor_run(None, experiment, generation_config, write=True,
+        master_seed=20261015, vae_config=configs / "pretrain_vae.json",
+        activity_config=configs / "measured_activity.json", property_config=property_config)
+    snapshot = experiment / "intermediate/reproducibility/input_configs"
+    effective_property = snapshot / "property_model.json"
+    calls = []
+
+    class Store:
+        def lookup(self, selected):
+            return np.stack([np.random.default_rng(sum(map(ord, seq))).normal(size=(40, 1024))
+                             for seq in selected]).astype(np.float32)
+
+    def embeddings(directory, selected, settings):
+        write_json(directory / "manifest.json", {"checkpoint_sha256": file_digest(weights)})
+        return Store()
+
+    def hc50_jobs(path, cfg, base, *, kinds):
+        assert kinds == ("hc50",)
+        calls.append("hc50")
+        training._train_member(cfg, base, "hc50", 31)
+
+    real_heads = training._train_prott5_mic
+
+    def heads(cfg, base, source, output):
+        assert source == experiment
+        calls.append("prott5_heads")
+        return real_heads(cfg, base, source, output)
+
+    def lora(cfg, base, baseline, output):
+        calls.append("lora")
+        assert baseline == experiment / "training/properties/prott5_baseline"
+        prior = read_json(baseline / "training_summary.json")
+        metadata = read_json(baseline / "mic_metadata.json")
+        adapter = output / "adapter_epoch_001.npz"
+        output.mkdir()
+        np.savez(adapter, test_lora=np.zeros(1))
+        metadata["prott5"]["lora"] = {"path": str(adapter), "sha256": file_digest(adapter)}
+        metadata["prott5"]["python_executable"] = sys.executable
+        write_json(output / "mic_metadata.json", metadata)
+        shutil.copy2(baseline / "property_support.npz", output / "property_support.npz")
+        write_json(output / "training_summary.json", {**prior,
+            "mic_metadata": str(output / "mic_metadata.json"),
+            "support_artifact": str(output / "property_support.npz"), "prott5": metadata["prott5"]})
+        write_json(output / "generation_config.json", read_json(baseline / "generation_config.json"))
+
+    monkeypatch.setattr(prott5, "prepare_embedding_store", embeddings)
+    monkeypatch.setattr(training, "_run_member_jobs", hc50_jobs)
+    monkeypatch.setattr(training, "_train_prott5_mic", heads)
+    monkeypatch.setattr(training, "_train_prott5_lora", lora)
+    monkeypatch.setattr(training, "parse_args", lambda: SimpleNamespace(config=str(effective_property), member=None))
+    training.main()
+    assert calls == ["hc50", "prott5_heads", "lora"]
+    properties = experiment / "training/properties"
+    summary = read_json(properties / "training_summary.json")
+    assert summary["status"] == "complete"
+    assert summary["source_experiment"] == str(experiment)
+    assert len(summary["mic_models"]) == len(summary["hc50_models"]) == 1
+    for kind in ("mic", "hc50"):
+        assert all(Path(path).is_file() for path in summary[f"{kind}_models"])
+    assert training.keras.models.load_model(summary["mic_models"][0], compile=False).input_shape[0] == (None, 40, 1024)
+    bound = read_json(Path(prepared["generation_config"]))
+    assert bound["predictor"]["mic_metadata_path"] == str(properties / "mic_metadata.json")
+    assert bound["generation"]["seed"] == 20261016
+    assert bound["predictor"]["prott5_dtype"] == "float32"
+    with np.load(properties / "property_support.npz") as support:
+        assert support["mic_reference_embeddings"].shape[0] == 1
+        assert support["hc50_reference_embeddings"].shape[0] == 1
+    original = {path: file_digest(path) for path in properties.rglob("*") if path.is_file()}
+    second = tmp_path / "outputs/experiment_02"
+    result = prepare_predictor_run(properties, second, generation_config, write=True,
+        master_seed=20261016, vae_config=configs / "pretrain_vae.json",
+        activity_config=configs / "measured_activity.json", property_config=property_config)
+    assert result["predictors_reused"] is True
+    assert result["predictor_training_repeated"] is False
+    assert result["stage_seeds"]["generation"] == 20261017
+    assert {path: file_digest(path) for path in original} == original
+    # Default training refuses to overwrite the completed run.
+    with pytest.raises(FileExistsError, match="fresh output"):
+        training.main()

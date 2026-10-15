@@ -5,10 +5,6 @@ from dataclasses import dataclass
 import numpy as np
 
 from stch_amp.generation.candidate_evaluator import CandidateEvaluator
-from stch_amp.sequence.sequence_constraints import (
-    ConstraintConfig,
-    repair_sequence,
-)
 
 
 @dataclass(frozen=True)
@@ -55,23 +51,6 @@ class FakePropertyPredictor:
             "hc50_ood_penalty": np.zeros(count),
             "objectives": np.column_stack((broad_mic, -log_hc50)),
         }
-
-
-class FakeRankCorrector:
-    def __init__(self, signature: str) -> None:
-        self.signature = {"trained_on": signature}
-
-    def annotate_records(self, records) -> None:
-        for record in records:
-            record["rank_corrected_F1"] = 0.25
-            record["rank_corrected_F2"] = 0.50
-
-
-def test_sequence_repair_does_not_change_length():
-    constraints = ConstraintConfig(min_length=5, max_length=8)
-
-    assert repair_sequence("ACD", constraints) == "ACD"
-    assert repair_sequence("ACDEFGHIK", constraints) == "ACDEFGHIK"
 
 
 def test_two_objectives_and_cache(monkeypatch, tmp_path):
@@ -152,35 +131,6 @@ def test_cache_key_tracks_property_model_signature():
     try:
         assert first.evaluator_key != second.evaluator_key
         assert first.cache_key_payload["objective_count"] == 2
-    finally:
-        first.close()
-        second.close()
-
-
-def test_rank_correction_changes_cache_identity_and_candidate_records(monkeypatch):
-    import stch_amp.sequence.sequence_constraints as constraints
-
-    monkeypatch.setattr(
-        constraints,
-        "evaluate_sequence",
-        lambda sequence, config: FakeConstraint(True, 0.0, (), {}),
-    )
-    first = CandidateEvaluator(
-        property_predictor=FakePropertyPredictor(),
-        constraint_config={},
-        rank_corrector=FakeRankCorrector("first"),
-    )
-    second = CandidateEvaluator(
-        property_predictor=FakePropertyPredictor(),
-        constraint_config={},
-        rank_corrector=FakeRankCorrector("second"),
-    )
-    try:
-        result = first.evaluate(["ACDEFG"])
-        assert result.records[0]["rank_corrected_F1"] == 0.25
-        assert result.records[0]["rank_corrected_F2"] == 0.50
-        assert result.objectives.tolist() == [[0.5, -2.0]]
-        assert first.evaluator_key != second.evaluator_key
     finally:
         first.close()
         second.close()

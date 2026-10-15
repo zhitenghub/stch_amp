@@ -293,11 +293,17 @@ class SequenceVAE(keras.Model):
             raise ValueError("Conditional VAE requires explicit conditions.")
         logits = self.decoder(inputs, training=training)
         residue_loss, terminal_loss, terminal_present, residue_accuracy, terminal_accuracy = reconstruction_terms(data, logits)
-        reconstruction_loss = tf.reduce_mean(tf.where(
+        per_sequence_reconstruction = tf.where(
             terminal_present,
             self.residue_weight * residue_loss + (1. - self.residue_weight) * terminal_loss,
             residue_loss,
-        ))
+        )
+        # A final distributed batch can leave a replica empty. Its contribution
+        # must be zero: NaN * zero would poison the weighted metric accumulator.
+        reconstruction_loss = tf.math.divide_no_nan(
+            tf.reduce_sum(per_sequence_reconstruction),
+            tf.cast(tf.shape(data)[0], per_sequence_reconstruction.dtype),
+        )
         self.content_trackers["residue_loss"].update_state(residue_loss)
         self.content_trackers["terminal_loss"].update_state(terminal_loss, sample_weight=tf.cast(terminal_present, tf.float32))
         self.content_trackers["residue_accuracy"].update_state(residue_accuracy)

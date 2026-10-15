@@ -22,29 +22,6 @@ def is_standard_sequence(sequence: str) -> bool:
     return bool(sequence) and all(aa in STANDARD_AA_SET for aa in sequence)
 
 
-def read_fasta(path: str | Path, strict_standard: bool = True) -> list[str]:
-    sequences: list[str] = []
-    current: list[str] = []
-    with Path(path).open("r", encoding="utf-8") as handle:
-        for raw_line in handle:
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith(">"):
-                if current:
-                    seq = normalize_sequence("".join(current))
-                    if not strict_standard or is_standard_sequence(seq):
-                        sequences.append(seq if strict_standard else clean_sequence(seq))
-                    current = []
-                continue
-            current.append(line)
-    if current:
-        seq = normalize_sequence("".join(current))
-        if not strict_standard or is_standard_sequence(seq):
-            sequences.append(seq if strict_standard else clean_sequence(seq))
-    return sequences
-
-
 def read_sequence_csv(
     path: str | Path,
     column: str = "sequence",
