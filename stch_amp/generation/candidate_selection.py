@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from numbers import Integral
 from time import perf_counter
 from typing import Mapping, Sequence
@@ -25,7 +25,6 @@ from ..sequence.sequence_constraints import (
 from ..vae.tchebycheff import TchebycheffConfig
 from .candidate_quality import (
     CandidateQualityConfig,
-    candidate_quality_mask,
     mic_uncertainty_quality_mask,
     ood_quality_mask,
 )
@@ -56,17 +55,13 @@ class CandidateGenerationConfig:
     target_selected: int = 1000
     high_performance_feedback_count: int = 0
     historical_feedback_count: int = 0
-    species_resolved_high_performance: bool = False
     min_feasible_before_selection: int = 1
     feedback_selection_interval_batches: int = 1
     max_proposals: int = 20_000
     diversity_identity_threshold: float = 0.80
-    composition_signature_size: int = 2
-    composition_pool_factor: int = 4
     composition_cluster_count: int = 0
     composition_reference_path: str | None = None
     seed: int = 2025
-    feedback_composition_limits: bool = False
     recent_feedback_cycles: int = 3
     feedback_max_rkw_fraction: float = 0.30
     feedback_max_trp_fraction: float = 0.05
@@ -112,8 +107,6 @@ class CandidateGenerationConfig:
             raise ValueError(
                 "high_performance_feedback_count must be in [0, target_selected]."
             )
-        if not isinstance(self.species_resolved_high_performance, bool):
-            raise TypeError("species_resolved_high_performance must be boolean.")
         if (
             isinstance(self.historical_feedback_count, bool)
             or not isinstance(self.historical_feedback_count, Integral)
@@ -121,18 +114,9 @@ class CandidateGenerationConfig:
         ):
             raise ValueError("historical_feedback_count must be in [0, target_selected).")
         if self.historical_feedback_count and (
-            not self.species_resolved_high_performance
-            or self.high_performance_feedback_count > self.target_selected - self.historical_feedback_count
+            self.high_performance_feedback_count > self.target_selected - self.historical_feedback_count
         ):
             raise ValueError("Historical feedback requires species quotas fitting the current share.")
-        if self.species_resolved_high_performance and (
-            not self.feedback_composition_limits
-            or self.high_performance_feedback_count < 1
-        ):
-            raise ValueError(
-                "Species-resolved high-performance quotas require constrained "
-                "feedback and a positive high-performance target."
-            )
         if (
             isinstance(self.min_proposals_before_stop, bool)
             or not isinstance(self.min_proposals_before_stop, Integral)
@@ -152,19 +136,6 @@ class CandidateGenerationConfig:
             raise ValueError(
                 "diversity_identity_threshold must be finite and in [0, 1]."
             )
-        if (
-            isinstance(self.composition_signature_size, bool)
-            or not isinstance(self.composition_signature_size, Integral)
-        ):
-            raise TypeError("composition_signature_size must be an integer.")
-        if not 0 <= self.composition_signature_size <= len(AMINO_ACIDS):
-            raise ValueError(
-                "composition_signature_size must be in [0, 20]."
-            )
-        _positive_integer(
-            "composition_pool_factor",
-            self.composition_pool_factor,
-        )
         if (
             isinstance(self.composition_cluster_count, bool)
             or not isinstance(self.composition_cluster_count, Integral)
@@ -341,25 +312,6 @@ class CandidatePool:
             ),
         )
 
-    def length_subset(
-        self,
-        minimum_length: int,
-        maximum_length: int,
-    ) -> "CandidatePool":
-        """Return an independent pool restricted to one sequence-length band."""
-
-        _positive_integer("minimum_length", minimum_length)
-        _positive_integer("maximum_length", maximum_length)
-        if maximum_length < minimum_length:
-            raise ValueError("maximum_length must be at least minimum_length.")
-        subset = CandidatePool()
-        subset._items = {
-            sequence: item
-            for sequence, item in self._items.items()
-            if minimum_length <= len(sequence) <= maximum_length
-        }
-        return subset
-
 
 class CandidateArchive(CandidatePool):
     """Cross-cycle collection of selected unique candidates."""
@@ -452,19 +404,6 @@ class _DiversityIndex:
         return True
 
 
-def _composition_signature(sequence: str, size: int) -> tuple[str, ...]:
-    """Return the most abundant residue types with deterministic tie-breaking."""
-
-    if size == 0:
-        return ()
-    counts = {residue: sequence.count(residue) for residue in AMINO_ACIDS}
-    ranked = sorted(
-        (residue for residue, count in counts.items() if count > 0),
-        key=lambda residue: (-counts[residue], residue),
-    )
-    return tuple(ranked[:size])
-
-
 def _composition_matrix(sequences: Sequence[str]) -> np.ndarray:
     """Return per-sequence residue fractions with shape ``[N, 20]``."""
 
@@ -533,57 +472,6 @@ def _composition_feature_matrix(
             hydrophobic,
         ]
     )
-
-
-def _basic_feasible_mask(
-    records: Sequence[Mapping[str, object]],
-) -> np.ndarray:
-    """Return the basic sequence-constraint mask used before property gates."""
-
-    return np.asarray(
-        [
-            bool(
-                record.get(
-                    "basic_feasible",
-                    float(record.get("constraint_violation", 1.0)) <= 1e-12,
-                )
-            )
-            for record in records
-        ],
-        dtype=bool,
-    )
-
-
-def _candidate_quality_masks(
-    objectives: np.ndarray,
-    records: Sequence[Mapping[str, object]],
-    quality_config: CandidateQualityConfig,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return basic-feasible, near-quality, and strict-quality masks."""
-
-    feasible = _basic_feasible_mask(records)
-    quality = np.zeros(len(records), dtype=bool)
-    strict_quality = np.zeros(len(records), dtype=bool)
-    if not np.any(feasible):
-        return feasible, quality, strict_quality
-    feasible_records = tuple(
-        record for index, record in enumerate(records) if feasible[index]
-    )
-    quality[feasible] = candidate_quality_mask(
-        objectives[feasible],
-        feasible_records,
-        quality_config,
-    )
-    strict_quality[feasible] = candidate_quality_mask(
-        objectives[feasible],
-        feasible_records,
-        replace(
-            quality_config,
-            near_log10_mic_margin=0.0,
-            near_log10_hc50_margin=0.0,
-        ),
-    )
-    return feasible, quality, strict_quality
 
 
 def fit_composition_cluster_reference(
@@ -696,193 +584,6 @@ def _composition_cluster_labels(
     return labels
 
 
-def _cluster_round_robin_order(
-    ordered_indices: np.ndarray,
-    cluster_labels: np.ndarray,
-    *,
-    shortlist_size: int,
-) -> np.ndarray:
-    """Interleave clusters while preserving score order within each cluster."""
-
-    ordered = np.asarray(ordered_indices, dtype=np.int32)
-    if len(ordered) < 2:
-        return ordered
-    head_size = min(len(ordered), max(1, int(shortlist_size)))
-    head = ordered[:head_size]
-    tail = ordered[head_size:]
-    cluster_order = tuple(
-        dict.fromkeys(int(cluster_labels[int(index)]) for index in head)
-    )
-    if cluster_order == (-1,):
-        return ordered
-    buckets = {
-        cluster: [
-            int(index)
-            for index in head
-            if int(cluster_labels[int(index)]) == cluster
-        ]
-        for cluster in cluster_order
-    }
-    cursors = {cluster: 0 for cluster in cluster_order}
-    interleaved: list[int] = []
-    while len(interleaved) < len(head):
-        progressed = False
-        for cluster in cluster_order:
-            cursor = cursors[cluster]
-            bucket = buckets[cluster]
-            if cursor >= len(bucket):
-                continue
-            interleaved.append(bucket[cursor])
-            cursors[cluster] = cursor + 1
-            progressed = True
-        if not progressed:
-            raise RuntimeError("Unable to interleave composition clusters.")
-    return np.concatenate(
-        [
-            np.asarray(interleaved, dtype=np.int32),
-            tail,
-        ]
-    )
-
-
-def _quality_diversity_cluster_order(
-    candidate_indices: np.ndarray,
-    cluster_labels: np.ndarray,
-    strict_quality: np.ndarray,
-    scores: np.ndarray,
-) -> np.ndarray:
-    """Interleave fixed clusters, ranking strict candidates within each one."""
-
-    candidates = np.asarray(candidate_indices, dtype=np.int32)
-    if len(candidates) < 2:
-        return candidates
-    cluster_order = sorted(
-        set(int(cluster_labels[int(index)]) for index in candidates)
-    )
-    buckets: dict[int, np.ndarray] = {}
-    for cluster in cluster_order:
-        bucket = candidates[cluster_labels[candidates] == cluster]
-        bucket = bucket[np.argsort(scores[bucket], kind="mergesort")]
-        buckets[cluster] = np.concatenate(
-            [
-                bucket[strict_quality[bucket]],
-                bucket[~strict_quality[bucket]],
-            ]
-        )
-    cursors = {cluster: 0 for cluster in cluster_order}
-    interleaved: list[int] = []
-    while len(interleaved) < len(candidates):
-        progressed = False
-        for cluster in cluster_order:
-            cursor = cursors[cluster]
-            bucket = buckets[cluster]
-            if cursor >= len(bucket):
-                continue
-            interleaved.append(int(bucket[cursor]))
-            cursors[cluster] = cursor + 1
-            progressed = True
-        if not progressed:
-            raise RuntimeError("Unable to interleave feedback composition clusters.")
-    return np.asarray(interleaved, dtype=np.int32)
-
-
-def _minimum_composition_distances(
-    candidates: np.ndarray,
-    references: np.ndarray,
-) -> np.ndarray:
-    """Return minimum total-variation distance to reference compositions."""
-
-    if not len(references):
-        return np.full(len(candidates), np.inf, dtype=np.float64)
-    minimum = np.full(len(candidates), np.inf, dtype=np.float64)
-    block_size = 128
-    for start in range(0, len(references), block_size):
-        block = references[start : start + block_size]
-        distances = 0.5 * np.sum(
-            np.abs(candidates[:, None, :] - block[None, :, :]),
-            axis=2,
-        )
-        minimum = np.minimum(minimum, np.min(distances, axis=1))
-    return minimum
-
-
-def _composition_diverse_order(
-    ordered_indices: np.ndarray,
-    sequences: Sequence[str],
-    *,
-    shortlist_size: int,
-    reference_sequences: Sequence[str],
-) -> np.ndarray:
-    """Apply deterministic max-min selection to a high-quality shortlist."""
-
-    ordered = np.asarray(ordered_indices, dtype=np.int32)
-    if len(ordered) < 2:
-        return ordered
-    head_size = min(len(ordered), max(1, int(shortlist_size)))
-    head = ordered[:head_size]
-    tail = ordered[head_size:]
-    head_sequences = [sequences[int(index)] for index in head]
-    compositions = _composition_matrix(head_sequences)
-    references = _composition_matrix(reference_sequences)
-    minimum_distances = _minimum_composition_distances(
-        compositions,
-        references,
-    )
-    available = np.ones(head_size, dtype=bool)
-    diverse_positions: list[int] = []
-    while len(diverse_positions) < head_size:
-        if not diverse_positions and not len(references):
-            position = 0
-        else:
-            ranked_distances = minimum_distances.copy()
-            ranked_distances[~available] = -np.inf
-            position = int(np.argmax(ranked_distances))
-        diverse_positions.append(position)
-        available[position] = False
-        distances = 0.5 * np.sum(
-            np.abs(compositions - compositions[position]),
-            axis=1,
-        )
-        minimum_distances = np.minimum(minimum_distances, distances)
-    diverse_head = head[np.asarray(diverse_positions, dtype=np.int32)]
-    return np.concatenate(
-        [diverse_head, tail]
-    )
-
-
-def _identity_filtered_shortlist(
-    ordered_indices: np.ndarray,
-    sequences: Sequence[str],
-    *,
-    identity_threshold: float,
-    shortlist_size: int,
-    reference_sequences: Sequence[str],
-) -> np.ndarray:
-    """Build a high-quality shortlist without near-duplicate representatives."""
-
-    diversity = _DiversityIndex(identity_threshold)
-    for sequence in reference_sequences:
-        diversity.add(sequence)
-    ordered = np.asarray(ordered_indices, dtype=np.int32)
-    kept: list[int] = []
-    stop = 0
-    for stop, index in enumerate(ordered, start=1):
-        value = int(index)
-        sequence = sequences[value]
-        if not diversity.accepts(sequence):
-            continue
-        kept.append(value)
-        diversity.add(sequence)
-        if len(kept) >= shortlist_size:
-            break
-    return np.concatenate(
-        [
-            np.asarray(kept, dtype=np.int32),
-            ordered[stop:],
-        ]
-    )
-
-
 def sequence_composition_metrics(
     sequences: Sequence[str],
 ) -> dict[str, object]:
@@ -924,332 +625,6 @@ def sequence_composition_metrics(
         ),
         "effective_amino_acid_count": math.exp(entropy),
     }
-
-
-def select_candidates(
-    pool: CandidatePool,
-    *,
-    quality_config: CandidateQualityConfig,
-    generation_config: CandidateGenerationConfig,
-    preference_count: int,
-    diversity_reference_sequences: Sequence[str] = (),
-    constraint_config: ConstraintConfig | None = None,
-    composition_cluster_centroids: np.ndarray | None = None,
-    cluster_coverage_across_quality_tiers: bool = False,
-    feedback_ranking: bool = False,
-    cluster_cap_fraction: float = 1.0,
-) -> CandidateSelection:
-    """Select across preferences; feedback uses hard rules and STCH order.
-
-    Final selection retains property gates and composition coverage. Feedback
-    applies the cluster cap while selecting, so skipped entries can be replaced.
-    """
-
-    _positive_integer("preference_count", preference_count)
-    cluster_centroids = _validated_composition_cluster_reference(
-        composition_cluster_centroids,
-        maximum_cluster_count=generation_config.composition_cluster_count,
-    )
-    cluster_reference_active = bool(len(cluster_centroids))
-    sequences, objectives, records, preferences, scores = pool.arrays()
-    if not sequences:
-        composition_metrics = sequence_composition_metrics(())
-        return CandidateSelection(
-            (),
-            objectives,
-            (),
-            preferences,
-            scores,
-            {
-                "pool_size": 0,
-                "quality_count": 0,
-                "strict_quality_count": 0,
-                "selected_count": 0,
-                "target_selected": generation_config.target_selected,
-                "target_reached": False,
-                "selected_by_preference": [0] * preference_count,
-                "selected_strict_quality_count": 0,
-                "composition_signature_size": (
-                    generation_config.composition_signature_size
-                ),
-                "composition_pool_factor": (
-                    generation_config.composition_pool_factor
-                ),
-                "composition_cluster_count": (
-                    generation_config.composition_cluster_count
-                ),
-                "composition_cluster_reference_active": (
-                    cluster_reference_active
-                ),
-                "composition_reference_cluster_count": len(
-                    cluster_centroids
-                ),
-                "eligible_cluster_count": 0,
-                "eligible_cluster_counts": [],
-                "eligible_largest_cluster_fraction": 0.0,
-                "selected_cluster_counts": [],
-                "selected_largest_cluster_fraction": 0.0,
-                "eligible_composition_signature_count": 0,
-                "selected_composition_signature_count": 0,
-                "selected_composition_signature_fraction": 0.0,
-                "diversity_reference_count": len(
-                    tuple(dict.fromkeys(diversity_reference_sequences))
-                ),
-                "composition_reference_signature_count": 0,
-                **{
-                    f"selected_{name}": value
-                    for name, value in composition_metrics.items()
-                },
-            },
-        )
-    feasible, quality, strict_quality = _candidate_quality_masks(
-        objectives,
-        records,
-        quality_config,
-    )
-    if feedback_ranking:
-        feasible &= np.asarray([
-            evaluate_sequence(sequence, constraint_config).feasible
-            for sequence in sequences
-        ], dtype=bool)
-        quality = feasible.copy()
-    eligible = np.flatnonzero(quality)
-    cluster_labels = _composition_cluster_labels(
-        sequences,
-        eligible,
-        centroids=cluster_centroids,
-        constraints=constraint_config or ConstraintConfig(),
-    )
-    quota = math.ceil(generation_config.target_selected / preference_count)
-    selected_indices: list[int] = []
-    selected_sequences: list[str] = []
-    selected_set: set[int] = set()
-    diversity = _DiversityIndex(
-        generation_config.diversity_identity_threshold
-    )
-    reference_sequences = tuple(
-        dict.fromkeys(
-            str(sequence).strip().upper()
-            for sequence in diversity_reference_sequences
-            if str(sequence).strip()
-        )
-    )
-    for sequence in reference_sequences:
-        diversity.add(sequence)
-
-    cluster_counts = [0] * len(cluster_centroids)
-    cluster_cap = math.ceil(generation_config.target_selected * cluster_cap_fraction)
-
-    def try_add(index: int) -> bool:
-        if index in selected_set:
-            return False
-        cluster = int(cluster_labels[index])
-        if feedback_ranking and cluster >= 0 and cluster_counts[cluster] >= cluster_cap:
-            return False
-        sequence = sequences[index]
-        if not diversity.accepts(sequence):
-            return False
-        selected_indices.append(index)
-        selected_sequences.append(sequence)
-        selected_set.add(index)
-        diversity.add(sequence)
-        if cluster >= 0:
-            cluster_counts[cluster] += 1
-        return True
-
-    ordered_by_preference: list[np.ndarray] = []
-    for preference in range(preference_count):
-        candidates = eligible[preferences[eligible] == preference]
-        if feedback_ranking:
-            ordered = candidates[np.argsort(scores[candidates], kind="stable")]
-            accepted = 0
-            for index in ordered:
-                if try_add(int(index)):
-                    accepted += 1
-                    if accepted >= quota:
-                        break
-            ordered_by_preference.append(ordered)
-            continue
-        if cluster_reference_active and cluster_coverage_across_quality_tiers:
-            ordered = _quality_diversity_cluster_order(
-                candidates,
-                cluster_labels,
-                strict_quality,
-                scores,
-            )
-            accepted = 0
-            for index in ordered:
-                if try_add(int(index)):
-                    accepted += 1
-                    if accepted >= quota:
-                        break
-            ordered_by_preference.append(ordered)
-            continue
-        ordered_tiers: list[np.ndarray] = []
-        accepted = 0
-        for tier_mask in (strict_quality, ~strict_quality):
-            tier = candidates[tier_mask[candidates]]
-            tier = tier[np.argsort(scores[tier], kind="mergesort")]
-            shortlist_size = (
-                quota * generation_config.composition_pool_factor
-            )
-            tier = _identity_filtered_shortlist(
-                tier,
-                sequences,
-                identity_threshold=(
-                    generation_config.diversity_identity_threshold
-                ),
-                shortlist_size=shortlist_size,
-                reference_sequences=(
-                    *reference_sequences,
-                    *selected_sequences,
-                ),
-            )
-            if cluster_reference_active:
-                ordered = _cluster_round_robin_order(
-                    tier,
-                    cluster_labels,
-                    shortlist_size=shortlist_size,
-                )
-            else:
-                ordered = _composition_diverse_order(
-                    tier,
-                    sequences,
-                    shortlist_size=shortlist_size,
-                    reference_sequences=(
-                        *reference_sequences,
-                        *selected_sequences,
-                    ),
-                )
-            ordered_tiers.append(ordered)
-            if accepted >= quota:
-                continue
-            for index in ordered:
-                if try_add(int(index)):
-                    accepted += 1
-                    if accepted >= quota:
-                        break
-        ordered_by_preference.append(np.concatenate(ordered_tiers))
-
-    if len(selected_indices) < generation_config.target_selected:
-        cursors = [0] * preference_count
-        while len(selected_indices) < generation_config.target_selected:
-            progressed = False
-            for preference, ordered in enumerate(ordered_by_preference):
-                while cursors[preference] < len(ordered):
-                    index = int(ordered[cursors[preference]])
-                    cursors[preference] += 1
-                    if try_add(index):
-                        progressed = True
-                        break
-                if len(selected_indices) >= generation_config.target_selected:
-                    break
-            if not progressed:
-                break
-
-    selected_indices = selected_indices[: generation_config.target_selected]
-    selected_sequences = selected_sequences[: generation_config.target_selected]
-    selected = np.asarray(selected_indices, dtype=np.int32)
-    selected_preferences = preferences[selected]
-    counts = [
-        int(np.count_nonzero(selected_preferences == preference))
-        for preference in range(preference_count)
-    ]
-    signature_size = generation_config.composition_signature_size
-    if signature_size == 0:
-        eligible_signatures: set[tuple[str, ...]] = set()
-        selected_signatures: set[tuple[str, ...]] = set()
-        reference_signatures: set[tuple[str, ...]] = set()
-    else:
-        eligible_signatures = {
-            _composition_signature(sequences[int(index)], signature_size)
-            for index in eligible
-        }
-        selected_signatures = {
-            _composition_signature(sequence, signature_size)
-            for sequence in selected_sequences
-        }
-        reference_signatures = {
-            _composition_signature(sequence, signature_size)
-            for sequence in reference_sequences
-        }
-    reference_clusters = list(range(len(cluster_centroids)))
-    eligible_cluster_counts = [
-        int(np.count_nonzero(cluster_labels[eligible] == cluster))
-        for cluster in reference_clusters
-    ]
-    eligible_clusters = [
-        cluster
-        for cluster, count in zip(
-            reference_clusters,
-            eligible_cluster_counts,
-        )
-        if count > 0
-    ]
-    selected_cluster_counts = [
-        int(np.count_nonzero(cluster_labels[selected] == cluster))
-        for cluster in reference_clusters
-    ]
-    eligible_largest_cluster_fraction = (
-        max(eligible_cluster_counts) / len(eligible)
-        if len(eligible) and eligible_cluster_counts
-        else 0.0
-    )
-    largest_cluster_fraction = (
-        max(selected_cluster_counts) / len(selected)
-        if len(selected) and selected_cluster_counts
-        else 0.0
-    )
-    composition_metrics = sequence_composition_metrics(selected_sequences)
-    metrics = {
-        "pool_size": len(sequences),
-        "feasible_count": int(np.count_nonzero(feasible)),
-        "quality_count": int(np.count_nonzero(quality)),
-        "strict_quality_count": int(np.count_nonzero(strict_quality)),
-        "selected_count": len(selected_indices),
-        "target_selected": generation_config.target_selected,
-        "target_reached": len(selected_indices) >= generation_config.target_selected,
-        "selected_by_preference": counts,
-        "selected_strict_quality_count": int(
-            np.count_nonzero(strict_quality[selected])
-        ),
-        "composition_signature_size": signature_size,
-        "composition_pool_factor": generation_config.composition_pool_factor,
-        "composition_cluster_count": (
-            generation_config.composition_cluster_count
-        ),
-        "composition_cluster_reference_active": cluster_reference_active,
-        "composition_reference_cluster_count": len(cluster_centroids),
-        "eligible_cluster_count": len(eligible_clusters),
-        "eligible_cluster_counts": eligible_cluster_counts,
-        "eligible_largest_cluster_fraction": (
-            eligible_largest_cluster_fraction
-        ),
-        "selected_cluster_counts": selected_cluster_counts,
-        "selected_largest_cluster_fraction": largest_cluster_fraction,
-        "eligible_composition_signature_count": len(eligible_signatures),
-        "selected_composition_signature_count": len(selected_signatures),
-        "selected_composition_signature_fraction": (
-            len(selected_signatures) / max(len(selected_indices), 1)
-        ),
-        "diversity_identity_threshold": (
-            generation_config.diversity_identity_threshold
-        ),
-        "diversity_reference_count": len(reference_sequences),
-        "composition_reference_signature_count": len(reference_signatures),
-        **{
-            f"selected_{name}": value
-            for name, value in composition_metrics.items()
-        },
-    }
-    return CandidateSelection(
-        tuple(sequences[index] for index in selected_indices),
-        objectives[selected],
-        tuple(records[index] for index in selected_indices),
-        selected_preferences,
-        scores[selected],
-        metrics,
-    )
 
 
 def _feedback_mic_values(record: Mapping[str, object]) -> np.ndarray:
@@ -1353,7 +728,7 @@ def _select_composition_constrained_feedback(
     references: Sequence[str],
     proposal_budget_exhausted: bool = False,
 ) -> CandidateSelection:
-    """Minimize total STCH with exact quotas and whole-set composition bounds.
+    """Minimize four-target minimax scores with exact quotas and composition bounds.
 
     In mixed feedback mode, diversity conflicts are added to the solver as
     pairwise cuts until the selected set is valid. A time-limited feasible
@@ -1370,15 +745,8 @@ def _select_composition_constrained_feedback(
     for sequence in references:
         diversity.add(sequence)
     eligible = []
-    ranking_scores = (
-        _four_target_feedback_scores(records, quality_config)
-        if config.species_resolved_high_performance
-        else scores
-    )
-    if config.species_resolved_high_performance:
-        high_performance_mask = _species_resolved_high_performance_mask(records, quality_config)
-    else:
-        _, high_performance_mask, _ = _candidate_quality_masks(objectives, records, quality_config)
+    ranking_scores = _four_target_feedback_scores(records, quality_config)
+    high_performance_mask = _species_resolved_high_performance_mask(records, quality_config)
     history_mode = config.historical_feedback_count > 0
     historical_mask = np.asarray([
         record.get("feedback_source") == "historical" for record in records
@@ -1415,29 +783,19 @@ def _select_composition_constrained_feedback(
     if history_mode:
         high_performance = current_high
     high_performance_target = config.high_performance_feedback_count
-    allow_shortfall = (
-        proposal_budget_exhausted and config.species_resolved_high_performance
-    )
+    allow_shortfall = proposal_budget_exhausted
     metrics: dict[str, object] = {
         "pool_size": len(sequences), "quality_count": len(indices),
         "target_selected": target, "target_reached": False,
         "selected_count": 0, "selected_by_preference": [0] * preference_count,
-        "selection_method": (
-            "constrained_four_target_minimax"
-            if config.species_resolved_high_performance
-            else "constrained_total_stch"
-        ),
+        "selection_method": "constrained_four_target_minimax",
         "solver_status": "insufficient_candidates",
         "diversity_reference_count": len(references),
         "high_performance_target": high_performance_target,
         "high_performance_effective_target": high_performance_target,
         "high_performance_quota_adapted": False,
         "proposal_budget_exhausted": proposal_budget_exhausted,
-        "high_performance_rule": (
-            "all_three_mic_le_10_hc50_ge_100"
-            if config.species_resolved_high_performance
-            else "original_broad_mic_hc50"
-        ),
+        "high_performance_rule": "all_three_mic_le_10_hc50_ge_100",
         "high_performance_eligible_count": int(np.count_nonzero(high_performance)),
         "high_performance_selected_count": 0,
     }
@@ -1715,15 +1073,10 @@ def _select_composition_constrained_feedback(
             "feedback_selection_role": roles[index] if history_mode else (
                 "high_performance"
                 if high_performance_mask[index]
-                else (
-                    "ranked_four_target"
-                    if config.species_resolved_high_performance
-                    else "stch"
-                )
+                else "ranked_four_target"
             ),
             "feedback_is_high_performance": bool(high_performance_mask[index]),
-            **({"feedback_four_target_score": float(ranking_scores[index])}
-               if config.species_resolved_high_performance else {}),
+            "feedback_four_target_score": float(ranking_scores[index]),
         }
         for index in kept
     )
@@ -1737,98 +1090,21 @@ def _select_composition_constrained_feedback(
     )
 
 
-def _normalized_feedback_length_bands(
-    length_bands: Sequence[Sequence[int | float]],
-) -> tuple[tuple[int, int, float], ...]:
-    """Validate and normalize feedback length-band targets."""
-
-    normalized: list[tuple[int, int, float]] = []
-    previous_maximum = 0
-    total_fraction = 0.0
-    for value in length_bands:
-        if len(value) != 3:
-            raise ValueError(
-                "Each feedback length band must contain minimum, maximum, "
-                "and target fraction."
-            )
-        minimum, maximum, fraction = value
-        if (
-            isinstance(minimum, bool)
-            or not isinstance(minimum, Integral)
-            or isinstance(maximum, bool)
-            or not isinstance(maximum, Integral)
-        ):
-            raise TypeError("Feedback length limits must be integers.")
-        minimum = int(minimum)
-        maximum = int(maximum)
-        fraction = float(fraction)
-        if minimum <= previous_maximum or maximum < minimum:
-            raise ValueError(
-                "Feedback length bands must be ordered, non-overlapping, "
-                "and non-empty."
-            )
-        if not math.isfinite(fraction) or fraction <= 0.0:
-            raise ValueError(
-                "Feedback length-band fractions must be positive and finite."
-            )
-        normalized.append((minimum, maximum, fraction))
-        previous_maximum = maximum
-        total_fraction += fraction
-    if not normalized:
-        raise ValueError("At least one feedback length band is required.")
-    if not math.isclose(total_fraction, 1.0, rel_tol=0.0, abs_tol=1e-9):
-        raise ValueError("Feedback length-band fractions must sum to one.")
-    return tuple(normalized)
-
-
-def _feedback_band_targets(
-    target_count: int,
-    length_bands: Sequence[tuple[int, int, float]],
-) -> tuple[int, ...]:
-    """Allocate an exact integer target by largest fractional remainder."""
-
-    _positive_integer("target_count", target_count)
-    raw_targets = [target_count * fraction for _, _, fraction in length_bands]
-    targets = [int(math.floor(value)) for value in raw_targets]
-    remainder = target_count - sum(targets)
-    order = sorted(
-        range(len(length_bands)),
-        key=lambda index: (-(raw_targets[index] - targets[index]), index),
-    )
-    for index in order[:remainder]:
-        targets[index] += 1
-    return tuple(targets)
-
-
 def select_feedback_candidates(
     pool: CandidatePool,
     *,
     quality_config: CandidateQualityConfig,
     generation_config: CandidateGenerationConfig,
     preference_count: int,
-    length_bands: Sequence[Sequence[int | float]] = (),
     diversity_reference_sequences: Sequence[str] = (),
     constraint_config: ConstraintConfig | None = None,
     composition_cluster_centroids: np.ndarray | None = None,
     cluster_cap_fraction: float = 1.0,
-    rank_by_stch: bool = False,
     proposal_budget_exhausted: bool = False,
 ) -> CandidateSelection:
-    """Select feedback candidates with a global cluster cap.
-
-    STCH mode ranks all hard-feasible candidates without property gates.
-    Empty length_bands impose no length quotas. Explicit bands in legacy mode
-    are supported for reproducing older experiments.
-    Exhausting the proposal budget permits a smaller species-resolved
-    high-performance quota, but never a smaller total feedback set.
-    """
+    """Select formal STCH feedback with quotas, diversity and composition bounds."""
 
     constraints = constraint_config or ConstraintConfig()
-    bands = (
-        _normalized_feedback_length_bands(length_bands)
-        if length_bands
-        else ((constraints.min_length, constraints.max_length, 1.0),)
-    )
     cluster_cap_fraction = float(cluster_cap_fraction)
     if (
         not math.isfinite(cluster_cap_fraction)
@@ -1843,332 +1119,13 @@ def select_feedback_candidates(
         raise ValueError(
             "A feedback cluster cap requires fixed composition centroids."
         )
-    if rank_by_stch:
-        if length_bands:
-            raise ValueError("STCH feedback ranking does not use length quotas.")
-        if generation_config.feedback_composition_limits:
-            return _select_composition_constrained_feedback(
-                pool, config=generation_config, quality_config=quality_config,
-                preference_count=preference_count,
-                constraints=constraints, centroids=centroids,
-                cluster_cap_fraction=cluster_cap_fraction,
-                references=diversity_reference_sequences,
-                proposal_budget_exhausted=proposal_budget_exhausted,
-            )
-        selection = select_candidates(
-            pool,
-            quality_config=quality_config,
-            generation_config=generation_config,
-            preference_count=preference_count,
-            diversity_reference_sequences=diversity_reference_sequences,
-            constraint_config=constraints,
-            composition_cluster_centroids=centroids,
-            feedback_ranking=True,
-            cluster_cap_fraction=cluster_cap_fraction,
-        )
-        sequences, _, records, _, _ = pool.arrays()
-        eligible_sequences = [
-            sequence for sequence, record in zip(sequences, records)
-            if _basic_feasible_mask((record,))[0]
-            and evaluate_sequence(sequence, constraints).feasible
-        ]
-        metrics = {
-            **selection.metrics,
-            "feedback_ranking": "stch",
-            "feedback_length_quotas_enabled": False,
-            "feedback_length_target": {},
-            "feedback_cluster_cap_fraction": cluster_cap_fraction,
-            "feedback_cluster_cap_count": math.ceil(
-                generation_config.target_selected * cluster_cap_fraction
-            ),
-            "feedback_count_after_cap": len(selection.sequences),
-            "feedback_length_distribution": {
-                str(length): sum(len(sequence) == length for sequence in selection.sequences)
-                for length in sorted({len(sequence) for sequence in selection.sequences})
-            },
-            "feedback_eligible_length_distribution": {
-                str(length): sum(len(sequence) == length for sequence in eligible_sequences)
-                for length in sorted({len(sequence) for sequence in eligible_sequences})
-            },
-        }
-        return replace(selection, metrics=metrics)
-    targets = _feedback_band_targets(
-        generation_config.target_selected,
-        bands,
-    )
-    references = list(
-        dict.fromkeys(
-            str(sequence).strip().upper()
-            for sequence in diversity_reference_sequences
-            if str(sequence).strip()
-        )
-    )
-    selections: list[CandidateSelection] = []
-    for (minimum, maximum, _), target in zip(bands, targets):
-        if target == 0:
-            continue
-        selection = select_candidates(
-            pool.length_subset(minimum, maximum),
-            quality_config=quality_config,
-            generation_config=replace(
-                generation_config,
-                target_selected=target,
-            ),
-            preference_count=preference_count,
-            diversity_reference_sequences=references,
-            constraint_config=constraint_config,
-            composition_cluster_centroids=composition_cluster_centroids,
-            cluster_coverage_across_quality_tiers=True,
-        )
-        selections.append(selection)
-        references.extend(selection.sequences)
-
-    selected_count = sum(len(selection.sequences) for selection in selections)
-    shortfall = generation_config.target_selected - selected_count
-    if shortfall > 0:
-        allowed_pool = pool.length_subset(bands[0][0], bands[-1][1])
-        backfill = select_candidates(
-            allowed_pool,
-            quality_config=quality_config,
-            generation_config=replace(
-                generation_config,
-                target_selected=shortfall,
-            ),
-            preference_count=preference_count,
-            diversity_reference_sequences=references,
-            constraint_config=constraint_config,
-            composition_cluster_centroids=composition_cluster_centroids,
-            cluster_coverage_across_quality_tiers=True,
-        )
-        selections.append(backfill)
-
-    selected_sequences = tuple(
-        sequence
-        for selection in selections
-        for sequence in selection.sequences
-    )
-    if len(set(selected_sequences)) != len(selected_sequences):
-        raise RuntimeError("Feedback selection produced duplicate sequences.")
-    if selections:
-        selected_objectives = np.concatenate(
-            [selection.objectives for selection in selections],
-            axis=0,
-        )
-        selected_preferences = np.concatenate(
-            [selection.preference_indices for selection in selections]
-        )
-        selected_scores = np.concatenate(
-            [selection.scores for selection in selections]
-        )
-    else:
-        selected_objectives = np.empty((0, 2), dtype=np.float64)
-        selected_preferences = np.empty(0, dtype=np.int32)
-        selected_scores = np.empty(0, dtype=np.float64)
-
-    def band_label(sequence: str) -> str:
-        for minimum, maximum, _ in bands:
-            if minimum <= len(sequence) <= maximum:
-                return f"{minimum}-{maximum}"
-        raise RuntimeError("Selected feedback sequence is outside configured bands.")
-
-    selected_records = tuple(
-        {
-            **record,
-            "feedback_length_band": band_label(sequence),
-        }
-        for selection in selections
-        for sequence, record in zip(selection.sequences, selection.records)
-    )
-    labels = [f"{minimum}-{maximum}" for minimum, maximum, _ in bands]
-    target_by_band = dict(zip(labels, targets))
-    cluster_cap_count = int(
-        math.ceil(
-            generation_config.target_selected * cluster_cap_fraction
-        )
-    )
-    cluster_cap_count_by_band = {
-        label: int(math.ceil(target_by_band[label] * cluster_cap_fraction))
-        for label in labels
-    }
-    cluster_labels_before_cap = _composition_cluster_labels(
-        selected_sequences,
-        np.arange(len(selected_sequences), dtype=np.int32),
-        centroids=centroids,
-        constraints=constraint_config or ConstraintConfig(),
-    )
-    cluster_counts_before_cap = [
-        int(np.count_nonzero(cluster_labels_before_cap == cluster))
-        for cluster in range(len(centroids))
-    ]
-    kept_positions: list[int] = []
-    running_cluster_counts = [0] * len(centroids)
-    running_band_cluster_counts = {
-        (label, cluster): 0
-        for label in labels
-        for cluster in range(len(centroids))
-    }
-    for position, cluster in enumerate(cluster_labels_before_cap):
-        cluster_index = int(cluster)
-        label = band_label(selected_sequences[position])
-        if (
-            cluster_index >= 0
-            and (
-                running_cluster_counts[cluster_index] >= cluster_cap_count
-                or running_band_cluster_counts[(label, cluster_index)]
-                >= cluster_cap_count_by_band[label]
-            )
-        ):
-            continue
-        kept_positions.append(position)
-        if cluster_index >= 0:
-            running_cluster_counts[cluster_index] += 1
-            running_band_cluster_counts[(label, cluster_index)] += 1
-    kept = np.asarray(kept_positions, dtype=np.int32)
-    removed_by_cluster_cap = len(selected_sequences) - len(kept)
-    selected_sequences = tuple(selected_sequences[int(index)] for index in kept)
-    selected_objectives = selected_objectives[kept]
-    selected_preferences = selected_preferences[kept]
-    selected_scores = selected_scores[kept]
-    selected_records = tuple(selected_records[int(index)] for index in kept)
-
-    sequences, objectives, records, _, _ = pool.arrays()
-    feasible, quality, strict_quality = _candidate_quality_masks(
-        objectives,
-        records,
-        quality_config,
-    )
-    within_bands = np.asarray(
-        [
-            any(minimum <= len(sequence) <= maximum for minimum, maximum, _ in bands)
-            for sequence in sequences
-        ],
-        dtype=bool,
-    )
-    selected_lookup = {sequence: index for index, sequence in enumerate(sequences)}
-    selected_indices = np.asarray(
-        [selected_lookup[sequence] for sequence in selected_sequences],
-        dtype=np.int32,
-    )
-    selected_cluster_labels = _composition_cluster_labels(
-        selected_sequences,
-        np.arange(len(selected_sequences), dtype=np.int32),
-        centroids=centroids,
-        constraints=constraint_config or ConstraintConfig(),
-    )
-    eligible = np.flatnonzero(quality & within_bands)
-    eligible_cluster_labels = _composition_cluster_labels(
-        sequences,
-        eligible,
-        centroids=centroids,
-        constraints=constraint_config or ConstraintConfig(),
-    )
-    cluster_indices = range(len(centroids))
-    selected_cluster_counts = [
-        int(np.count_nonzero(selected_cluster_labels == cluster))
-        for cluster in cluster_indices
-    ]
-    eligible_cluster_counts = [
-        int(np.count_nonzero(eligible_cluster_labels[eligible] == cluster))
-        for cluster in cluster_indices
-    ]
-    actual_by_band = {
-        label: sum(
-            band_label(sequence) == label for sequence in selected_sequences
-        )
-        for label in labels
-    }
-    missing_by_band = {
-        label: max(0, target_by_band[label] - actual_by_band[label])
-        for label in labels
-    }
-    composition_metrics = sequence_composition_metrics(selected_sequences)
-    amino_acid_fractions = composition_metrics["amino_acid_fractions"]
-    ryw_fraction = sum(
-        float(amino_acid_fractions[residue]) for residue in "RYW"
-    )
-    selected_strict_count = int(
-        np.count_nonzero(strict_quality[selected_indices])
-    )
-    selected_by_preference = [
-        int(np.count_nonzero(selected_preferences == preference))
-        for preference in range(preference_count)
-    ]
-    metrics: dict[str, object] = {
-        "pool_size": len(sequences),
-        "feasible_count": int(np.count_nonzero(feasible)),
-        "quality_count": int(np.count_nonzero(quality & within_bands)),
-        "strict_quality_count": int(
-            np.count_nonzero(strict_quality & within_bands)
-        ),
-        "selected_count": len(selected_sequences),
-        "target_selected": generation_config.target_selected,
-        "target_reached": (
-            len(selected_sequences) >= generation_config.target_selected
-        ),
-        "selected_by_preference": selected_by_preference,
-        "selected_strict_quality_count": selected_strict_count,
-        "feedback_length_quotas_enabled": bool(length_bands),
-        "feedback_length_distribution": {
-            str(length): sum(len(sequence) == length for sequence in selected_sequences)
-            for length in sorted({len(sequence) for sequence in selected_sequences})
-        },
-        "feedback_eligible_length_distribution": {
-            str(length): sum(len(sequences[index]) == length for index in eligible)
-            for length in sorted({len(sequences[index]) for index in eligible})
-        },
-        "feedback_length_target": target_by_band if length_bands else {},
-        "feedback_length_actual": actual_by_band,
-        "feedback_missing_length_bands": missing_by_band if length_bands else {},
-        "feedback_outside_length_bands_quality_count": int(
-            np.count_nonzero(quality & ~within_bands)
-        ),
-        "feedback_eligible_cluster_counts": eligible_cluster_counts,
-        "feedback_cluster_counts": selected_cluster_counts,
-        "feedback_cluster_counts_before_cap": cluster_counts_before_cap,
-        "feedback_cluster_cap_fraction": cluster_cap_fraction,
-        "feedback_cluster_cap_count": cluster_cap_count,
-        "feedback_cluster_cap_count_by_length_band": (
-            cluster_cap_count_by_band if length_bands else {}
-        ),
-        "feedback_cluster_cap_removed_count": removed_by_cluster_cap,
-        "feedback_count_after_cap": len(selected_sequences),
-        "feedback_largest_cluster_fraction": (
-            max(selected_cluster_counts) / len(selected_sequences)
-            if selected_cluster_counts and selected_sequences
-            else 0.0
-        ),
-        "feedback_actual_largest_cluster_fraction": (
-            max(selected_cluster_counts) / len(selected_sequences)
-            if selected_cluster_counts and selected_sequences
-            else 0.0
-        ),
-        "feedback_missing_clusters": [
-            cluster
-            for cluster, count in enumerate(selected_cluster_counts)
-            if count == 0
-        ],
-        "feedback_strict_count": selected_strict_count,
-        "feedback_near_threshold_count": (
-            len(selected_sequences) - selected_strict_count
-        ),
-        "feedback_ryw_fraction": ryw_fraction,
-        "composition_cluster_reference_active": bool(len(centroids)),
-        "composition_reference_cluster_count": len(centroids),
-        "diversity_reference_count": len(
-            tuple(dict.fromkeys(diversity_reference_sequences))
-        ),
-        **{
-            f"selected_{name}": value
-            for name, value in composition_metrics.items()
-        },
-    }
-    return CandidateSelection(
-        selected_sequences,
-        selected_objectives,
-        selected_records,
-        selected_preferences,
-        selected_scores,
-        metrics,
+    return _select_composition_constrained_feedback(
+        pool, config=generation_config, quality_config=quality_config,
+        preference_count=preference_count,
+        constraints=constraints, centroids=centroids,
+        cluster_cap_fraction=cluster_cap_fraction,
+        references=diversity_reference_sequences,
+        proposal_budget_exhausted=proposal_budget_exhausted,
     )
 
 
@@ -2180,5 +1137,4 @@ __all__ = [
     "fit_composition_cluster_reference",
     "select_feedback_candidates",
     "sequence_composition_metrics",
-    "select_candidates",
 ]

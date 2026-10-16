@@ -1,15 +1,44 @@
 from __future__ import annotations
 
 from hashlib import sha256
+from dataclasses import asdict, is_dataclass
 import json
+import math
 import os
 import shutil
+from numbers import Integral
 from pathlib import Path
 from typing import Any, Mapping
+
+import numpy as np
 
 
 OUTPUT_ROOT_VARIABLE = "${AMP_OUTPUT_ROOT}"
 RESERVED_FINAL_SAMPLING_SEEDS = (3201, 3202, 3203)
+
+
+def to_jsonable(
+    value: Any, *, null_nonfinite: bool = True, convert_dataclasses: bool = True,
+) -> Any:
+    """Convert records while preserving the cache's NumPy/NaN representation."""
+    if isinstance(value, (np.ndarray, np.generic)):
+        value = value.tolist() if isinstance(value, np.ndarray) else value.item()
+        if not null_nonfinite:
+            return value
+    if isinstance(value, float) and null_nonfinite and not math.isfinite(value):
+        return None
+    if convert_dataclasses and is_dataclass(value):
+        value = asdict(value)
+    if isinstance(value, Mapping):
+        return {
+            str(key): to_jsonable(item, null_nonfinite=null_nonfinite,
+                                  convert_dataclasses=convert_dataclasses)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [to_jsonable(item, null_nonfinite=null_nonfinite,
+                           convert_dataclasses=convert_dataclasses) for item in value]
+    return value
 
 
 def derive_generator_seeds(master_seed: int) -> dict[str, int]:
@@ -46,6 +75,47 @@ def load_config(path: str | Path) -> tuple[dict[str, Any], Path]:
     return config, base_dir
 
 
+def validate_feedback_config(
+    generation: Mapping[str, Any], update: Mapping[str, Any],
+) -> None:
+    """Check proposal budgets and feedback quotas before training or generation."""
+    if update.get("generated_feedback_only", True) is not True or update.get("empirical_replay_fraction", 0.0) != 0.0:
+        raise ValueError("Only generated-feedback VAE updates are supported.")
+    target = generation.get("target_selected", 1000)
+    budget = generation.get("max_proposals", 20_000)
+    minimum = generation.get("min_feasible_before_selection", 1)
+    history = generation.get("historical_feedback_count", 0)
+    high_performance = generation.get("high_performance_feedback_count", 0)
+    for name, value, lower in (
+        ("target_selected", target, 1), ("max_proposals", budget, 1),
+        ("min_feasible_before_selection", minimum, 1),
+        ("historical_feedback_count", history, 0),
+        ("high_performance_feedback_count", high_performance, 0),
+    ):
+        if isinstance(value, bool) or not isinstance(value, Integral) or value < lower:
+            raise ValueError(f"{name} must be an integer >= {lower}.")
+    if budget < max(target, minimum):
+        raise ValueError("max_proposals must cover target_selected and min_feasible_before_selection.")
+    if history >= target or high_performance > target - history:
+        raise ValueError("Current and historical feedback quotas must fit target_selected.")
+    for name in ("species_resolved_high_performance", "feedback_composition_limits"):
+        value = generation.get(name, True)
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be boolean.")
+        if not value:
+            raise ValueError("Formal species-resolved selection requires constrained feedback.")
+    if high_performance < 1:
+        raise ValueError("Formal feedback requires a positive high-performance target.")
+    fixed = update.get("fixed_feedback_count", 2000)
+    if (
+        isinstance(fixed, bool) or not isinstance(fixed, Integral) or fixed != target
+    ):
+        raise ValueError("fixed_feedback_count must match generation.target_selected.")
+    fraction = float(update.get("historical_candidate_fraction", 0.5))
+    if not math.isfinite(fraction) or not 0 <= fraction < 1 or round(target * fraction) != history:
+        raise ValueError("VAE historical fraction must match the historical feedback quota.")
+
+
 def resolve_path(base_dir: Path, value: str | Path) -> Path:
     raw_path = os.fspath(value)
     if raw_path == OUTPUT_ROOT_VARIABLE or raw_path.startswith(
@@ -55,13 +125,25 @@ def resolve_path(base_dir: Path, value: str | Path) -> Path:
         if not output_root:
             raise ValueError(
                 "AMP_OUTPUT_ROOT must be set when a configured path starts with "
-                f"{OUTPUT_ROOT_VARIABLE}. Use run.sh or run_stage.sh."
+                f"{OUTPUT_ROOT_VARIABLE}. Use run.sh."
             )
         raw_path = raw_path.replace(OUTPUT_ROOT_VARIABLE, output_root, 1)
     path = Path(raw_path)
-    if path.is_absolute():
-        return path
-    return (base_dir / path).resolve()
+    resolved = path if path.is_absolute() else (base_dir / path).resolve()
+    # Saved experiment configs can still name inputs from before consolidation.
+    if not resolved.exists():
+        try:
+            relative = resolved.relative_to(base_dir.resolve()).as_posix()
+        except ValueError:
+            return resolved
+        relocated = {
+            "data/property_predictor/qmap/dbaasp.json": "data/dbaasp.json",
+            "data/property_predictor/labels_esampmic/mic.csv": "data/property_predictor/labels/mic.csv",
+            "data/property_predictor/splits_esampmic/mic_official_split.csv": "data/property_predictor/labels/mic_official_split.csv",
+        }.get(relative)
+        if relocated is not None:
+            return (base_dir / relocated).resolve()
+    return resolved
 
 
 def file_digest(path: Path) -> str:

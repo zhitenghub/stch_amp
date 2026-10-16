@@ -20,11 +20,8 @@
   "vae": {
     "encoder_path": "${AMP_OUTPUT_ROOT}/training/vae/encoder.keras",
     "decoder_path": "${AMP_OUTPUT_ROOT}/training/vae/decoder.keras",
-    "replay_csv": "data/pretraining/uniref-cropped.csv",
-    "sequence_column": "sequence",
     "latent_dim": 64,
     "temperature": 0.85,
-    "replay_pool_size": 4096,
     "latent_center_count": 256,
     "local_fraction": 0.5,
     "local_scale": 0.35
@@ -55,7 +52,6 @@
       "uncertainty_weight": 1,
       "ood_penalty_weight": 0.25,
       "support_k": 5,
-      "mic_guidance_aggregation": "smooth_worst",
       "mic_worst_temperature": 0.05
     }
   },
@@ -71,7 +67,6 @@
     "max_hydrophobic_fraction": 0.75,
     "min_net_charge": -2,
     "max_net_charge": 8,
-    "repair_rounds": 12,
     "max_rkw_fraction": 0.5,
     "max_trp_fraction": 0.15,
     "max_charge_density": 0.4
@@ -86,7 +81,6 @@
     "feedback_selection_interval_batches": 4,
     "max_proposals": 50000,
     "diversity_identity_threshold": 0.65,
-    "feedback_composition_limits": true,
     "recent_feedback_cycles": 3,
     "feedback_max_rkw_fraction": 0.3,
     "feedback_max_trp_fraction": 0.05,
@@ -97,21 +91,17 @@
     "feedback_solver_time_limit": 30,
     "prefer_short_sequences": true,
     "preferred_max_length": 30,
-    "composition_signature_size": 2,
-    "composition_pool_factor": 4,
     "composition_cluster_count": 8,
-    "composition_reference_path": "data/property_predictor/qmap/dbaasp.json",
+    "composition_reference_path": "data/dbaasp.json",
     "seed": 2029,
-    "high_performance_feedback_count": 1000,
-    "species_resolved_high_performance": true
+    "high_performance_feedback_count": 1000
   },
   "final_harvest": {
     "sampling_mode": "mixed",
     "enabled": true,
     "target_candidates": 10000,
     "max_proposals": 30000,
-    "only_on_converged": true,
-    "automatic_global_selection": false
+    "only_on_converged": true
   },
   "candidate_selection": {
     "max_robust_broad_log10_mic": 1,
@@ -166,7 +156,6 @@
     "max_length": 40,
     "feedback_max_length": 40,
     "feedback_cluster_cap_fraction": 0.3,
-    "feedback_rank_by_stch": true,
     "feedback_max_run_length": 3,
     "beta": 0.05,
     "property_loss_weight": 0.1,
@@ -174,11 +163,7 @@
     "epochs": 3,
     "batch_size": 256,
     "fixed_feedback_count": 2000,
-    "generated_feedback_only": true,
-    "current_candidate_fraction": 0.5,
     "historical_candidate_fraction": 0.5,
-    "no_history_current_candidate_fraction": 0.5,
-    "min_training_size": 2000,
     "validation_fraction": 0.1,
     "seed": 27,
     "temperature": 0.85,

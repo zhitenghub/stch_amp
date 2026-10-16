@@ -424,6 +424,7 @@ def optimize_latents(
     if not math.isfinite(initial_loss):
         raise ValueError("Initial latent guidance loss must be finite.")
     best_loss = initial_loss
+    early_stop_reference_loss = initial_loss
     best_values = tf.identity(initial)
     best_tokens = initial_tokens
     best_metrics = initial_metrics
@@ -474,15 +475,26 @@ def optimize_latents(
             break
         if step in checkpoints:
             captured_latents[step] = np.asarray(variable.numpy(), dtype=np.float32)
-        relative_improvement = (best_loss - final_loss) / max(abs(best_loss), 1e-8)
-        significant = final_loss < best_loss and relative_improvement >= config.min_relative_improvement
-        stagnant_count = 0 if significant else stagnant_count + 1
         if final_loss < best_loss:
             best_loss = final_loss
             best_values = tf.identity(variable)
             best_tokens = token_tensor.numpy()
             best_metrics = metrics
             best_step = step
+        # Preserve every improvement, but accumulate small gains until the
+        # early-stopping reference has improved by the configured threshold.
+        relative_improvement = (early_stop_reference_loss - best_loss) / max(
+            abs(early_stop_reference_loss), 1e-8,
+        )
+        significant = (
+            best_loss < early_stop_reference_loss
+            and relative_improvement >= config.min_relative_improvement
+        )
+        if significant:
+            early_stop_reference_loss = best_loss
+            stagnant_count = 0
+        else:
+            stagnant_count += 1
         history.append(
             TchebycheffStep(
                 step=int(step),

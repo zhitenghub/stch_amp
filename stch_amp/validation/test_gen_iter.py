@@ -8,6 +8,7 @@ import pytest
 import stch_amp.gen_iter as pipeline
 from stch_amp.gen_iter import (
     VAEPopulationResult,
+    _known_kwargs,
     _write_scored_batch,
     generate_fixed_vae_samples,
 )
@@ -19,6 +20,40 @@ from stch_amp.vae.tchebycheff import (
     TchebycheffConfig,
     TchebycheffStep,
 )
+
+
+def test_formal_snapshots_accept_retired_defaults_and_reject_other_strategies():
+    from stch_amp.generation.candidate_selection import CandidateGenerationConfig
+    from stch_amp.generation.pipeline import FinalHarvestConfig
+    from stch_amp.generation.progress import IterationStopConfig
+    from stch_amp.predictors.property_model import RobustObjectiveConfig
+
+    cases = (
+        (RobustObjectiveConfig, {"mic_guidance_aggregation": "smooth_worst",
+                               "hc50_saturate_at_target": False,
+                               "mic_uncertainty_gradient": True}),
+        (CandidateGenerationConfig, {"composition_signature_size": 2,
+                                     "composition_pool_factor": 4,
+                                     "species_resolved_high_performance": True,
+                                     "feedback_composition_limits": True}),
+        (FinalHarvestConfig, {"automatic_global_selection": False}),
+        (IterationStopConfig, {"monitor_mode": "legacy", "monitor_queue_path": None}),
+    )
+    for cls, retired in cases:
+        assert cls(**_known_kwargs(cls, retired)) == cls()
+        with pytest.raises(ValueError, match="Unknown"):
+            _known_kwargs(cls, {"unrecognized_setting": 1})
+    for cls, retired in (
+        (RobustObjectiveConfig, {"mic_guidance_aggregation": "mean_weakest"}),
+        (RobustObjectiveConfig, {"hc50_saturate_at_target": True}),
+        (RobustObjectiveConfig, {"mic_uncertainty_gradient": False}),
+        (CandidateGenerationConfig, {"species_resolved_high_performance": False}),
+        (FinalHarvestConfig, {"automatic_global_selection": True}),
+        (IterationStopConfig, {"monitor_mode": "whole_batch"}),
+        (IterationStopConfig, {"monitor_queue_path": "queue.npz"}),
+    ):
+        with pytest.raises(ValueError, match="no longer supports"):
+            _known_kwargs(cls, retired)
 
 
 def _save_toy_decoder(
@@ -388,6 +423,13 @@ def test_scored_batch_writes_two_objectives_and_quality_flags(tmp_path):
     assert rows[2]["target_property_rule_met"] == "True"
     assert rows[2]["mic_uncertainty_rule_met"] == "False"
     assert rows[2]["target_quality_candidate"] == "False"
+    assert _write_scored_batch(
+        None, batch, CandidateQualityConfig(
+            max_robust_broad_log10_mic=0.0,
+            max_broad_log10_mic_uncertainty=0.35,
+        ),
+    ) == metrics
+    assert {item.name for item in tmp_path.iterdir()} == {"scored.csv"}
 
 
 def test_scored_batch_marks_infeasible_unpredicted_sequence_as_low_quality(
@@ -425,5 +467,3 @@ def test_scored_batch_marks_infeasible_unpredicted_sequence_as_low_quality(
     assert row["mic_uncertainty_rule_met"] == "False"
     assert row["support_region_rule_met"] == "False"
     assert row["target_quality_candidate"] == "False"
-
-

@@ -260,14 +260,10 @@ class SequenceVAE(keras.Model):
     def call(self, tokens: tf.Tensor | dict[str, tf.Tensor], training: bool = False) -> tf.Tensor:
         """Build and evaluate reconstruction logits, including under distribution."""
 
-        conditions = tokens.get("conditions") if isinstance(tokens, dict) else None
         tokens = tokens["tokens"] if isinstance(tokens, dict) else tokens
         z_mean, _, z = self.encoder(tokens, training=training)
         latent = z if training else z_mean
-        inputs = [latent, conditions] if len(self.decoder.inputs) == 2 else latent
-        if len(self.decoder.inputs) == 2 and conditions is None:
-            raise ValueError("Conditional VAE requires explicit conditions.")
-        return self.decoder(inputs, training=training)
+        return self.decoder(latent, training=training)
 
     @property
     def metrics(self) -> list[keras.metrics.Metric]:
@@ -284,14 +280,10 @@ class SequenceVAE(keras.Model):
         *,
         training: bool,
     ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor]:
-        conditions = data.get("conditions") if isinstance(data, dict) else None
         data = data["tokens"] if isinstance(data, dict) else data
         z_mean, z_log_var, z = self.encoder(data, training=training)
         decoder_latent = z if training else z_mean
-        inputs = [decoder_latent, conditions] if len(self.decoder.inputs) == 2 else decoder_latent
-        if len(self.decoder.inputs) == 2 and conditions is None:
-            raise ValueError("Conditional VAE requires explicit conditions.")
-        logits = self.decoder(inputs, training=training)
+        logits = self.decoder(decoder_latent, training=training)
         residue_loss, terminal_loss, terminal_present, residue_accuracy, terminal_accuracy = reconstruction_terms(data, logits)
         per_sequence_reconstruction = tf.where(
             terminal_present,
@@ -420,7 +412,6 @@ def build_sequence_vae(
     beta: float = 0.02,
     dropout: float = 0.1,
     residue_weight: float = 0.5,
-    condition_dim: int = 0,
 ) -> tuple[SequenceVAE, keras.Model, keras.Model]:
     """Build a compact Transformer encoder and non-autoregressive decoder."""
 
@@ -462,22 +453,12 @@ def build_sequence_vae(
         name="transformer_encoder",
     )
 
-    if condition_dim not in (0, 6):
-        raise ValueError("condition_dim must be 0 or 6 (SA/EC/PA flags and masks).")
     latent_inputs = keras.Input(shape=(latent_dim,), name="z_sampling")
-    decoder_inputs = latent_inputs
-    conditioned_latent = latent_inputs
-    if condition_dim:
-        condition_inputs = keras.Input(shape=(condition_dim,), name="activity_conditions")
-        shift = layers.Dense(latent_dim, use_bias=False, kernel_initializer="zeros",
-                             name="condition_shift")(condition_inputs)
-        conditioned_latent = layers.Add(name="conditioned_latent")([latent_inputs, shift])
-        decoder_inputs = [latent_inputs, condition_inputs]
     states = layers.Dense(
         max_length * model_dim,
         activation="gelu",
         name="decoder_seed",
-    )(conditioned_latent)
+    )(latent_inputs)
     states = layers.Reshape((max_length, model_dim), name="decoder_reshape")(
         states
     )
@@ -500,24 +481,10 @@ def build_sequence_vae(
         name="decoder_output_norm",
     )(states)
     decoder_outputs = layers.Dense(VOCAB_SIZE, name="token_logits")(states)
-    decoder = keras.Model(decoder_inputs, decoder_outputs, name="transformer_decoder")
+    decoder = keras.Model(latent_inputs, decoder_outputs, name="transformer_decoder")
 
     vae = SequenceVAE(encoder, decoder, beta=beta, residue_weight=residue_weight, name="transformer_sequence_vae")
     return vae, encoder, decoder
-
-
-def inherit_decoder_weights(target: keras.Model, source: keras.Model) -> None:
-    """Copy existing decoder layers; only a new zero-initialized shift may be absent."""
-    source_layers = {layer.name: layer for layer in source.layers}
-    for layer in target.layers:
-        if not layer.weights:
-            continue
-        original = source_layers.get(layer.name)
-        if original is None:
-            if layer.name != "condition_shift":
-                raise ValueError(f"Missing pretrained decoder layer: {layer.name}")
-            continue
-        layer.set_weights(original.get_weights())
 
 
 def load_encoder(path: str) -> keras.Model:

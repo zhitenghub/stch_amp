@@ -7,7 +7,66 @@ import pytest
 
 from stch_amp.config_io import (
     derive_generator_seeds, file_digest, load_config, prepare_predictor_run, resolve_path,
+    validate_feedback_config,
 )
+
+
+def test_json_conversion_preserves_record_and_cache_policies():
+    from dataclasses import dataclass
+    import numpy as np
+    from stch_amp.gen_iter import _jsonable
+    from stch_amp.generation.candidate_evaluator import _to_jsonable
+    from stch_amp.vae.vae_update import _json_safe
+
+    @dataclass
+    class Record:
+        values: object
+
+    values = {7: (np.array([np.nan, np.inf, 2.]), np.float64(-np.inf))}
+    expected = {"7": [[None, None, 2.], None]}
+    assert _jsonable(Record(values)) == {"values": expected}
+    assert _json_safe(values) == expected
+    assert _json_safe(Record(values)).values is values
+    assert json.dumps(_to_jsonable(Record(values)), sort_keys=True) == (
+        '{"values": {"7": [[NaN, Infinity, 2.0], -Infinity]}}'
+    )
+
+
+def test_feedback_config_accepts_consistent_custom_quotas():
+    generation = {
+        "target_selected": 1200, "historical_feedback_count": 400,
+        "high_performance_feedback_count": 800,
+        "species_resolved_high_performance": True, "feedback_composition_limits": True,
+        "min_feasible_before_selection": 6000, "max_proposals": 24000,
+    }
+    update = {
+        "fixed_feedback_count": 1200,
+        "historical_candidate_fraction": 1 / 3,
+    }
+    validate_feedback_config(generation, update)
+
+
+@pytest.mark.parametrize(("section", "key", "value", "message"), [
+    ("generation", "max_proposals", 1999, "max_proposals"),
+    ("generation", "min_feasible_before_selection", 50001, "max_proposals"),
+    ("generation", "target_selected", True, "target_selected"),
+    ("generation", "historical_feedback_count", 2000, "quotas"),
+    ("generation", "high_performance_feedback_count", 1001, "quotas"),
+    ("generation", "species_resolved_high_performance", False, "species-resolved"),
+    ("generation", "feedback_composition_limits", False, "constrained feedback"),
+    ("generation", "feedback_composition_limits", 1, "boolean"),
+    ("vae_update", "fixed_feedback_count", 1000, "fixed_feedback_count"),
+    ("vae_update", "fixed_feedback_count", None, "fixed_feedback_count"),
+    ("vae_update", "historical_candidate_fraction", 0.25, "historical fraction"),
+    ("vae_update", "historical_candidate_fraction", float("nan"), "historical fraction"),
+])
+def test_feedback_config_rejects_inconsistent_quotas(section, key, value, message):
+    from pathlib import Path
+
+    config = json.loads((Path(__file__).parents[1] / "configs/iterative_generation.json").read_text())
+    config[section][key] = value
+    with pytest.raises((ValueError, TypeError), match=message):
+        validate_feedback_config(config["generation"], config["vae_update"])
 
 
 def test_project_root_is_resolved_relative_to_config_file(tmp_path):
@@ -36,6 +95,24 @@ def test_config_without_project_root_keeps_legacy_resolution(tmp_path):
     _, base_dir = load_config(config_path)
 
     assert base_dir == tmp_path.resolve()
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("data/property_predictor/qmap/dbaasp.json", "data/dbaasp.json"),
+    ("data/property_predictor/labels_esampmic/mic.csv", "data/property_predictor/labels/mic.csv"),
+    ("data/property_predictor/splits_esampmic/mic_official_split.csv", "data/property_predictor/labels/mic_official_split.csv"),
+])
+def test_saved_input_paths_follow_data_migration(tmp_path, old, new):
+    destination = tmp_path / new
+    destination.parent.mkdir(parents=True)
+    destination.write_text("original input\n")
+    assert resolve_path(tmp_path, old) == destination
+    assert resolve_path(tmp_path, tmp_path / old) == destination
+    # A still-present historical source takes precedence over relocation.
+    original = tmp_path / old
+    original.parent.mkdir(parents=True, exist_ok=True)
+    original.write_text("historical input\n")
+    assert resolve_path(tmp_path, old) == original
 
 
 @pytest.mark.parametrize("value", ["", "   ", 3])

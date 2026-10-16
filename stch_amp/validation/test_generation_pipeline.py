@@ -43,7 +43,6 @@ def test_formal_feedback_continues_until_quota_or_proposal_cap():
     assert generation.target_selected == 2000
     assert generation.historical_feedback_count == 1000
     assert generation.max_proposals == 50000
-    assert config["vae_update"]["generated_feedback_only"] is True
     assert config["vae_update"]["fixed_feedback_count"] == 2000
     assert generation.high_performance_feedback_count == 1000
     assert generation.min_feasible_before_selection == 10000
@@ -80,23 +79,6 @@ def test_updated_monitor_rejects_no_feasible_samples():
     assert metrics["monitor_rejection"] == "no_finite_feasible_monitor_samples"
 
 
-def test_whole_batch_monitor_keeps_infeasible_rows_in_the_denominator():
-    objectives = np.asarray([[0.4, 0.5], [0.4, 0.5], [0.4, 0.5]])
-    metrics = _monitor_tchebycheff_metrics(
-        objectives, [True, False, False], TchebycheffConfig(),
-        monitor_mode="whole_batch",
-    )
-    assert metrics["monitor_sample_count"] == 3
-    assert metrics["monitor_scored_sample_count"] == 1
-    assert metrics["monitor_tchebycheff_loss"] > 2.0 / 3.0
-    all_invalid = _monitor_tchebycheff_metrics(
-        objectives, [False, False, False], TchebycheffConfig(),
-        monitor_mode="whole_batch",
-    )
-    assert all_invalid["monitor_tchebycheff_loss"] == 1.0
-    assert all_invalid["monitor_mean_mic_objective"] is None
-
-
 def test_repository_generation_config_matches_candidate_schema():
     config_path = PROJECT_DIR / "configs" / "iterative_generation.json"
     with config_path.open("r", encoding="utf-8") as handle:
@@ -107,7 +89,7 @@ def test_repository_generation_config_matches_candidate_schema():
 
     assert generation_config.composition_cluster_count == 8
     assert generation_config.composition_reference_path == (
-        "data/property_predictor/qmap/dbaasp.json"
+        "data/dbaasp.json"
     )
     assert config["vae"]["local_fraction"] == pytest.approx(0.5)
     assert update_config.feedback_cluster_cap_fraction == pytest.approx(0.3)
@@ -117,7 +99,6 @@ def test_repository_generation_config_matches_candidate_schema():
         "target_candidates": 10000,
         "max_proposals": 30000,
         "only_on_converged": True,
-        "automatic_global_selection": False,
     }
 
 
@@ -154,6 +135,193 @@ def _harvest_feedback_row(sequence, mic=(0.6, 0.6, 0.6), hc50=2.4, **extra):
         **{f"robust_log10_MIC_{name}": value for name, value in zip(species, mic)},
         **extra,
     }
+
+
+def test_cycle_exports_rank_full_pool_and_preserve_feedback_sources(tmp_path):
+    alphabet = "ACDEFGHIKLMNPQRSTVWY"
+    sequences = tuple(
+        "K" + "".join(alphabet[(index // (20**power)) % 20] for power in range(4))
+        for index in range(10_002)
+    )
+    records = tuple(
+        _harvest_feedback_row(
+            sequence, mic=(1.5 - index * .00005,) * 3,
+            basic_feasible=True, source_cycle=2, selected_for_vae_update=False,
+        )
+        for index, sequence in enumerate(sequences)
+    )
+    objectives = np.ones((len(sequences), 2))
+    pool = CandidateSelection(
+        sequences, objectives, records, np.arange(len(sequences)) % 5,
+        np.arange(len(sequences), dtype=float), {},
+    )
+    feedback = CandidateSelection(
+        (sequences[0], "WWWWWW"), np.ones((2, 2)),
+        ({**records[0], "feedback_source": "current", "selected_for_vae_update": True},
+         _harvest_feedback_row("WWWWWW", source_cycle=0, feedback_source="historical",
+                               selected_for_vae_update=True)),
+        np.asarray([0, 1]), np.ones(2), {},
+    )
+    metrics = pipeline._write_cycle_candidates(tmp_path, pool, feedback, CandidateQualityConfig())
+    top = pd.read_csv(tmp_path / "candidates_10000.csv")
+    current = pd.read_csv(tmp_path / "feedback_1000.csv")
+    full = pd.read_csv(tmp_path / "update_2000.cvs")
+    assert len(top) == 10_000
+    assert top.sequence.iloc[0] == sequences[-1]
+    assert sequences[0] not in set(top.sequence)
+    assert top.feedback_four_target_score.is_monotonic_increasing
+    assert top.performance_rank.tolist() == list(range(1, 10_001))
+    assert current.sequence.tolist() == [sequences[0]]
+    pd.testing.assert_frame_equal(current, full.loc[full.feedback_source.eq("current")].reset_index(drop=True))
+    assert full.sequence.tolist() == list(feedback.sequences)
+    assert metrics["current_feedback_count"] == metrics["historical_feedback_count"] == 1
+    assert len(pool.sequences) == 10_002
+    assert {path.name for path in tmp_path.iterdir()} == {
+        "candidates_10000.csv", "feedback_1000.csv", "update_2000.cvs",
+    }
+
+
+def test_first_cycle_exports_every_current_training_sequence(tmp_path):
+    sequences = ("ACDEFG", "HIKLMN")
+    records = tuple(_harvest_feedback_row(
+        sequence, feedback_source="current", basic_feasible=True,
+        source_cycle=0, selected_for_vae_update=True,
+    ) for sequence in sequences)
+    feedback = CandidateSelection(
+        sequences, np.ones((2, 2)), records, np.asarray([0, 1]), np.ones(2), {},
+    )
+    pipeline._write_cycle_candidates(tmp_path, feedback, feedback, CandidateQualityConfig())
+    current = pd.read_csv(tmp_path / "feedback_1000.csv")
+    full = pd.read_csv(tmp_path / "update_2000.cvs")
+    pd.testing.assert_frame_equal(current, full)
+    assert len(current) == 2
+    top = pd.read_csv(tmp_path / "candidates_10000.csv")
+    assert top.selected_for_vae_update.all()
+    assert top.sequence.tolist() == sorted(sequences)
+
+
+def test_feedback_path_supports_new_and_existing_experiments(tmp_path):
+    legacy = tmp_path / "update_candidates.csv"
+    legacy.write_text("sequence\nACDEFG\n")
+    assert pipeline._cycle_feedback_path(tmp_path) == legacy
+    current = tmp_path / "update_2000.cvs"
+    current.write_text("sequence\nHIKLMN\n")
+    assert pipeline._cycle_feedback_path(tmp_path) == current
+
+
+def test_outer_cycles_keep_compact_outputs_and_monitor_results(tmp_path, monkeypatch):
+    from stch_amp.generation.candidate_evaluator import EvaluationBatch
+    from stch_amp.vae.vae_update import VAEUpdateResult
+
+    weights = tmp_path / "initial.keras"
+    weights.write_bytes(b"initial")
+    config = {
+        "pipeline": {"output_dir": str(tmp_path / "generation"),
+                     "intermediate_dir": str(tmp_path / "intermediate"),
+                     "prediction_cache": str(tmp_path / "cache.sqlite"), "show_progress": False},
+        "predictor": {"objective_calibration": {"mic_manifest_path": "mic.csv",
+                                                 "hc50_manifest_path": "hc50.csv"}},
+        "vae": {"encoder_path": str(weights), "decoder_path": str(weights), "latent_dim": 2},
+        "generation": {"target_selected": 5, "high_performance_feedback_count": 1,
+                       "historical_feedback_count": 0, "min_feasible_before_selection": 1,
+                       "min_proposals_before_stop": 0, "max_proposals": 10,
+                       "proposal_batch_size": 10, "diversity_identity_threshold": 1.0},
+        "vae_update": {"fixed_feedback_count": 5, "historical_candidate_fraction": 0.,
+                       "show_progress": False},
+        "stopping": {"min_cycles": 2, "max_cycles": 2, "monitor_sample_count": 4},
+        "tchebycheff": {"show_progress": False},
+    }
+    monkeypatch.setattr(pipeline, "load_config", lambda path: (config, tmp_path))
+    monkeypatch.setattr(pipeline, "configure_visible_gpus", lambda tf: ())
+    predictor = SimpleNamespace(
+        objective_config=pipeline.RobustObjectiveConfig(),
+        calibrate_objective_scales=lambda **kwargs: {},
+        mic_model_paths=[weights], hc50_model_paths=[weights], support_path=weights,
+    )
+    monkeypatch.setattr(pipeline, "_build_property_predictor", lambda *args: predictor)
+    monkeypatch.setattr(pipeline, "_validate_decoder_length_mode", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pipeline, "_load_vae_models", lambda *args, **kwargs: (
+        object(), SimpleNamespace(get_weights=lambda: [], set_weights=lambda values: None),
+    ))
+    state = {"fixed": 0, "generation": 0}
+
+    def fixed(*args, **kwargs):
+        state["fixed"] += 1
+        return ("ACDEFG", "HIKLMN", "PQRSTV", "WYACDE")
+
+    class Evaluator:
+        last_cache_stats = {}
+        evaluator_key = "test"
+        cache_key_payload = {}
+
+        def __init__(self, **kwargs):
+            pass
+
+        def evaluate(self, sequences):
+            post = len(sequences) == 4 and state["fixed"] == 2
+            return EvaluationBatch(
+                tuple(sequences), np.full((len(sequences), 2), .8 if post else .2),
+                np.zeros(len(sequences)), np.ones(len(sequences), dtype=bool),
+                tuple(_harvest_feedback_row(
+                    sequence, basic_feasible=True, robust_broad_log10_mic=.6,
+                    broad_log10_mic_score=.6,
+                    hc50=1.5 if post else 2.4,
+                    source_cycle=max(state["generation"] - 1, 0),
+                ) for sequence in sequences),
+            )
+
+        def close(self):
+            pass
+
+    def generate(*args, **kwargs):
+        prefix = "AC"[state["generation"]]
+        state["generation"] += 1
+        sequences = tuple(prefix + "ACDEFGHIKLMNPQRSTVWY"[i] + "KLME" for i in range(10))
+        return SimpleNamespace(
+            sequences=sequences, raw_sequences=sequences, preference_indices=np.arange(10) % 5,
+            latent_guidance={"decoded_count": 10, "decoded_length_distribution": {6: 10}},
+            latent_history=(),
+        )
+
+    def select(pool, **kwargs):
+        sequences, objectives, records, preferences, scores = pool.arrays()
+        indices = [i for i, row in enumerate(records) if row["feedback_source"] == "current"][:5]
+        return CandidateSelection(
+            tuple(sequences[i] for i in indices), objectives[indices],
+            tuple(records[i] for i in indices), preferences[indices], scores[indices],
+            {"target_reached": len(indices) == 5},
+        )
+
+    def update(*args, **kwargs):
+        folder = args[4]
+        folder.mkdir()
+        for name in ("encoder.keras", "decoder.keras"):
+            (folder / name).write_bytes(b"candidate")
+        (folder / "update_metadata.json").write_text("{}")
+        return VAEUpdateResult(True, str(folder / "encoder.keras"),
+                               str(folder / "decoder.keras"), str(folder), {})
+
+    monkeypatch.setattr(pipeline, "generate_fixed_vae_samples", fixed)
+    monkeypatch.setattr(pipeline, "CandidateEvaluator", Evaluator)
+    monkeypatch.setattr(pipeline, "_generate_vae_population_result", generate)
+    monkeypatch.setattr(pipeline, "select_feedback_candidates", select)
+    monkeypatch.setattr(pipeline, "update_vae", update)
+    result = pipeline.run_pipeline(tmp_path / "config.json")
+    assert result["cycles_completed"] == 2
+    folder = tmp_path / "intermediate/cycles/cycle_000"
+    assert {item.name for item in folder.iterdir()} == {
+        "candidates_10000.csv", "feedback_1000.csv", "update_2000.cvs", "summary.json",
+        "candidate_collection.json", "latent_guidance_history.csv", "vae_update",
+    }
+    summary = json.loads((folder / "summary.json").read_text())
+    assert summary["fixed_sample_metrics"]["strict_four_target_joint_count"] == 4
+    post = summary["vae_update_result"]["post_update_fixed_metrics"]
+    assert post["proposal_count"] == post["feasible_count"] == 4
+    assert post["strict_four_target_joint_count"] == 0
+    assert summary["vae_update_result"]["adopted_for_next_cycle"] is False
+    assert "batches" not in json.loads((folder / "candidate_collection.json").read_text())
+    assert result["best_checkpoint"]["feedback_candidates_csv"].endswith("update_2000.cvs")
+    assert len(pd.read_csv(tmp_path / "generation/all_candidates.csv")) == 20
 
 
 def test_harvest_centres_use_internal_worst_species_hc50_and_diversity(tmp_path):
@@ -323,8 +491,8 @@ def test_final_harvest_preserves_budget_constraints_and_origin(
     assert (tmp_path / mode / "final_harvest" / "sampling_centres.csv").is_file()
 
 
-@pytest.fixture
-def frozen_harvest_source(tmp_path):
+@pytest.fixture(params=["update_candidates.csv", "update_2000.cvs"])
+def frozen_harvest_source(tmp_path, request):
     source = tmp_path / "source"
     intermediate = source / "intermediate"
     generation = source / "generation"
@@ -364,7 +532,7 @@ def frozen_harvest_source(tmp_path):
     for cycle, sequence in ((25, "ACDEFGHIKL"), (28, "MNPQRSTVWY"), (29, "VRYTWPQNMS")):
         path = intermediate / "cycles" / f"cycle_{cycle:03d}"
         path.mkdir(parents=True)
-        pd.DataFrame([_harvest_feedback_row(sequence, source_cycle=cycle)]).to_csv(path / "update_candidates.csv", index=False)
+        pd.DataFrame([_harvest_feedback_row(sequence, source_cycle=cycle)]).to_csv(path / request.param, index=False)
     pd.DataFrame({"sequence": ["ACDEFGHIKL", "MNPQRSTVWY", "VRYTWPQNMS"]}).to_csv(
         generation / "all_candidates.csv", index=False,
     )

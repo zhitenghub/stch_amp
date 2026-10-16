@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-from dataclasses import asdict, dataclass, fields, is_dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+
+from .config_io import to_jsonable as _jsonable
 
 from .generation.candidate_evaluator import EvaluationBatch
 from .generation.candidate_quality import (
@@ -58,27 +60,34 @@ ALL_CANDIDATE_COLUMNS = (
 )
 
 def _known_kwargs(cls: type, values: Mapping[str, Any]) -> dict[str, Any]:
+    values = dict(values)
+    # Current experiment snapshots still contain these former default switches.
+    retired_defaults = {
+        "RobustObjectiveConfig": {
+            "hc50_saturate_at_target": False,
+            "mic_guidance_aggregation": "smooth_worst",
+            "mic_uncertainty_gradient": True,
+        },
+        "FinalHarvestConfig": {"automatic_global_selection": False},
+        "IterationStopConfig": {"monitor_mode": "legacy", "monitor_queue_path": None},
+        "CandidateGenerationConfig": {
+            "species_resolved_high_performance": True, "feedback_composition_limits": True,
+        },
+    }
+    for name, expected in retired_defaults.get(cls.__name__, {}).items():
+        if name in values and (
+            type(values[name]) is not type(expected) or values[name] != expected
+        ):
+            raise ValueError(f"{cls.__name__}.{name} no longer supports {values[name]!r}.")
+        values.pop(name, None)
+    if cls.__name__ == "CandidateGenerationConfig":
+        values.pop("composition_signature_size", None)
+        values.pop("composition_pool_factor", None)
     names = {field.name for field in fields(cls)}
     unknown = sorted(set(values).difference(names))
     if unknown:
         raise ValueError(f"Unknown {cls.__name__} fields: {unknown}")
     return dict(values)
-
-
-def _jsonable(value: Any) -> Any:
-    if isinstance(value, np.ndarray):
-        return _jsonable(value.tolist())
-    if isinstance(value, np.generic):
-        return _jsonable(value.item())
-    if isinstance(value, float) and not np.isfinite(value):
-        return None
-    if is_dataclass(value):
-        return _jsonable(asdict(value))
-    if isinstance(value, Mapping):
-        return {str(key): _jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(item) for item in value]
-    return value
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -173,7 +182,7 @@ def _write_candidate_csv(
 
 
 def _write_scored_batch(
-    path: Path,
+    path: Path | None,
     batch: EvaluationBatch,
     quality_config: CandidateQualityConfig,
 ) -> dict[str, object]:
@@ -206,21 +215,22 @@ def _write_scored_batch(
         & uncertainty_mask
         & support_mask
     )
-    records: list[dict[str, object]] = []
-    for index, record in enumerate(batch.records):
-        annotated = dict(record)
-        annotated["target_property_rule_met"] = bool(property_mask[index])
-        annotated["mic_uncertainty_rule_met"] = bool(uncertainty_mask[index])
-        annotated["support_region_rule_met"] = bool(support_mask[index])
-        annotated["target_quality_candidate"] = bool(quality_mask[index])
-        records.append(annotated)
-    _write_candidate_csv(
-        path,
-        batch.sequences,
-        batch.objectives,
-        batch.constraint_violation,
-        records,
-    )
+    if path is not None:
+        records: list[dict[str, object]] = []
+        for index, record in enumerate(batch.records):
+            annotated = dict(record)
+            annotated["target_property_rule_met"] = bool(property_mask[index])
+            annotated["mic_uncertainty_rule_met"] = bool(uncertainty_mask[index])
+            annotated["support_region_rule_met"] = bool(support_mask[index])
+            annotated["target_quality_candidate"] = bool(quality_mask[index])
+            records.append(annotated)
+        _write_candidate_csv(
+            path,
+            batch.sequences,
+            batch.objectives,
+            batch.constraint_violation,
+            records,
+        )
     metrics: dict[str, object] = dict(
         summarize_proposal_quality(
             batch.objectives,
@@ -704,8 +714,6 @@ def generate_fixed_vae_samples(
     temperature: float,
     seed: int,
     loaded_decoder: object | None = None,
-    row_seeds: np.ndarray | Sequence[int] | None = None,
-    fixed_latents: np.ndarray | None = None,
 ) -> list[str]:
     if sample_count < 1:
         raise ValueError("sample_count must be positive.")
@@ -727,24 +735,16 @@ def generate_fixed_vae_samples(
                 "Requested sequence length exceeds Decoder output length."
             )
     rng = np.random.default_rng(seed)
-    latents = (
-        rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
-        if fixed_latents is None else np.asarray(fixed_latents, dtype=np.float32)
-    )
-    if latents.shape != (sample_count, latent_dim) or not np.isfinite(latents).all():
-        raise ValueError("fixed_latents must have finite shape [sample_count, latent_dim].")
+    latents = rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
     logits = np.asarray(
         decoder.predict(latents, verbose=0),
         dtype=np.float32,
     )[:, :max_length, :]
     lengths = infer_decoder_lengths(logits)
-    decoder_arguments = {
-        "temperature": temperature,
-        "seed": int(rng.integers(0, 2**31 - 1)),
-    }
-    if row_seeds is not None:
-        decoder_arguments["row_seeds"] = row_seeds
-    sequences = sample_decoder(decoder, latents, lengths, **decoder_arguments)
+    sequences = sample_decoder(
+        decoder, latents, lengths,
+        temperature=temperature, seed=int(rng.integers(0, 2**31 - 1)),
+    )
     if len(sequences) != sample_count:
         raise RuntimeError("Decoder returned an incomplete fixed sample.")
     return sequences

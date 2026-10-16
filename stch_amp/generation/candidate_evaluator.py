@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from ..config_io import file_digest as _source_sha256
+from ..config_io import to_jsonable
 from ..sequence import fasta_utils, sequence_constraints
 from ..sequence.fasta_utils import normalize_sequence
 from .prediction_cache import PredictionCache
@@ -36,25 +38,7 @@ def _value(result: object, *names: str) -> Any:
 
 
 def _to_jsonable(value: Any) -> Any:
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    if is_dataclass(value):
-        return _to_jsonable(asdict(value))
-    if isinstance(value, Mapping):
-        return {str(key): _to_jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_to_jsonable(item) for item in value]
-    return value
-
-
-def _source_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return to_jsonable(value, null_nonfinite=False)
 
 
 class CandidateEvaluator:

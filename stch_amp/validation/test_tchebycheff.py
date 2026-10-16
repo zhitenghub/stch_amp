@@ -171,6 +171,62 @@ def test_adaptive_steps_and_best_state(
     assert result.best_step == (0 if flat else expected_steps)
 
 
+@pytest.mark.parametrize("plateau,expected_steps", [(False, 10), (True, 8)])
+def test_early_stopping_accumulates_small_improvements(plateau, expected_steps):
+    import tensorflow as tf
+
+    class Kernel:
+        config = None
+
+        def evaluate(self, latents, initial, lengths, preferences, seeds):
+            del initial, lengths, preferences, seeds
+            self.calls += 1
+            step = min(self.calls, 3) if plateau else self.calls
+            loss = 1.0 - step * 0.0004
+            return tf.constant([loss, loss, 0., loss, loss, 0., 0.]), tf.zeros((1, 1), tf.int32)
+
+        def gradient(self, *args):
+            return tf.zeros_like(args[0]), tf.constant(True)
+
+    decoder, predictor = object(), object()
+    config = TchebycheffConfig(
+        steps=10, min_steps=1, patience=5, min_relative_improvement=0.001,
+        guidance_input_mode="soft", show_progress=False,
+    )
+    kernel = Kernel()
+    kernel.decoder, kernel.predictor, kernel.config = decoder, predictor, config
+    kernel.latent_dim, kernel.calls = 1, -1
+    result = optimize_latents(
+        decoder, predictor, np.zeros((1, 1), np.float32),
+        np.ones(1, np.int32), config, kernel=kernel,
+    )
+    assert result.actual_steps == expected_steps
+    assert result.best_step == (3 if plateau else 10)
+    assert result.stop_reason == ("converged" if plateau else "max_steps")
+
+
+def test_hard_property_scoring_retains_nonzero_gradients():
+    import tensorflow as tf
+
+    class Predictor:
+        def guidance_objectives(self, probabilities, lengths):
+            del lengths
+            tf.debugging.assert_equal(probabilities, tf.round(probabilities))
+            score = -tf.reduce_mean(probabilities[:, :, 1], axis=1)
+            return tf.stack([score, score], axis=1)
+
+    logits = tf.Variable(tf.zeros((2, 4, 21)))
+    with tf.GradientTape() as tape:
+        loss, _ = property_loss_from_logits(
+            logits, tf.constant([4, 4]), Predictor(), tf.constant([[.5, .5], [.5, .5]]),
+            TchebycheffConfig(), input_mode="hard_straight_through",
+            row_seeds=tf.constant([11, 12], tf.int64),
+        )
+    gradient = tape.gradient(loss, logits).numpy()
+    assert np.isfinite(gradient).all()
+    assert np.any(gradient != 0)
+
+
 def test_rollback_preserves_small_improvements_and_final_step(monkeypatch):
     import tensorflow as tf
     import stch_amp.vae.tchebycheff as module

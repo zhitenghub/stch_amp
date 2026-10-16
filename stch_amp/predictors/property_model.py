@@ -22,6 +22,7 @@ import tensorflow as tf
 from tensorflow import keras
 from tensorflow.keras import layers
 
+from ..config_io import file_digest as _sha256_file
 from ..sequence.fasta_utils import (
     AMINO_ACIDS,
     VOCAB_SIZE,
@@ -52,20 +53,9 @@ class RobustObjectiveConfig:
     mic_scale: float = 1.0
     hc50_scale: float = 1.0
     target_softplus_temperature: float = 0.2
-    hc50_saturate_at_target: bool = False
-    mic_guidance_aggregation: str = "mean_weakest"
     mic_worst_temperature: float = 0.05
-    mic_uncertainty_gradient: bool = True
 
     def __post_init__(self) -> None:
-        if self.mic_guidance_aggregation not in {"mean_weakest", "smooth_worst"}:
-            raise ValueError(
-                "mic_guidance_aggregation must be 'mean_weakest' or 'smooth_worst'."
-            )
-        if not isinstance(self.hc50_saturate_at_target, bool):
-            raise TypeError("hc50_saturate_at_target must be a boolean.")
-        if not isinstance(self.mic_uncertainty_gradient, bool):
-            raise TypeError("mic_uncertainty_gradient must be a boolean.")
         for name in (
             "mic_target_um", "hc50_target_um", "mic_scale", "hc50_scale",
             "target_softplus_temperature",
@@ -101,14 +91,6 @@ def smooth_worst_log_gap(gaps: tf.Tensor, *, temperature: float) -> tf.Tensor:
     return tau * (
         tf.reduce_logsumexp(values / tau, axis=1) - tf.math.log(species_count)
     )
-
-
-def _sha256_file(path: Path) -> str:
-    digest = sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 @keras.utils.register_keras_serializable(package="amp_iterative_gen")
@@ -348,80 +330,6 @@ def _sequence_representation(
     )(pooled)
 
 
-def build_mic_model(
-    *,
-    max_length: int,
-    species_count: int,
-    model_dim: int = 64,
-    num_heads: int = 4,
-    feed_forward_dim: int = 128,
-    transformer_blocks: int = 2,
-    species_embedding_dim: int = 16,
-    dense_units: int = 128,
-    dropout: float = 0.10,
-    physicochemical_mean: Sequence[float],
-    physicochemical_variance: Sequence[float],
-) -> keras.Model:
-    """Build a species-conditioned soft-sequence MIC regressor."""
-
-    if max_length < 1 or species_count < 2:
-        raise ValueError("max_length must be positive and species_count at least two.")
-    probabilities = keras.Input(
-        shape=(max_length, VOCAB_SIZE),
-        dtype="float32",
-        name="amino_acid_probabilities",
-    )
-    lengths = keras.Input(shape=(), dtype="int32", name="sequence_lengths")
-    species = keras.Input(shape=(), dtype="int32", name="species_index")
-    sequence_features = _sequence_representation(
-        probabilities,
-        lengths,
-        prefix="mic",
-        max_length=max_length,
-        model_dim=model_dim,
-        num_heads=num_heads,
-        feed_forward_dim=feed_forward_dim,
-        transformer_blocks=transformer_blocks,
-        dropout=dropout,
-    )
-    species_features = layers.Embedding(
-        species_count,
-        species_embedding_dim,
-        name="mic_species_embedding",
-    )(species)
-    mean = np.asarray(physicochemical_mean, dtype=np.float32)
-    variance = np.asarray(physicochemical_variance, dtype=np.float32)
-    if (
-        mean.shape != (27,) or variance.shape != (27,)
-        or not np.all(np.isfinite(mean))
-        or not np.all(np.isfinite(variance))
-        or np.any(variance < 0)
-    ):
-        raise ValueError(
-            "MIC descriptors require 27 finite training means and "
-            "non-negative variances."
-        )
-    descriptors = SoftPhysicochemicalFeatures(
-        max_length, name="mic_physicochemical_features"
-    )((probabilities, lengths))
-    descriptors = layers.Normalization(
-        axis=-1, mean=mean, variance=np.maximum(variance, 1e-6),
-        name="mic_physicochemical_normalization",
-    )(descriptors)
-    feature_inputs = [sequence_features, species_features, descriptors]
-    combined = layers.Concatenate(name="mic_conditioned_features")(feature_inputs)
-    combined = layers.Dense(
-        dense_units,
-        activation="gelu",
-        name="mic_dense",
-    )(combined)
-    combined = layers.Dropout(dropout, name="mic_dropout")(combined)
-    output = layers.Dense(1, name="standardized_log10_mic")(combined)
-    return keras.Model(
-        [probabilities, lengths, species],
-        output,
-        name="species_conditioned_mic_predictor",
-    )
 
 
 def build_hc50_model(
@@ -730,8 +638,6 @@ def pairwise_ranking_loss(
     *,
     minimum_target_difference: float = 0.10,
     group_ids: tf.Tensor | None = None,
-    target_threshold: float | None = None,
-    threshold_pair_weight: float = 1.0,
     activity_maximum: float | None = None,
     sequence_lengths: tf.Tensor | None = None,
     length_tolerance: int = 3,
@@ -771,11 +677,10 @@ def pairwise_ranking_loss(
             or minimum_target_difference <= 0.0
             or isinstance(length_tolerance, bool)
             or not isinstance(length_tolerance, int) or length_tolerance < 0
-            or threshold_pair_weight != 1.0
         ):
             raise ValueError(
                 "Low-MIC pairs require species, lengths, a finite limit "
-                "and unit pair weights."
+                "and a positive minimum difference."
             )
         active = target <= tf.cast(activity_maximum, target.dtype)
         lengths = tf.reshape(sequence_lengths, [-1])
@@ -783,23 +688,7 @@ def pairwise_ranking_loss(
         mask &= tf.abs(lengths[:, None] - lengths[None, :]) <= length_tolerance
     signed_margin = tf.sign(target_difference) * prediction_difference
     losses = tf.boolean_mask(tf.nn.softplus(-signed_margin), mask)
-    if not math.isfinite(threshold_pair_weight) or threshold_pair_weight < 1.0:
-        raise ValueError("threshold_pair_weight must be finite and at least one.")
-    if target_threshold is not None:
-        if not math.isfinite(target_threshold):
-            raise ValueError("Ranking threshold must be finite.")
-        low = target <= tf.cast(target_threshold, target.dtype)
-        crossing = low[:, None] != low[None, :]
-        if activity_maximum is not None:
-            if not math.isfinite(activity_maximum) or activity_maximum < target_threshold or sequence_lengths is None or length_tolerance < 0:
-                raise ValueError("Hard-pair ranking requires a valid activity limit and lengths.")
-            active = target <= tf.cast(activity_maximum, target.dtype)
-            lengths = tf.reshape(sequence_lengths, [-1])
-            near_length = tf.abs(lengths[:, None] - lengths[None, :]) <= length_tolerance
-            crossing = (active[:, None] & active[None, :]) & (~crossing | near_length)
-        weights = tf.boolean_mask(tf.where(crossing, tf.cast(threshold_pair_weight, prediction.dtype), tf.ones_like(signed_margin)), mask)
-    else:
-        weights = tf.ones_like(losses)
+    weights = tf.ones_like(losses)
     return tf.cond(
         tf.size(losses) > 0,
         lambda: tf.math.divide_no_nan(tf.reduce_sum(losses * weights), tf.reduce_sum(weights)),
@@ -818,8 +707,6 @@ def regression_loss(
     sample_weights: tf.Tensor | None = None,
     ranking_targets_raw: tf.Tensor | None = None,
     ranking_predictions_raw: tf.Tensor | None = None,
-    ranking_threshold_raw: float | None = None,
-    ranking_threshold_pair_weight: float = 1.0,
     ranking_activity_max_raw: float | None = None,
     ranking_lengths: tf.Tensor | None = None,
     ranking_length_tolerance: int = 3,
@@ -845,8 +732,6 @@ def regression_loss(
         )
     if (ranking_targets_raw is None) != (ranking_predictions_raw is None):
         raise ValueError("Raw ranking targets and predictions must be supplied together.")
-    if ranking_threshold_raw is not None and ranking_targets_raw is None:
-        raise ValueError("Threshold pair weighting requires raw log targets.")
     matched_pairs = ranking_pair_mode == "low_mic_length_matched"
     if matched_pairs and ranking_targets_raw is None:
         raise ValueError("Low-MIC pair selection requires raw measured log targets.")
@@ -856,8 +741,6 @@ def regression_loss(
         else ranking_predictions_raw,
         minimum_target_difference=ranking_minimum_difference,
         group_ids=ranking_group_ids,
-        target_threshold=ranking_threshold_raw,
-        threshold_pair_weight=ranking_threshold_pair_weight,
         activity_maximum=ranking_activity_max_raw,
         sequence_lengths=ranking_lengths,
         length_tolerance=ranking_length_tolerance,
@@ -1033,8 +916,7 @@ class DifferentiablePropertyPredictor:
         *,
         mic_model_paths: Sequence[str | Path],
         mic_metadata_path: str | Path,
-        hc50_model_paths: Sequence[str | Path] | None = None,
-        hc50_model_path: str | Path | None = None,
+        hc50_model_paths: Sequence[str | Path],
         hc50_metadata_path: str | Path,
         support_path: str | Path | None = None,
         objective_config: RobustObjectiveConfig | None = None,
@@ -1049,23 +931,11 @@ class DifferentiablePropertyPredictor:
         )
         if not self.mic_model_paths:
             raise ValueError("At least one MIC model path is required.")
-        if hc50_model_paths is not None and hc50_model_path is not None:
-            raise ValueError(
-                "Use hc50_model_paths or hc50_model_path, not both."
-            )
-        selected_hc50_paths: Sequence[str | Path]
-        if hc50_model_paths is not None:
-            selected_hc50_paths = hc50_model_paths
-        elif hc50_model_path is not None:
-            selected_hc50_paths = (hc50_model_path,)
-        else:
-            raise ValueError("At least one HC50 model path is required.")
         self.hc50_model_paths = tuple(
-            Path(path).expanduser().resolve() for path in selected_hc50_paths
+            Path(path).expanduser().resolve() for path in hc50_model_paths
         )
         if not self.hc50_model_paths:
             raise ValueError("At least one HC50 model path is required.")
-        self.hc50_model_path = self.hc50_model_paths[0]
         self.mic_metadata_path = Path(mic_metadata_path).expanduser().resolve()
         self.hc50_metadata_path = Path(hc50_metadata_path).expanduser().resolve()
         self.support_path = (
@@ -1434,16 +1304,10 @@ class DifferentiablePropertyPredictor:
             mic_member_log,
             axis=0,
         )
-        # Keep the conservative forward score identical. The opt-in diagnostic
-        # removes only the direct uncertainty gradient from the MIC objective.
-        mic_risk_uncertainty = (
-            mic_log_uncertainty if self.objective_config.mic_uncertainty_gradient
-            else tf.stop_gradient(mic_log_uncertainty)
-        )
         robust_mic_log = mic_log + tf.cast(
             self.objective_config.uncertainty_weight,
             mic_log.dtype,
-        ) * mic_risk_uncertainty
+        ) * mic_log_uncertainty
         member_broad_mic = (
             self.mean_weight * tf.reduce_mean(objective_member_log, axis=2)
             + self.weakest_weight * tf.reduce_max(objective_member_log, axis=2)
@@ -1494,28 +1358,21 @@ class DifferentiablePropertyPredictor:
             math.log10(self.objective_config.hc50_target_um),
             hc50_log.dtype,
         )
-        mic_gap = robust_broad_mic - mic_target
-        if self.objective_config.mic_guidance_aggregation == "smooth_worst":
-            mic_gap = smooth_worst_log_gap(
-                objective_robust_mic_log - mic_target,
-                temperature=self.objective_config.mic_worst_temperature,
-            )
+        mic_gap = smooth_worst_log_gap(
+            objective_robust_mic_log - mic_target,
+            temperature=self.objective_config.mic_worst_temperature,
+        )
         mic_target_loss = smooth_target_loss(
             mic_gap,
             scale=self.objective_config.mic_scale,
             temperature=self.objective_config.target_softplus_temperature,
         )
         hc50_log_gap = hc50_target - robust_hc50_log
-        if self.objective_config.hc50_saturate_at_target:
-            hc50_target_loss = tf.nn.relu(
-                hc50_log_gap / self.objective_config.hc50_scale
-            )
-        else:
-            hc50_target_loss = smooth_target_loss(
-                hc50_log_gap,
-                scale=self.objective_config.hc50_scale,
-                temperature=self.objective_config.target_softplus_temperature,
-            )
+        hc50_target_loss = smooth_target_loss(
+            hc50_log_gap,
+            scale=self.objective_config.hc50_scale,
+            temperature=self.objective_config.target_softplus_temperature,
+        )
 
         mic_support_distance, mic_support_excess = self._support_distance(
             mic_inputs,
@@ -1778,7 +1635,6 @@ __all__ = [
     "RobustObjectiveConfig",
     "SoftPhysicochemicalFeatures",
     "build_hc50_model",
-    "build_mic_model",
     "load_hc50_rows",
     "load_mic_rows",
     "mic_pair_ranking_metrics",

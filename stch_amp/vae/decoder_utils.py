@@ -99,24 +99,13 @@ def sample_decoder(
     seed: int | None = None,
     row_seeds: np.ndarray | list[int] | tuple[int, ...] | None = None,
     sampling_mode: str = "categorical",
-    conditions: np.ndarray | None = None,
 ) -> list[str]:
     if sampling_mode not in {"categorical", "stateless_gumbel"}:
         raise ValueError("sampling_mode must be categorical or stateless_gumbel.")
     if not np.isfinite(temperature) or temperature <= 0:
         raise ValueError("temperature must be positive and finite.")
     rng = np.random.default_rng(seed)
-    decoder_inputs = z
-    if len(getattr(decoder, "inputs", [])) == 2:
-        if conditions is None:
-            raise ValueError("Conditional decoder requires explicit activity conditions.")
-        values = np.asarray(conditions, dtype=np.float32)
-        if values.shape != (len(z), 6) or not np.isin(values, (0., 1.)).all() or (values[:, :3] > values[:, 3:]).any():
-            raise ValueError("Conditions must be aligned binary low-MIC flags and observation masks.")
-        decoder_inputs = [z, values]
-    elif conditions is not None:
-        raise ValueError("Unconditional decoder cannot consume activity conditions.")
-    logits = np.asarray(decoder.predict(decoder_inputs, verbose=0))
+    logits = np.asarray(decoder.predict(z, verbose=0))
     if row_seeds is not None:
         row_seeds_array = np.asarray(row_seeds)
         if row_seeds_array.shape != (len(logits),):

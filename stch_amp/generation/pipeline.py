@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -14,7 +13,12 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from ..config_io import load_config, resolve_path
+from ..config_io import (
+    file_digest as _file_sha256,
+    load_config,
+    resolve_path,
+    validate_feedback_config,
+)
 from ..gen_iter import (
     _generate_vae_population_result,
     _flatten_record,
@@ -43,11 +47,8 @@ from ..sequence.sequence_constraints import ConstraintConfig
 from ..vae.decoder_utils import DECODER_LENGTH_MODE
 from ..vae.tchebycheff import TchebycheffConfig
 from ..vae.vae_update import (
-    EmpiricalActivityReplay,
     VAEUpdateConfig,
     VAEUpdateTrainer,
-    load_empirical_activity_replay,
-    sample_replay_sequences,
     update_vae,
 )
 from .candidate_evaluator import CandidateEvaluator
@@ -61,7 +62,6 @@ from .candidate_selection import (
     CandidateSelection,
     fit_composition_cluster_reference,
     sequence_composition_metrics,
-    select_candidates,
     select_feedback_candidates,
     merge_feedback_pools,
     _DiversityIndex,
@@ -79,7 +79,6 @@ class FinalHarvestConfig:
     target_candidates: int = 5_000
     max_proposals: int = 30_000
     only_on_converged: bool = True
-    automatic_global_selection: bool = True
     sampling_mode: str = "mixed"
 
     def __post_init__(self) -> None:
@@ -89,10 +88,6 @@ class FinalHarvestConfig:
             raise TypeError("final_harvest.enabled must be a boolean.")
         if not isinstance(self.only_on_converged, bool):
             raise TypeError("final_harvest.only_on_converged must be a boolean.")
-        if not isinstance(self.automatic_global_selection, bool):
-            raise TypeError(
-                "final_harvest.automatic_global_selection must be a boolean."
-            )
         for name in ("target_candidates", "max_proposals"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -194,10 +189,8 @@ def _monitor_tchebycheff_metrics(
     objectives: np.ndarray,
     feasible: Sequence[bool] | np.ndarray,
     config: TchebycheffConfig,
-    *,
-    monitor_mode: str = "legacy",
 ) -> dict[str, object]:
-    """Summarize fixed VAE samples using the configured monitor population."""
+    """Summarize basic-feasible fixed VAE samples with the original monitor loss."""
 
     values = np.asarray(objectives, dtype=np.float64)
     if values.ndim != 2 or values.shape[1] != 2 or not len(values):
@@ -207,44 +200,10 @@ def _monitor_tchebycheff_metrics(
     feasible_mask = np.asarray(feasible, dtype=bool)
     if feasible_mask.shape != (len(values),):
         raise ValueError("Monitor feasible mask must have shape [N].")
-    if monitor_mode not in {"legacy", "whole_batch"}:
-        raise ValueError("monitor_mode must be legacy or whole_batch.")
 
     vectors = np.asarray(config.preference_vectors, dtype=np.float64)
     ideal = np.asarray(config.ideal_point, dtype=np.float64)
     temperature = float(config.smooth_temperature)
-    if monitor_mode == "whole_batch":
-        scaled = vectors[None, None, :, :] * (
-            values[:, None, None, :] - ideal[None, None, None, :]
-        )
-        normalized = scaled / temperature
-        maxima = np.max(normalized, axis=3, keepdims=True)
-        scores = temperature * (
-            maxima[:, :, :, 0]
-            + np.log(np.sum(np.exp(normalized - maxima), axis=3))
-        )
-        per_row_loss = np.mean(scores, axis=2)
-        mean_row_loss = np.mean(per_row_loss, axis=1)
-        utility = np.where(feasible_mask, np.exp(-mean_row_loss), 0.0)
-        loss = 1.0 - float(np.mean(utility))
-        mean_objectives = (
-            np.mean(values[feasible_mask], axis=0)
-            if np.any(feasible_mask) else (None, None)
-        )
-        return {
-            "monitor_scope": "whole_fixed_decoder_batch",
-            "monitor_mode": monitor_mode,
-            "monitor_sample_count": int(len(values)),
-            "monitor_scored_sample_count": int(np.count_nonzero(feasible_mask)),
-            "monitor_tchebycheff_loss": loss,
-            "monitor_utility_mean": float(np.mean(utility)),
-            "monitor_mean_mic_objective": (
-                None if mean_objectives[0] is None else float(mean_objectives[0])
-            ),
-            "monitor_mean_hc50_objective": (
-                None if mean_objectives[1] is None else float(mean_objectives[1])
-            ),
-        }
     property_values = values[feasible_mask]
     if not len(property_values):
         raise ValueError(
@@ -264,7 +223,7 @@ def _monitor_tchebycheff_metrics(
     mean_objectives = np.mean(property_values, axis=0)
     return {
         "monitor_scope": "basic_feasible_fixed_decoder_samples",
-        "monitor_mode": monitor_mode,
+        "monitor_mode": "legacy",
         "monitor_scored_sample_count": int(len(property_values)),
         "monitor_tchebycheff_loss": float(np.mean(losses_by_preference)),
         "monitor_tchebycheff_loss_by_preference": [
@@ -301,6 +260,7 @@ def _strict_monitor_metrics(batch: object, quality: CandidateQualityConfig) -> d
     hc = np.asarray([float(record.get("robust_log10_hc50", -math.inf)) for record in records])
     joint &= hc >= 2.0
     return {"strict_species_mic_pass_fraction": species_rates,
+            "strict_four_target_joint_count": int(np.count_nonzero(joint)),
             "strict_four_target_joint_fraction": float(np.mean(joint)),
             "basic_feasible_fraction": float(np.mean(basic)),
             "whole_batch_unique_fraction": len(set(batch.sequences)) / len(batch.sequences),
@@ -316,10 +276,10 @@ def _updated_monitor_decision(
     """Accept a numerically valid update only for sufficient fixed STCH improvement."""
     if not np.all(np.isfinite(objectives)):
         return False, {"monitor_rejection": "non_finite_monitor_objectives"}
-    if not np.any(feasible) and stopping.monitor_mode == "legacy":
+    if not np.any(feasible):
         return False, {"monitor_rejection": "no_finite_feasible_monitor_samples"}
     metrics = _monitor_tchebycheff_metrics(
-        objectives, feasible, guidance, monitor_mode=stopping.monitor_mode,
+        objectives, feasible, guidance,
     )
     decrease = previous_loss - float(metrics["monitor_tchebycheff_loss"])
     return (
@@ -360,16 +320,57 @@ def _annotate_selection(
     )
 
 
-def _write_selected_candidates(
+def _cycle_feedback_path(cycle_dir: Path) -> Path:
+    """Read new feedback exports while retaining access to existing experiments."""
+    path = cycle_dir / "update_2000.cvs"
+    legacy = cycle_dir / "update_candidates.csv"
+    return legacy if not path.is_file() and legacy.is_file() else path
+
+
+def _write_cycle_candidates(
     cycle_dir: Path,
     selection: CandidateSelection,
-) -> None:
-    _write_candidate_selection(
-        cycle_dir,
-        selection,
-        stem="update_candidates",
-        fasta_prefix="update_candidate",
+    feedback: CandidateSelection,
+    quality: CandidateQualityConfig,
+) -> dict[str, object]:
+    """Export ranked top candidates and the exact current/full training cohorts."""
+    performance = _four_target_feedback_scores(selection.records, quality)
+    ranked = sorted(
+        range(len(selection.sequences)),
+        key=lambda index: (float(performance[index]), selection.sequences[index]),
+    )[:10_000]
+    feedback_by_sequence = dict(zip(feedback.sequences, feedback.records))
+    top_records = []
+    for rank, index in enumerate(ranked, 1):
+        record = dict(selection.records[index])
+        record.update(feedback_by_sequence.get(selection.sequences[index], {}))
+        record.update(
+            performance_rank=rank,
+            feedback_four_target_score=float(performance[index]),
+        )
+        top_records.append(record)
+    current, _ = _split_feedback_sources(feedback)
+    exports = (
+        ("candidates_10000.csv", tuple(selection.sequences[i] for i in ranked),
+         selection.objectives[ranked], tuple(top_records)),
+        ("feedback_1000.csv", current.sequences, current.objectives, current.records),
+        ("update_2000.cvs", feedback.sequences, feedback.objectives, feedback.records),
     )
+    for name, sequences, objectives, records in exports:
+        _write_candidate_csv(
+            cycle_dir / name, sequences, objectives,
+            np.asarray([float(row.get("constraint_violation", 0.0)) for row in records]),
+            records,
+        )
+    return {
+        "candidates_csv": str(cycle_dir / "candidates_10000.csv"),
+        "candidates_saved_count": len(ranked),
+        "candidates_ranking": "four-target minimax score ascending; sequence breaks ties",
+        "current_feedback_csv": str(cycle_dir / "feedback_1000.csv"),
+        "current_feedback_count": len(current.sequences),
+        "feedback_candidates_csv": str(cycle_dir / "update_2000.cvs"),
+        "historical_feedback_count": len(feedback.sequences) - len(current.sequences),
+    }
 
 
 def _split_feedback_sources(selection: CandidateSelection) -> tuple[CandidateSelection, CandidateSelection]:
@@ -399,16 +400,6 @@ def _generated_validation_candidates(
     rng = np.random.default_rng(seed)
     indices = rng.choice(len(eligible), size=count, replace=False)
     return tuple(eligible[int(i)] for i in indices)
-
-
-def _file_sha256(path: Path) -> str:
-    """Return a streaming SHA-256 digest for reproducibility metadata."""
-
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _load_dbaasp_composition_reference(
@@ -546,27 +537,6 @@ def _build_property_predictor(
         objective_config=objective_config,
     )
     return primary
-
-
-def _write_pool(
-    cycle_dir: Path,
-    pool: CandidatePool,
-) -> None:
-    sequences, objectives, records, _, _ = pool.arrays()
-    violations = np.asarray(
-        [
-            float(record.get("constraint_violation", 0.0))
-            for record in records
-        ],
-        dtype=np.float64,
-    )
-    _write_candidate_csv(
-        cycle_dir / "generated_candidates_scored.csv",
-        sequences,
-        objectives,
-        violations,
-        records,
-    )
 
 
 def _choose_latent_centres(
@@ -934,21 +904,8 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         )
     )
     calibration_settings = predictor_config.get("objective_calibration", {})
-    calibration_mode = str(calibration_settings.get("mode", "legacy"))
-    if calibration_mode not in {"legacy", "fixed"}:
-        raise ValueError("objective_calibration.mode must be legacy or fixed.")
-    if calibration_mode == "fixed":
-        calibration_path = resolve_path(base_dir, calibration_settings["fixed_path"])
-        with calibration_path.open("r", encoding="utf-8") as handle:
-            fixed_calibration = json.load(handle)
-        fixed_objectives = fixed_calibration.get("objectives", {})
-        if not {"mic_scale", "hc50_scale"}.issubset(fixed_objectives):
-            raise ValueError("Fixed calibration file lacks MIC or HC50 objective scales.")
-        objective_config = replace(
-            objective_config,
-            mic_scale=float(fixed_objectives["mic_scale"]),
-            hc50_scale=float(fixed_objectives["hc50_scale"]),
-        )
+    if calibration_settings.get("mode", "legacy") != "legacy" or calibration_settings.get("fixed_path") is not None:
+        raise ValueError("Objective scales must be calibrated from the labeled manifests.")
     constraints = ConstraintConfig(
         **_known_kwargs(ConstraintConfig, config.get("constraints", {}))
     )
@@ -967,19 +924,6 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     stopping_config = IterationStopConfig(
         **_known_kwargs(IterationStopConfig, config.get("stopping", {}))
     )
-    fixed_monitor_arguments: dict[str, object] = {}
-    fixed_monitor_ids: np.ndarray | None = None
-    fixed_monitor_metadata: dict[str, object] = {}
-    if stopping_config.monitor_queue_path is not None:
-        queue_path = resolve_path(base_dir, stopping_config.monitor_queue_path)
-        with np.load(queue_path, allow_pickle=False) as queue:
-            latents = np.asarray(queue["latents"], dtype=np.float32)
-            row_seeds = np.asarray(queue["row_seeds"])
-            fixed_monitor_ids = np.asarray(queue["sample_id"])
-        if latents.shape != (stopping_config.monitor_sample_count, int(vae_config["latent_dim"])) or row_seeds.shape != (len(latents),):
-            raise ValueError("Fixed monitor queue dimensions differ from the configured count/latent width.")
-        fixed_monitor_arguments = {"fixed_latents": latents, "row_seeds": row_seeds}
-        fixed_monitor_metadata = {"monitor_queue_path": str(queue_path), "monitor_queue_sha256": _file_sha256(queue_path)}
     quality_values = dict(config.get("candidate_selection", {}))
     quality_values.setdefault(
         "max_robust_broad_log10_mic",
@@ -992,41 +936,13 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
     quality_config = CandidateQualityConfig(
         **_known_kwargs(CandidateQualityConfig, quality_values)
     )
-    update_config = VAEUpdateConfig(
-        **_known_kwargs(VAEUpdateConfig, config.get("vae_update", {}))
-    )
-    empirical_activity_replay: EmpiricalActivityReplay | None = None
-    if update_config.empirical_replay_fraction > 0.0:
-        manifest_path = resolve_path(
-            base_dir,
-            str(update_config.empirical_replay_manifest_path),
-        )
-        empirical_activity_replay = load_empirical_activity_replay(
-            manifest_path,
-            species=update_config.empirical_replay_species,
-            mic_max_um=update_config.empirical_replay_mic_max_um,
-            max_length=update_config.feedback_max_length,
-            validation_fraction=update_config.empirical_replay_validation_fraction,
-            kmer_size=update_config.empirical_replay_kmer_size,
-            jaccard_threshold=update_config.empirical_replay_jaccard_threshold,
-            seed=update_config.seed,
-        )
+    update_config = VAEUpdateConfig.from_config(config.get("vae_update", {}))
     feedback_constraints = replace(
         constraints,
         max_run_length=update_config.feedback_max_run_length,
         max_length=update_config.feedback_max_length,
     )
-    if (
-        update_config.fixed_feedback_count is not None
-        and update_config.fixed_feedback_count != generation_config.target_selected
-    ):
-        raise ValueError("fixed_feedback_count must match generation.target_selected.")
-    if update_config.generated_feedback_only != bool(generation_config.historical_feedback_count):
-        raise ValueError("Generated-only training and historical feedback quotas must be enabled together.")
-    if update_config.generated_feedback_only and round(
-        generation_config.target_selected * update_config.historical_candidate_fraction
-    ) != generation_config.historical_feedback_count:
-        raise ValueError("VAE historical fraction must match the historical feedback quota.")
+    validate_feedback_config(asdict(generation_config), asdict(update_config))
 
     def select_cycle_feedback(
         pool: CandidatePool, reference_sequences: Sequence[str] = (),
@@ -1040,21 +956,18 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 generation_config,
                 historical_feedback_count=0,
             )
-        if update_config.generated_feedback_only:
-            pool = merge_feedback_pools(
-                pool, archive, cycle=cycle, excluded_sequences=validation_archive,
-            )
+        pool = merge_feedback_pools(
+            pool, archive, cycle=cycle, excluded_sequences=validation_archive,
+        )
         return select_feedback_candidates(
             pool,
             quality_config=quality_config,
             generation_config=selection_config,
             preference_count=len(guidance_config.preference_vectors),
-            length_bands=update_config.feedback_length_bands,
             diversity_reference_sequences=reference_sequences,
             constraint_config=feedback_constraints,
             composition_cluster_centroids=composition_cluster_centroids,
             cluster_cap_fraction=update_config.feedback_cluster_cap_fraction,
-            rank_by_stch=update_config.feedback_rank_by_stch,
             proposal_budget_exhausted=proposal_budget_exhausted,
         )
 
@@ -1143,24 +1056,11 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             objective_config,
         )
         calibration_config = predictor_config["objective_calibration"]
-        if calibration_mode == "legacy":
-            calibration = property_predictor.calibrate_objective_scales(
-                mic_manifest_path=resolve_path(base_dir, calibration_config["mic_manifest_path"]),
-                hc50_manifest_path=resolve_path(base_dir, calibration_config["hc50_manifest_path"]),
-                minimum_scale=float(calibration_config.get("minimum_scale", 0.1)),
-            )
-        else:
-            calibration_path = resolve_path(base_dir, calibration_config["fixed_path"])
-            with calibration_path.open("r", encoding="utf-8") as handle:
-                fixed_calibration = json.load(handle)
-            calibration = {
-                "mode": "fixed",
-                "fixed_path": str(calibration_path),
-                "fixed_file_sha256": _file_sha256(calibration_path),
-                "objectives": asdict(objective_config),
-                "source_calibration": fixed_calibration,
-                "predictor_signature": dict(property_predictor.cache_signature),
-            }
+        calibration = property_predictor.calibrate_objective_scales(
+            mic_manifest_path=resolve_path(base_dir, calibration_config["mic_manifest_path"]),
+            hc50_manifest_path=resolve_path(base_dir, calibration_config["hc50_manifest_path"]),
+            minimum_scale=float(calibration_config.get("minimum_scale", 0.1)),
+        )
     objective_config = property_predictor.objective_config
     _write_json(intermediate_dir / "objective_calibration.json", calibration)
     config["predictor"]["robust_objectives"] = asdict(objective_config)
@@ -1197,10 +1097,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         metadata_path=metadata_path,
         expected_training_max_length_limit=update_config.feedback_max_length,
     )
-    replay_path = resolve_path(base_dir, vae_config["replay_csv"])
-    replay_pool: list[str] | None = None
     archive = CandidateArchive()
-    feedback_archive = CandidateArchive()
     validation_archive: set[str] = set()
     feedback_use_counts: dict[str, int] = {}
     recent_feedback: list[tuple[str, ...]] = []
@@ -1285,33 +1182,18 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 temperature=float(vae_config.get("temperature", 0.85)),
                 seed=stopping_config.monitor_seed,
                 loaded_decoder=loaded_decoder,
-                **fixed_monitor_arguments,
-            )
-            write_fasta(
-                (
-                    (f"fixed_{index + 1:05d}", sequence)
-                    for index, sequence in enumerate(fixed_sequences)
-                ),
-                cycle_dir / "vae_fixed_samples.fasta",
             )
             fixed_batch = evaluator.evaluate(fixed_sequences)
-            if fixed_monitor_ids is not None:
-                fixed_batch = replace(fixed_batch, records=tuple(
-                    {**record, "sample_id": str(fixed_monitor_ids[i]), "row_seed": int(fixed_monitor_arguments["row_seeds"][i])}
-                    for i, record in enumerate(fixed_batch.records)
-                ))
             fixed_metrics = _write_scored_batch(
-                cycle_dir / "vae_fixed_scores.csv",
+                None,
                 fixed_batch,
                 quality_config,
             )
             fixed_metrics.update(_strict_monitor_metrics(fixed_batch, quality_config))
-            fixed_metrics.update(fixed_monitor_metadata)
             monitor_metrics = _monitor_tchebycheff_metrics(
                 fixed_batch.objectives,
                 fixed_batch.feasible,
                 guidance_config,
-                monitor_mode=stopping_config.monitor_mode,
             )
             fixed_metrics.update(
                 {
@@ -1325,19 +1207,16 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     **monitor_metrics,
                 }
             )
-            _write_json(cycle_dir / "vae_fixed_metrics.json", fixed_metrics)
 
             pool = CandidatePool()
             admission_diversity = _DiversityIndex(generation_config.diversity_identity_threshold)
-            if generation_config.feedback_composition_limits:
-                for previous_feedback in recent_feedback[-generation_config.recent_feedback_cycles:]:
-                    for sequence in previous_feedback:
-                        admission_diversity.add(sequence)
+            for previous_feedback in recent_feedback[-generation_config.recent_feedback_cycles:]:
+                for sequence in previous_feedback:
+                    admission_diversity.add(sequence)
             raw_count = 0
             raw_lengths: list[int] = []
             batch_index = 0
             batch_metrics: list[dict[str, object]] = []
-            guidance_summaries: list[dict[str, object]] = []
             guidance_history: list[dict[str, object]] = []
             feedback_selection = select_cycle_feedback(pool)
             last_selection_batch = 0
@@ -1398,9 +1277,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 raw_prediction_seconds = perf_counter() - prediction_started
                 raw_cache_stats = dict(evaluator.last_cache_stats)
                 metrics = _write_scored_batch(
-                    cycle_dir
-                    / "proposal_batches"
-                    / f"batch_{batch_index:03d}.csv",
+                    None,
                     raw_batch,
                     quality_config,
                 )
@@ -1413,12 +1290,6 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     }
                 )
                 batch_metrics.append(metrics)
-                guidance_summaries.append(
-                    {
-                        "proposal_batch": batch_index,
-                        **generation.latent_guidance,
-                    }
-                )
                 guidance_history.extend(
                     {**row, "batch": batch_index}
                     for row in generation.latent_history
@@ -1430,14 +1301,13 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 admitted = []
                 rejected_basic = rejected_similarity = 0
                 for index, (sequence, record) in enumerate(zip(batch.sequences, batch.records)):
-                    if generation_config.feedback_composition_limits:
-                        if not record.get("basic_feasible", False):
-                            rejected_basic += 1
-                            continue
-                        if not admission_diversity.accepts(sequence):
-                            rejected_similarity += 1
-                            continue
-                        admission_diversity.add(sequence)
+                    if not record.get("basic_feasible", False):
+                        rejected_basic += 1
+                        continue
+                    if not admission_diversity.accepts(sequence):
+                        rejected_similarity += 1
+                        continue
+                    admission_diversity.add(sequence)
                     admitted.append(index)
                 admitted_indices = np.asarray(admitted, dtype=np.int32)
                 metrics["pool_admitted_count"] = len(admitted)
@@ -1484,7 +1354,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 # Persist progress even if the cycle has not completed yet.
                 _write_json(cycle_dir / "candidate_collection.json", {
                     "complete": False, "raw_decoded_count": raw_count,
-                    "batch_count": batch_index, "batches": batch_metrics,
+                    "batch_count": batch_index,
+                    "basic_feasible_count": len(feasible_sequences),
+                    "feedback_candidate_count": len(feedback_selection.sequences),
                 })
 
             # Keep every basic-feasible proposal, independently of feedback quotas.
@@ -1509,18 +1381,11 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 preferences=guidance_config.preference_vectors,
                 selected_for_vae_update=True,
             )
-            if update_config.generated_feedback_only:
-                current_selection, historical_selection = _split_feedback_sources(feedback_selection)
-                feedback_selection = replace(feedback_selection, records=tuple(
-                    {**record, "feedback_previous_use_count": feedback_use_counts.get(sequence, 0)}
-                    for sequence, record in zip(feedback_selection.sequences, feedback_selection.records)
-                ))
-            else:
-                current_selection = feedback_selection
-                historical_selection = select_cycle_feedback(
-                    feedback_archive if update_config.fixed_feedback_count is None else CandidatePool(),
-                    feedback_selection.sequences,
-                )
+            feedback_selection = replace(feedback_selection, records=tuple(
+                {**record, "feedback_previous_use_count": feedback_use_counts.get(sequence, 0)}
+                for sequence, record in zip(feedback_selection.sequences, feedback_selection.records)
+            ))
+            current_selection, historical_selection = _split_feedback_sources(feedback_selection)
             historical_source_cycles = sorted(
                 {
                     int(record["source_cycle"])
@@ -1534,21 +1399,9 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 raise RuntimeError(
                     "Historical VAE candidates must come from earlier cycles."
                 )
-            _write_candidate_selection(
-                cycle_dir,
-                selection,
-                stem="basic_candidates",
-                fasta_prefix="basic_candidate",
+            candidate_exports = _write_cycle_candidates(
+                cycle_dir, selection, feedback_selection, quality_config,
             )
-            _write_selected_candidates(cycle_dir, feedback_selection)
-            _write_candidate_selection(
-                cycle_dir,
-                historical_selection,
-                stem="historical_update_candidates",
-                fasta_prefix="historical_update_candidate",
-            )
-            _write_pool(cycle_dir, pool)
-            _write_json(cycle_dir / "latent_guidance.json", guidance_summaries)
             _write_guidance_history(
                 cycle_dir / "latent_guidance_history.csv",
                 guidance_history,
@@ -1592,19 +1445,23 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     )
                 },
             }
-            _write_json(cycle_dir / "candidate_collection.json", collection_metrics)
+            _write_json(cycle_dir / "candidate_collection.json", {
+                "complete": True,
+                "raw_decoded_count": raw_count,
+                "batch_count": batch_index,
+                "basic_feasible_count": len(selection.sequences),
+                "feedback_candidate_count": len(feedback_selection.sequences),
+                **candidate_exports,
+            })
             validation_sequences: tuple[str, ...] = ()
-            if update_config.generated_feedback_only and feedback_selection.metrics["target_reached"]:
+            if feedback_selection.metrics["target_reached"]:
                 validation_sequences = _generated_validation_candidates(
                     pool, excluded_sequences=set(archive.arrays()[0]) | set(feedback_selection.sequences) | validation_archive,
                     count=max(1, round(generation_config.target_selected * update_config.validation_fraction)),
                     seed=update_config.seed + cycle,
                 )
                 validation_archive.update(validation_sequences)
-                write_fasta(((f"validation_{i + 1}", s) for i, s in enumerate(validation_sequences)),
-                            cycle_dir / "validation_candidates.fasta")
             archive.add_selection(selection)
-            feedback_archive.add_selection(feedback_selection)
 
             completed_cycles = cycle + 1
             monitor_loss = float(
@@ -1624,7 +1481,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                     "weights_training_cycle": (
                         active_weights_training_cycle
                     ),
-                    "feedback_candidates_csv": str(cycle_dir / "update_candidates.csv"),
+                    "feedback_candidates_csv": str(cycle_dir / "update_2000.cvs"),
                     "encoder": str(current_encoder),
                     "decoder": str(current_decoder),
                     "encoder_sha256": _file_sha256(current_encoder),
@@ -1659,24 +1516,11 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 and not stop.should_stop
             )
             if should_update:
-                if update_config.generated_feedback_only:
-                    replay_pool = []
-                elif replay_pool is None:
-                    replay_pool = sample_replay_sequences(
-                        replay_path,
-                        int(vae_config.get("replay_pool_size", 4096)),
-                        sequence_column=str(
-                            vae_config.get("sequence_column", "sequence")
-                        ),
-                        max_length=update_config.feedback_max_length,
-                        seed=update_config.seed,
-                    )
                 update_started = perf_counter()
                 candidate = update_vae(
                     current_encoder,
                     current_decoder,
                     current_selection.sequences,
-                    replay_pool,
                     property_predictor,
                     cycle_dir / "vae_update",
                     strategy=update_strategy,
@@ -1690,7 +1534,6 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                         historical_selection.preference_indices
                     ),
                     generated_validation_sequences=validation_sequences,
-                    empirical_activity_replay=empirical_activity_replay,
                     config=replace(
                         update_config,
                         seed=update_config.seed + cycle,
@@ -1701,9 +1544,8 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 update_result = _jsonable(candidate)
                 update_result["trainer_accepted"] = bool(candidate.accepted)
                 update_result["monitor_accepted"] = False
-                if update_config.generated_feedback_only:
-                    for sequence in feedback_selection.sequences:
-                        feedback_use_counts[sequence] = feedback_use_counts.get(sequence, 0) + 1
+                for sequence in feedback_selection.sequences:
+                    feedback_use_counts[sequence] = feedback_use_counts.get(sequence, 0) + 1
                 adopted = bool(candidate.accepted)
                 if adopted:
                     try:
@@ -1715,21 +1557,26 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                             temperature=float(vae_config.get("temperature", 0.85)),
                             seed=stopping_config.monitor_seed,
                             loaded_decoder=update_trainer.decoder,
-                            **fixed_monitor_arguments,
                         )
                         post_batch = evaluator.evaluate(post_sequences)
-                        if fixed_monitor_ids is not None:
-                            post_batch = replace(post_batch, records=tuple(
-                                {**record, "sample_id": str(fixed_monitor_ids[i]), "row_seed": int(fixed_monitor_arguments["row_seeds"][i])}
-                                for i, record in enumerate(post_batch.records)
-                            ))
-                        _write_scored_batch(cycle_dir / "vae_updated_fixed_scores.csv", post_batch, quality_config)
+                        post_metrics = _write_scored_batch(None, post_batch, quality_config)
+                        post_metrics.update(_strict_monitor_metrics(post_batch, quality_config))
+                        post_metrics.update(
+                            measurement_scope="fixed_decoder_samples",
+                            seed=stopping_config.monitor_seed,
+                            raw_length_metrics=_summarize_decoded_lengths(
+                                [len(sequence) for sequence in post_sequences],
+                                feedback_max_length=update_config.feedback_max_length,
+                                decoder_max_length=update_config.max_length,
+                            ),
+                        )
+                        update_result["post_update_fixed_metrics"] = post_metrics
                         update_result["pre_update_mic_components"] = fixed_metrics[
                             "mic_prediction_components_by_species"
                         ]
-                        update_result["post_update_mic_components"] = _strict_monitor_metrics(
-                            post_batch, quality_config,
-                        )["mic_prediction_components_by_species"]
+                        update_result["post_update_mic_components"] = post_metrics[
+                            "mic_prediction_components_by_species"
+                        ]
                         adopted, adoption_metrics = _updated_monitor_decision(
                             post_batch.objectives, post_batch.feasible,
                             previous_loss=monitor_loss, guidance=guidance_config,
@@ -1793,7 +1640,6 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             update_result["effective_update_count"] = effective_update_count
             recent_feedback.append(tuple(feedback_selection.sequences))
             recent_feedback = recent_feedback[-generation_config.recent_feedback_cycles:]
-            _write_json(cycle_dir / "vae_update_result.json", update_result)
 
             cycle_summary = {
                 "cycle": cycle,
@@ -1804,6 +1650,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 },
                 "fixed_sample_metrics": fixed_metrics,
                 "candidate_collection": collection_metrics,
+                "candidate_exports": candidate_exports,
                 "basic_candidate_count": len(selection.sequences),
                 "feedback_candidate_count": len(feedback_selection.sequences),
                 "cross_cycle_candidate_count": len(archive),
@@ -1823,8 +1670,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 f"vae_updated={vae_updated} stagnant={stagnant_count}"
             )
             if (
-                generation_config.species_resolved_high_performance
-                and raw_count >= generation_config.max_proposals
+                raw_count >= generation_config.max_proposals
                 and not feedback_selection.metrics["target_reached"]
             ):
                 stop_reason = "constrained_feedback_shortfall_at_proposal_cap"
@@ -1872,7 +1718,7 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
                 ),
                 quality_config=quality_config,
                 feedback_candidates_path=(
-                    cycles_dir / f"cycle_{int(best_checkpoint['cycle']):03d}" / "update_candidates.csv"
+                    _cycle_feedback_path(cycles_dir / f"cycle_{int(best_checkpoint['cycle']):03d}")
                     if best_checkpoint is not None else None
                 ),
                 feedback_cycle=(int(best_checkpoint["cycle"]) if best_checkpoint else None),
@@ -1885,23 +1731,6 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
         current_encoder = Path(str(best_checkpoint["encoder"]))
         current_decoder = Path(str(best_checkpoint["decoder"]))
     _write_all_candidates(output_dir, archive)
-    global_selection: dict[str, object] | None = None
-    sequences: tuple[str, ...] = ()
-    if final_harvest_config.automatic_global_selection:
-        final_selection = select_candidates(
-            archive,
-            quality_config=quality_config,
-            generation_config=generation_config,
-            preference_count=len(guidance_config.preference_vectors),
-            constraint_config=constraints,
-            composition_cluster_centroids=composition_cluster_centroids,
-        )
-        _write_candidate_selection(
-            output_dir, final_selection,
-            stem="selected_candidates", fasta_prefix="selected_candidate",
-        )
-        sequences = final_selection.sequences
-        global_selection = final_selection.metrics
     summary = {
         "config": str(Path(config_path).resolve()),
         "objective_count": 2,
@@ -1910,24 +1739,13 @@ def run_pipeline(config_path: str | Path) -> dict[str, object]:
             "F2=pessimistic HC50 target loss with support penalty",
         ],
         "robust_objective_config": asdict(objective_config),
-        "empirical_activity_replay": (
-            dict(empirical_activity_replay.metrics)
-            if empirical_activity_replay is not None else None
-        ),
         "cycles_completed": len(cycle_summaries),
         "stop_reason": stop_reason,
         "all_candidate_count": len(archive),
-        "global_selection": global_selection,
-        "selected_candidate_count": (
-            len(sequences) if final_harvest_config.automatic_global_selection else None
-        ),
-        "selected_candidates_csv": (
-            str(output_dir / "selected_candidates.csv")
-            if final_harvest_config.automatic_global_selection
-            else None
-        ),
+        "global_selection": None,
+        "selected_candidate_count": None,
+        "selected_candidates_csv": None,
         "final_harvest": final_harvest_summary,
-        "cnn_audit_enabled": False,
         "final_candidate_count": None,
         "all_candidates_fasta": str(output_dir / "all_candidates.fasta"),
         "all_candidates_csv": str(output_dir / "all_candidates.csv"),
@@ -2032,10 +1850,10 @@ def _load_final_harvest_source(
         if expected_hash is not None and actual_hash != expected_hash:
             raise ValueError(f"Frozen VAE {kind} weights differ from the selected checkpoint.")
         artifacts[kind] = {"path": str(path), "sha256": actual_hash}
-    feedback_path = (
-        source_dir / "intermediate" / "cycles"
-        / f"cycle_{int(best['cycle']):03d}" / "update_candidates.csv"
-    )
+    feedback_path = Path(best.get(
+        "feedback_candidates_csv",
+        _cycle_feedback_path(source_dir / "intermediate" / "cycles" / f"cycle_{int(best['cycle']):03d}"),
+    ))
     provenance = {
         "source_experiment": str(source_dir),
         "source_config_sha256": _file_sha256(snapshot_path),
@@ -2087,9 +1905,7 @@ def run_final_harvest(
         generation_config = replace(
             generation_config, max_proposals=int(max_proposals),
         )
-    update_config = VAEUpdateConfig(
-        **_known_kwargs(VAEUpdateConfig, config["vae_update"])
-    )
+    update_config = VAEUpdateConfig.from_config(config["vae_update"])
     guidance_config = TchebycheffConfig(
         **_known_kwargs(TchebycheffConfig, config["tchebycheff"])
     )
@@ -2099,7 +1915,9 @@ def run_final_harvest(
     constraints = ConstraintConfig(
         **_known_kwargs(ConstraintConfig, config["constraints"])
     )
-    objective_config = RobustObjectiveConfig(**config["predictor"]["robust_objectives"])
+    objective_config = RobustObjectiveConfig(
+        **_known_kwargs(RobustObjectiveConfig, config["predictor"]["robust_objectives"])
+    )
     best = source_summary["best_checkpoint"]
     encoder_path = resolve_path(base_dir, best["encoder"])
     decoder_path = resolve_path(base_dir, best["decoder"])
@@ -2116,7 +1934,9 @@ def run_final_harvest(
     recent: list[str] = []
     recent_paths: list[dict[str, str]] = []
     for cycle in source_summary["cycles"][-generation_config.recent_feedback_cycles:]:
-        path = source_dir / "intermediate" / "cycles" / f"cycle_{int(cycle['cycle']):03d}" / "update_candidates.csv"
+        path = _cycle_feedback_path(
+            source_dir / "intermediate" / "cycles" / f"cycle_{int(cycle['cycle']):03d}",
+        )
         recent.extend(pd.read_csv(path, usecols=["sequence"])["sequence"].map(normalize_sequence))
         recent_paths.append({"path": str(path), "sha256": _file_sha256(path)})
     provenance["history_sha256"] = _file_sha256(history_path)
@@ -2199,7 +2019,6 @@ def _save_activity_queue(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
 def _decode_activity_queue(
     context: Mapping[str, Any], queue_path: Path, *, decoder_path: Path,
     latent_output_path: Path | None = None,
-    conditions: np.ndarray | None = None,
 ) -> pd.DataFrame:
     """Decode frozen latents once with reproducible row seeds; never optimize or score."""
     from ..train import _generation_source
@@ -2215,11 +2034,10 @@ def _decode_activity_queue(
     with np.load(queue_path, allow_pickle=False) as saved:
         arrays = {name: saved[name] for name in saved.files}
     latents = arrays["latents"]
-    inputs = [latents, conditions] if conditions is not None else latents
-    lengths = infer_decoder_lengths(np.asarray(decoder.predict(inputs, batch_size=128, verbose=0)))
+    lengths = infer_decoder_lengths(np.asarray(decoder.predict(latents, batch_size=128, verbose=0)))
     sequences = sample_decoder(decoder, latents, lengths,
         temperature=float(source["vae"]["temperature"]), row_seeds=arrays["row_seeds"],
-        sampling_mode="stateless_gumbel", conditions=conditions)
+        sampling_mode="stateless_gumbel")
     extra = {"initial_scored_sequence": np.asarray(sequences, dtype=str),
              "scored_sequence": np.asarray(sequences, dtype=str),
              "best_step": np.zeros(len(latents), dtype=np.int32), "scored_length": lengths,

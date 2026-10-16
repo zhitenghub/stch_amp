@@ -34,10 +34,10 @@ External MIC scoring with esAMPMIC and sequence embeddings with
 
 ## QMAP
 
-MIC and HC50 labels, with dataset splits built using `qmap-benchmark==0.1.1`.
+Pinned DBAASP sequences (`dbaasp.json`) for composition diversity in generation.
 
 - Source: <https://huggingface.co/datasets/anthol42/qmap_benchmark_2025>.
 - Revision: `cf5ff24fd963f293ff4bc24e5933b411bec1bf33`.
 - Redistribution license: unspecified in the recorded source; download the
-  pinned dataset directly. Raw data and derived label tables are excluded from Git.
+  pinned dataset directly. Raw data are excluded from Git.
 - Reference: Lavertu et al. (2026), <https://doi.org/10.1038/s41598-026-56004-8>.

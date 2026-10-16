@@ -9,7 +9,6 @@
     "historical_comparison": false
   },
   "experiment": {
-    "activity_fraction": 1.0,
-    "bootstrap_iterations": 10000
+    "activity_fraction": 1.0
   }
 }
