@@ -432,6 +432,7 @@ def _build_update_step(
                     guidance,
                     input_mode="hard_straight_through",
                     row_seeds=row_seeds,
+                    mask_empty_rows=False,
                 )
                 return value
 
@@ -568,10 +569,13 @@ def update_vae(
     strategy: object | None = None,
     property_predictors: Sequence[object] | None = None,
     trainer: VAEUpdateTrainer | None = None,
+    save_metadata: bool = True,
 ) -> VAEUpdateResult:
     """Fine-tune on generated feedback with separate generated validation."""
 
     update_started = perf_counter()
+    if not save_metadata and any((Path(output_dir) / name).exists() for name in ("encoder.keras", "decoder.keras")):
+        raise FileExistsError(f"Refusing to overwrite VAE weights in {output_dir}")
     import tensorflow as tf
     from tensorflow import keras
 
@@ -861,14 +865,9 @@ def update_vae(
         "metrics": metrics,
         "reasons": reasons,
     }
-    with (output_dir / "update_metadata.json").open("w", encoding="utf-8") as handle:
-        json.dump(
-            _json_safe(metadata),
-            handle,
-            indent=2,
-            ensure_ascii=False,
-            allow_nan=False,
-        )
+    if save_metadata:
+        with (output_dir / "update_metadata.json").open("w", encoding="utf-8") as handle:
+            json.dump(_json_safe(metadata), handle, indent=2, ensure_ascii=False, allow_nan=False)
     return VAEUpdateResult(
         accepted=not reasons,
         encoder_path=str(output_encoder),

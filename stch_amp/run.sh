@@ -22,6 +22,7 @@ ESAMPMIC_INPUTS=("${ESAMPMIC_DIR}"/data/{EC,SA,PA}_X_{train,val,test}_40.csv)
 
 RUN_TESTS=0
 DRY_RUN=0
+RESUME=0
 EXPERIMENT_NAME=""
 PREDICTOR_RUN=""
 MASTER_SEED=""
@@ -29,7 +30,7 @@ FINAL_SEED=194297
 
 usage() {
   printf '%s\n' \
-    "Usage: $0 [--experiment NAME] [--predictor-run PATH] [--seed INTEGER] [--generation-config PATH] [--with-tests] [--dry-run]" \
+    "Usage: $0 [--experiment NAME] [--predictor-run PATH] [--seed INTEGER] [--generation-config PATH] [--with-tests] [--dry-run] [--resume]" \
     "Run training, iterative generation, fine-tuning and final sampling." \
     "Without --experiment, the next experiment_NN is selected."
 }
@@ -68,6 +69,9 @@ while (($#)); do
     --dry-run)
       DRY_RUN=1
       ;;
+    --resume)
+      RESUME=1
+      ;;
     -h|--help)
       usage
       exit 0
@@ -90,6 +94,10 @@ if [[ "${GENERATION_CONFIG}" != /* ]]; then
 fi
 
 if [[ -z "${EXPERIMENT_NAME}" ]]; then
+  if ((RESUME == 1)); then
+    printf '%s\n' '--resume requires --experiment experiment_NN.' >&2
+    exit 2
+  fi
   EXPERIMENT_NAME="$(next_experiment_name)"
 elif [[ ! "${EXPERIMENT_NAME}" =~ ^experiment_[0-9]+$ ]]; then
   printf 'Invalid experiment name: %s. Expected experiment_NN.\n' "${EXPERIMENT_NAME}" >&2
@@ -113,6 +121,17 @@ for executable in python conda; do
     exit 1
   fi
 done
+
+# TensorFlow must find the CUDA libraries installed in the active environment.
+export LD_LIBRARY_PATH="$(python - <<'PY_CUDA'
+import os
+import sysconfig
+from pathlib import Path
+paths = [str(path) for path in sorted((Path(sysconfig.get_path("purelib")) / "nvidia").glob("*/lib"))]
+paths.extend(path for path in os.environ.get("LD_LIBRARY_PATH", "").split(":") if path)
+print(":".join(dict.fromkeys(paths)))
+PY_CUDA
+)"
 
 if [[ -n "${MASTER_SEED}" ]]; then
   seed_values="$(python - "${MASTER_SEED}" <<'PY_SEED'
@@ -197,6 +216,48 @@ prepare_property_data() {
   run_command python -m stch_amp.prepare_property_data build \
     --config "${PROPERTY_DATA_CONFIG}"
 }
+
+if ((RESUME == 1)); then
+  if [[ -n "${PREDICTOR_RUN}" ]]; then
+    printf '%s\n' '--resume cannot be combined with --predictor-run.' >&2
+    exit 2
+  fi
+  if [[ "${GENERATION_CONFIG}" != "${SCRIPT_DIR}/configs/iterative_generation.json" ]]; then
+    printf '%s\n' '--resume uses the saved experiment config; omit --generation-config.' >&2
+    exit 2
+  fi
+  require_files "${REPRO_DIR}/generator_seeds.json"
+  saved_seeds="$(python - "${REPRO_DIR}/generator_seeds.json" "${MASTER_SEED}" <<'PY_RESUME'
+import json
+import sys
+with open(sys.argv[1], encoding='utf-8') as handle:
+    saved = json.load(handle)
+if sys.argv[2] and int(sys.argv[2]) != saved['master_seed']:
+    raise SystemExit('Resume --seed differs from the saved master seed.')
+print(saved['master_seed'], saved['stage_seeds']['final_sampling'])
+PY_RESUME
+)"
+  read -r MASTER_SEED FINAL_SEED <<< "${saved_seeds}"
+  export PYTHONHASHSEED="${MASTER_SEED}"
+  GENERATION_CONFIG="${CONFIG_SNAPSHOT_DIR}/iterative_generation.json"
+  ACTIVITY_CONFIG="${CONFIG_SNAPSHOT_DIR}/measured_activity.json"
+  require_files "${GENERATION_CONFIG}" "${ACTIVITY_CONFIG}"
+  python -m stch_amp.gen_iter --config "${GENERATION_CONFIG}" --resume-check
+  if ((RUN_TESTS == 1)); then
+    run_command "${SCRIPT_DIR}/validation/run_tests.sh"
+  fi
+  run_command python -m stch_amp.gen_iter --config "${GENERATION_CONFIG}" --resume
+  run_command python -m stch_amp.train --measured-activity-from "${OUTPUT_ROOT}" \
+    --stage all --final-seed "${FINAL_SEED}" --activity-config "${ACTIVITY_CONFIG}"
+  run_command python -m stch_amp.gen_iter --activity-from "${OUTPUT_ROOT}" \
+    --final-seed "${FINAL_SEED}" --activity-config "${ACTIVITY_CONFIG}"
+  if ((DRY_RUN == 1)); then
+    printf 'Resume dry run completed.\n'
+  else
+    printf 'Resumed run completed: %s\n' "${OUTPUT_ROOT}"
+  fi
+  exit 0
+fi
 
 require_files \
   "${VAE_CONFIG}" \

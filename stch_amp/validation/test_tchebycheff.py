@@ -227,6 +227,129 @@ def test_hard_property_scoring_retains_nonzero_gradients():
     assert np.any(gradient != 0)
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("input_mode", ["soft", "hard_straight_through"])
+def test_property_loss_skips_empty_rows_without_changing_valid_gradients(compiled, input_mode):
+    import tensorflow as tf
+
+    class Predictor:
+        def guidance_objectives(self, probabilities, lengths):
+            tf.debugging.assert_positive(lengths)
+            tf.debugging.assert_positive(tf.shape(lengths)[0])
+            mask = tf.sequence_mask(lengths, 4, dtype=tf.float32)
+            score = tf.reduce_sum(probabilities[:, :, 1] * mask, axis=1)
+            return tf.stack([-score, score * .3], axis=1)
+
+    config = TchebycheffConfig(show_progress=False)
+    predictor = Predictor()
+
+    def evaluate(logits, lengths, preferences, seeds):
+        with tf.GradientTape() as tape:
+            tape.watch(logits)
+            loss, objectives, tokens = property_loss_from_logits(
+                logits, lengths, predictor, preferences, config,
+                input_mode=input_mode, row_seeds=seeds, return_tokens=True,
+            )
+        return loss, objectives, tokens, tape.gradient(loss, logits)
+
+    if compiled:
+        evaluate = tf.function(evaluate, autograph=False)
+    logits = tf.constant(np.random.default_rng(53).normal(size=(3, 4, 21)), tf.float32)
+    lengths = tf.constant([4, 0, 2])
+    preferences = preference_tensor(3, config, offset=4)
+    seeds = tf.constant([11, 12, 13], tf.int64)
+    indices = tf.constant([0, 2])
+    actual = evaluate(logits, lengths, preferences, seeds)
+    expected = evaluate(*(tf.gather(value, indices) for value in (logits, lengths, preferences, seeds)))
+
+    # Empty rows remain in the proposal budget, so loss and gradients retain
+    # their original per-proposal normalization and preference/seed assignment.
+    assert float(actual[0]) == pytest.approx(float(expected[0]) * 2 / 3)
+    np.testing.assert_allclose(tf.gather(actual[1], indices), expected[1], atol=1e-6)
+    np.testing.assert_allclose(tf.gather(actual[3], indices), expected[3] * 2 / 3, atol=1e-6)
+    np.testing.assert_array_equal(actual[3][1], 0.)
+    assert bool(tf.reduce_any(actual[3] != 0))
+    if input_mode == "hard_straight_through":
+        np.testing.assert_array_equal(tf.gather(actual[2], indices), expected[2])
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_all_empty_guidance_never_calls_predictor(compiled):
+    import tensorflow as tf
+
+    class Decoder:
+        def __call__(self, latents, training=False):
+            value = latents[:, None, :1]
+            return tf.tile(tf.concat([value, tf.zeros((tf.shape(latents)[0], 1, 20))], axis=2), [1, 4, 1])
+
+    class Predictor:
+        def guidance_objectives(self, probabilities, lengths):
+            pytest.fail("All-empty guidance must not trace or call the predictor")
+
+    decoder, predictor = Decoder(), Predictor()
+    config = TchebycheffConfig(steps=2, min_steps=1, show_progress=False)
+    kernel = LatentGuidanceKernel(decoder, predictor, config, 2, compiled=compiled)
+    latents = np.ones((2, 2), np.float32)
+    seeds = np.asarray([71, 72], np.int64)
+    result = optimize_latents(decoder, predictor, latents, np.zeros(2, np.int32), config,
+                             kernel=kernel, row_seeds=seeds)
+
+    assert result.applied
+    assert result.scored_sequences == ("", "")
+    np.testing.assert_array_equal(result.latents, latents)
+    np.testing.assert_array_equal(result.row_seeds, seeds)
+    np.testing.assert_array_equal(result.best_steps, 0)
+    assert np.isfinite(result.initial_loss)
+    assert np.isfinite(result.final_mean_objectives).all()
+
+
+@pytest.mark.parametrize("lengths", [(4, 5), (4, 0), (0, 0)])
+def test_compiled_guidance_with_prott5_gradient_bridge(lengths):
+    import tensorflow as tf
+    from stch_amp.predictors.prott5 import tensorflow_embeddings
+
+    class Client:
+        forward_calls = 0
+        backward_calls = 0
+
+        def embeddings(self, probabilities, sizes):
+            self.forward_calls += 1
+            assert np.all(np.asarray(sizes) > 0)
+            values = np.asarray(probabilities, dtype=np.float32)
+            return np.repeat(values[:, :, 1:2], 1024, axis=2)
+
+        def vjp(self, probabilities, sizes, upstream):
+            self.backward_calls += 1
+            assert np.all(np.asarray(sizes) > 0)
+            gradient = np.zeros_like(np.asarray(probabilities))
+            gradient[:, :, 1] = np.asarray(upstream).sum(axis=2)
+            return gradient
+
+    client = Client()
+
+    class Predictor:
+        def guidance_objectives(self, probabilities, sizes):
+            embeddings = tensorflow_embeddings(client, probabilities, sizes)
+            mic = tf.reduce_mean(embeddings[:, :, 0], axis=1)
+            hc50 = tf.reduce_mean(probabilities[:, :, 2], axis=1)
+            return tf.stack([-mic, hc50], axis=1)
+
+    inputs = tf.keras.Input((2,))
+    logits = tf.keras.layers.Dense(40 * 21, kernel_initializer=tf.keras.initializers.GlorotUniform(seed=83))(inputs)
+    decoder = tf.keras.Model(inputs, tf.keras.layers.Reshape((40, 21))(logits))
+    predictor = Predictor()
+    config = TchebycheffConfig(steps=2, min_steps=2, show_progress=False)
+    kernel = LatentGuidanceKernel(decoder, predictor, config, 2,
+        mask_empty_rows=0 in lengths)
+    latents = np.asarray([[.1, -.2], [.3, -.4]], np.float32)
+    result = optimize_latents(decoder, predictor, latents, np.asarray(lengths), config, kernel=kernel)
+    assert result.applied and np.isfinite(result.latents).all()
+    empty = np.asarray(lengths) == 0
+    np.testing.assert_array_equal(result.latents[empty], latents[empty])
+    assert (client.forward_calls > 0) == any(lengths)
+    assert (client.backward_calls > 0) == any(lengths)
+
+
 def test_rollback_preserves_small_improvements_and_final_step(monkeypatch):
     import tensorflow as tf
     import stch_amp.vae.tchebycheff as module

@@ -86,6 +86,12 @@ def validate_feedback_config(
     minimum = generation.get("min_feasible_before_selection", 1)
     history = generation.get("historical_feedback_count", 0)
     high_performance = generation.get("high_performance_feedback_count", 0)
+    fixed_count = generation.get("fixed_candidate_count")
+    if fixed_count is not None:
+        if isinstance(fixed_count, bool) or not isinstance(fixed_count, Integral) or fixed_count < target:
+            raise ValueError("fixed_candidate_count must be an integer covering target_selected.")
+        if high_performance:
+            raise ValueError("Fixed-candidate feedback requires high_performance_feedback_count=0.")
     for name, value, lower in (
         ("target_selected", target, 1), ("max_proposals", budget, 1),
         ("min_feasible_before_selection", minimum, 1),
@@ -94,7 +100,7 @@ def validate_feedback_config(
     ):
         if isinstance(value, bool) or not isinstance(value, Integral) or value < lower:
             raise ValueError(f"{name} must be an integer >= {lower}.")
-    if budget < max(target, minimum):
+    if fixed_count is None and budget < max(target, minimum):
         raise ValueError("max_proposals must cover target_selected and min_feasible_before_selection.")
     if history >= target or high_performance > target - history:
         raise ValueError("Current and historical feedback quotas must fit target_selected.")
@@ -104,7 +110,7 @@ def validate_feedback_config(
             raise TypeError(f"{name} must be boolean.")
         if not value:
             raise ValueError("Formal species-resolved selection requires constrained feedback.")
-    if high_performance < 1:
+    if fixed_count is None and high_performance < 1:
         raise ValueError("Formal feedback requires a positive high-performance target.")
     fixed = update.get("fixed_feedback_count", 2000)
     if (
@@ -207,19 +213,29 @@ def prepare_predictor_run(
     output = Path(output_root).resolve()
     config, base = load_config(generation_config)
     relocations: dict[str, str] = {}
+    recorded_base: Path | None = None
 
     def artifact(value: str | Path) -> Path:
         original = resolve_path(base, value)
+        resolved = original
+        if recorded_base is not None and recorded_base != base and run.is_relative_to(base):
+            # Selecting a copied run binds its artifacts to the copied project,
+            # even when the original project is still accessible on this node.
+            try:
+                resolved = base / original.relative_to(recorded_base)
+            except ValueError:
+                pass
         try:
-            archived = base / "backup" / original.relative_to(base / "outputs")
+            archived = base / "backup" / resolved.relative_to(base / "outputs")
         except ValueError:
-            return original
-        # A selected archived run must not accidentally load a newly created
-        # outputs/experiment_01 in place of its original source experiment.
-        if archived.exists() and (run.is_relative_to(base / "backup") or not original.exists()):
-            relocations[str(original)] = str(archived)
-            return archived
-        return original
+            pass
+        else:
+            # A selected archived run must not load a new outputs/experiment_01.
+            if archived.exists() and (run.is_relative_to(base / "backup") or not resolved.exists()):
+                resolved = archived
+        if resolved != original:
+            relocations[str(original)] = str(resolved)
+        return resolved
 
     if config.get("rank_correction", {}).get("enabled", False):
         raise ValueError("Rank correction is retired; use internal ProtT5-LoRA predictions.")
@@ -251,7 +267,7 @@ def prepare_predictor_run(
             raise FileNotFoundError("Missing ProtT5 training inputs: " + ", ".join(missing))
     else:
         summary = read_json(run / "training_summary.json")
-        runtime, _ = load_config(run / "generation_config.json")
+        runtime, recorded_base = load_config(run / "generation_config.json")
         source = artifact(summary["source_experiment"])
         mic_metadata = artifact(summary["mic_metadata"])
         metadata = read_json(mic_metadata)
@@ -303,7 +319,7 @@ def prepare_predictor_run(
         support_path=str(property_dir / "property_support.npz"),
     )
     for key, default in (("prott5_dtype", "float32"),
-                         ("prott5_microbatch", 32),
+                         ("prott5_microbatch", 16),
                          ("prott5_matmul_precision", "highest")):
         predictor[key] = runtime["predictor"].get(key, default)
     predictor["objective_calibration"].update(

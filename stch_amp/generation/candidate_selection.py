@@ -53,6 +53,7 @@ class CandidateGenerationConfig:
     guidance_batch_size: int = 128
     min_proposals_before_stop: int = 4096
     target_selected: int = 1000
+    fixed_candidate_count: int | None = None
     high_performance_feedback_count: int = 0
     historical_feedback_count: int = 0
     min_feasible_before_selection: int = 1
@@ -75,6 +76,10 @@ class CandidateGenerationConfig:
     decoder_rng_mode: str = "shared"
 
     def __post_init__(self) -> None:
+        if self.fixed_candidate_count is not None:
+            _positive_integer("fixed_candidate_count", self.fixed_candidate_count)
+            if self.fixed_candidate_count < self.target_selected:
+                raise ValueError("fixed_candidate_count must cover target_selected.")
         _positive_integer("recent_feedback_cycles", self.recent_feedback_cycles)
         for name in (
             "feedback_max_rkw_fraction", "feedback_max_trp_fraction",
@@ -123,11 +128,11 @@ class CandidateGenerationConfig:
             or self.min_proposals_before_stop < 0
         ):
             raise ValueError("min_proposals_before_stop must be a non-negative integer.")
-        if self.min_feasible_before_selection > self.max_proposals:
+        if self.fixed_candidate_count is None and self.min_feasible_before_selection > self.max_proposals:
             raise ValueError("min_feasible_before_selection exceeds max_proposals.")
-        if self.max_proposals < self.target_selected:
+        if self.fixed_candidate_count is None and self.max_proposals < self.target_selected:
             raise ValueError("max_proposals must be at least target_selected.")
-        if self.min_proposals_before_stop > self.max_proposals:
+        if self.fixed_candidate_count is None and self.min_proposals_before_stop > self.max_proposals:
             raise ValueError(
                 "min_proposals_before_stop cannot exceed max_proposals."
             )
@@ -739,14 +744,16 @@ def _select_composition_constrained_feedback(
     """
     sequences, objectives, records, preferences, scores = pool.arrays()
     target = config.target_selected
+    fixed_mode = config.fixed_candidate_count is not None
     if target % preference_count:
         raise ValueError("Feedback target must be divisible by preference count.")
     diversity = _DiversityIndex(config.diversity_identity_threshold)
     for sequence in references:
         diversity.add(sequence)
     eligible = []
-    ranking_scores = _four_target_feedback_scores(records, quality_config)
-    high_performance_mask = _species_resolved_high_performance_mask(records, quality_config)
+    ranking_scores = scores.copy() if fixed_mode else _four_target_feedback_scores(records, quality_config)
+    high_performance_mask = (np.zeros(len(records), dtype=bool) if fixed_mode
+                             else _species_resolved_high_performance_mask(records, quality_config))
     history_mode = config.historical_feedback_count > 0
     historical_mask = np.asarray([
         record.get("feedback_source") == "historical" for record in records
@@ -760,8 +767,8 @@ def _select_composition_constrained_feedback(
         and np.count_nonzero(high_performance_mask & historical_mask) >= config.historical_feedback_count
     )
     order = (
-        () if history_mode and not proposal_budget_exhausted and not raw_quotas_possible
-        else np.argsort(ranking_scores, kind="stable")
+        () if not fixed_mode and history_mode and not proposal_budget_exhausted and not raw_quotas_possible
+        else sorted(range(len(sequences)), key=lambda i: (float(ranking_scores[i]), sequences[i]))
     )
     for index in order:
         sequence = sequences[index]
@@ -770,10 +777,10 @@ def _select_composition_constrained_feedback(
                 or not np.isfinite(scores[index])
                 or not np.isfinite(ranking_scores[index])
                 or not evaluate_sequence(sequence, constraints).feasible
-                or (not history_mode and not diversity.accepts(sequence))):
+                or (not fixed_mode and not history_mode and not diversity.accepts(sequence))):
             continue
         eligible.append(int(index))
-        if not history_mode:
+        if not history_mode and not fixed_mode:
             diversity.add(sequence)
     indices = np.asarray(eligible, dtype=np.int32)
     high_performance = high_performance_mask[indices]
@@ -782,7 +789,7 @@ def _select_composition_constrained_feedback(
     historical_high = high_performance & historical
     if history_mode:
         high_performance = current_high
-    high_performance_target = config.high_performance_feedback_count
+    high_performance_target = 0 if fixed_mode else config.high_performance_feedback_count
     allow_shortfall = proposal_budget_exhausted
     metrics: dict[str, object] = {
         "pool_size": len(sequences), "quality_count": len(indices),
@@ -828,7 +835,14 @@ def _select_composition_constrained_feedback(
                 np.inf,
             )
         history_row = len(rows)
-        if history_mode:
+        if fixed_mode:
+            if config.historical_feedback_count % preference_count:
+                raise ValueError("Historical feedback must divide evenly across preferences.")
+            bound(historical.astype(float), 0, config.historical_feedback_count)
+            for preference in range(preference_count):
+                bound((historical & (preferences[indices] == preference)).astype(float),
+                      0, config.historical_feedback_count // preference_count)
+        elif history_mode:
             bound(historical.astype(float), config.historical_feedback_count, config.historical_feedback_count)
             bound(historical_high.astype(float), config.historical_feedback_count, np.inf)
         bound(lengths * (rkw - config.feedback_max_rkw_fraction), -np.inf, 0)
@@ -903,7 +917,7 @@ def _select_composition_constrained_feedback(
                          and np.all(actual <= np.asarray(upper) + 1e-8))
                 if not valid:
                     return None
-                if not history_mode:
+                if not history_mode and not fixed_mode:
                     return rounded
                 # Add only discovered conflicts. Either candidate remains usable
                 # with a different partner, preserving feasible quota combinations.
@@ -935,9 +949,27 @@ def _select_composition_constrained_feedback(
                 metrics[key] = int(metrics.get(key, 0)) + conflicts
 
         binary = None
-        if np.count_nonzero(high_performance) >= high_performance_target:
+        if fixed_mode:
+            reserved = solve(-historical.astype(float), prefix="history_")
+            metrics["solver_status"] = metrics["history_solver_status"]
+            metrics["solver_message"] = metrics["history_solver_message"]
+            if reserved is not None:
+                history_count = int(np.count_nonzero(historical[reserved == 1]))
+                history_upper_bound = sum(min(config.historical_feedback_count // preference_count,
+                    int(np.count_nonzero(historical & (preferences[indices] == p))))
+                    for p in range(preference_count))
+                # A timeout is not evidence that a historical quota is impossible.
+                if metrics["history_solver_status"] == 0 or history_count == history_upper_bound:
+                    lower[history_row] = upper[history_row] = history_count
+                    binary = solve(ranking_cost)
+                    if binary is None:
+                        binary = reserved
+                        metrics["solution_source"] = "verified_history_reservation"
+                else:
+                    metrics["solver_status"] = "historical_quota_unresolved"
+        elif np.count_nonzero(high_performance) >= high_performance_target:
             binary = solve(ranking_cost)
-        if binary is None and allow_shortfall and history_mode:
+        if not fixed_mode and binary is None and allow_shortfall and history_mode:
             # At the proposal cap: retain as much history as feasible, then
             # reserve current and historical high performers, finally rank.
             lower[preference_count] = 0
@@ -964,7 +996,7 @@ def _select_composition_constrained_feedback(
                 if binary is None:
                     binary = reserved
                     metrics["solution_source"] = "verified_history_quota_reservation"
-        elif binary is None and allow_shortfall:
+        elif not fixed_mode and binary is None and allow_shortfall:
             # The quota row follows the exact preference counts. First find a
             # full feasible set retaining as many high performers as possible.
             # A time-limited incumbent is usable, but is not a proven maximum.
@@ -1021,6 +1053,18 @@ def _select_composition_constrained_feedback(
         ),
         **sequence_composition_metrics(selected_sequences),
     })
+    if fixed_mode:
+        metrics.update(
+            selection_method="grouped_stch_feedback",
+            historical_feedback_target=config.historical_feedback_count,
+            historical_feedback_selected_count=int(np.count_nonzero(historical_mask[kept])),
+            historical_shortfall_reassigned_to_current=(config.historical_feedback_count
+                - int(np.count_nonzero(historical_mask[kept]))),
+            historical_by_preference=[int(np.sum(historical_mask[kept] & (preferences[kept] == p)))
+                                      for p in range(preference_count)],
+            current_by_preference=[int(np.sum(~historical_mask[kept] & (preferences[kept] == p)))
+                                   for p in range(preference_count)],
+        )
     metrics["high_performance_shortfall"] = max(
         0, high_performance_target - metrics["high_performance_selected_count"]
     )
@@ -1044,7 +1088,7 @@ def _select_composition_constrained_feedback(
             int(np.sum(labels[binary == 1] == cluster)) for cluster in range(len(centroids))
         ]
     roles: dict[int, str] = {}
-    if history_mode:
+    if history_mode and not fixed_mode:
         current_reserved = 0
         for index in kept:
             if historical_mask[index]:
@@ -1070,7 +1114,7 @@ def _select_composition_constrained_feedback(
     selected_records = tuple(
         {
             **records[index],
-            "feedback_selection_role": roles[index] if history_mode else (
+            "feedback_selection_role": ("historical_ranked" if historical_mask[index] else "current_ranked") if fixed_mode else roles[index] if history_mode else (
                 "high_performance"
                 if high_performance_mask[index]
                 else "ranked_four_target"

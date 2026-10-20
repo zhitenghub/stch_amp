@@ -649,12 +649,10 @@ def _generate_vae_population_result(
                 )
         if len(unique) >= target_count:
             break
-    if not unique:
-        raise RuntimeError("Decoder did not produce any non-empty sequence.")
     selected_sequences = tuple(list(unique)[:target_count])
     selected_latents = np.stack(
         [unique[sequence][0] for sequence in selected_sequences]
-    )
+    ) if selected_sequences else np.empty((0, latent_dim), dtype=np.float32)
     selected_origins = tuple(unique[sequence][1] for sequence in selected_sequences)
     selected_preferences = np.asarray(
         [unique[sequence][2] for sequence in selected_sequences],
@@ -811,11 +809,15 @@ def _write_guidance_history(
         writer.writerows(history)
 
 
-def run_pipeline(config_path: str | Path) -> dict[str, object]:
+def run_pipeline(config_path: str | Path, *, resume: bool = False,
+                 resume_check: bool = False, resume_prepare: bool = False) -> dict[str, object]:
     """Run the current Tchebycheff-guided short-peptide pipeline."""
 
     from .generation.pipeline import run_pipeline as run_generation_pipeline
 
+    if resume or resume_check or resume_prepare:
+        return run_generation_pipeline(config_path, resume=resume, resume_check=resume_check,
+                                       resume_prepare=resume_prepare)
     return run_generation_pipeline(config_path)
 
 
@@ -833,6 +835,9 @@ def main() -> None:
         "--harvest-only-from", type=Path,
         help="Completed experiment root; reuse its best checkpoint without training.",
     )
+    parser.add_argument('--resume', action='store_true', help='Recover complete history and restart the interrupted outer cycle.')
+    parser.add_argument('--resume-check', action='store_true', help='Read-only inspection of recovery inputs; no GPU work.')
+    parser.add_argument('--resume-prepare', action='store_true', help='Build and validate resume checkpoints without advancing generation.')
     parser.add_argument("--harvest-output", type=Path, help="New output directory for harvest-only mode.")
     parser.add_argument("--harvest-sampling", choices=("global", "mixed"), default="mixed")
     parser.add_argument("--harvest-target-count", type=int)
@@ -845,6 +850,17 @@ def main() -> None:
     parser.add_argument("--activity-config", type=Path)
     parser.add_argument("--final-seed", type=int, default=194297)
     args = parser.parse_args()
+    if args.resume or args.resume_check or args.resume_prepare:
+        if (args.activity_from is not None or args.harvest_only_from is not None
+            or args.harvest_output is not None or args.harvest_sampling != 'mixed'
+            or args.harvest_target_count is not None or args.harvest_seed is not None
+            or args.harvest_max_proposals is not None or args.checkpoint_dir is not None
+            or args.output_dir is not None or args.activity_stage != 'all'
+            or args.activity_config is not None or args.final_seed != 194297):
+            parser.error('Resume options cannot be combined with harvest or activity sampling.')
+        print(json.dumps(run_pipeline(args.config, resume=args.resume, resume_check=args.resume_check,
+                                      resume_prepare=args.resume_prepare), indent=2))
+        return
     if args.activity_from is not None:
         if (args.harvest_only_from is not None or args.harvest_output is not None
             or args.harvest_sampling != "mixed" or args.harvest_target_count is not None

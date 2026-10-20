@@ -64,6 +64,9 @@ def test_feedback_config_rejects_inconsistent_quotas(section, key, value, messag
     from pathlib import Path
 
     config = json.loads((Path(__file__).parents[1] / "configs/iterative_generation.json").read_text())
+    # These cases describe the legacy budget/strict-quota contract.
+    config["generation"].pop("fixed_candidate_count", None)
+    config["generation"]["high_performance_feedback_count"] = 1000
     config[section][key] = value
     with pytest.raises((ValueError, TypeError), match=message):
         validate_feedback_config(config["generation"], config["vae_update"])
@@ -357,6 +360,49 @@ def test_predictor_setup_checks_recorded_model_checksums(completed_predictor):
     with pytest.raises(ValueError, match="checksum"):
         prepare_predictor_run(run, output, config)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("availability", ["both", "source_missing", "copy_missing"])
+def test_copied_predictor_uses_local_artifacts_and_preserves_source_records(
+    completed_predictor, availability,
+):
+    import shutil
+
+    run, _, config = completed_predictor
+    base = config.parent
+    copied = base / "copied_project"
+    copied_run = copied / "predictor"
+    shutil.copytree(run, copied_run)
+    shutil.copytree(base / "old_experiment", copied / "old_experiment")
+    template = json.loads(config.read_text())
+    template["project_root"] = str(copied)
+    copied_config = copied / "generation.json"
+    copied_config.write_text(json.dumps(template))
+    if availability == "source_missing":
+        run = run.rename(base / "unavailable_predictor")
+        (base / "old_experiment").rename(base / "unavailable_experiment")
+    elif availability == "copy_missing":
+        (copied_run / "hc50.keras").unlink()
+    before = {path: file_digest(path) for directory in (run, copied_run)
+              for path in directory.iterdir() if path.is_file()}
+    output = copied / "new_experiment"
+    if availability == "copy_missing":
+        with pytest.raises(FileNotFoundError, match="Missing predictor inputs"):
+            prepare_predictor_run(copied_run, output, copied_config)
+        assert not output.exists()
+    else:
+        result = prepare_predictor_run(copied_run, output, copied_config)
+        assert not output.exists()
+        assert result["source_experiment"] == str(copied / "old_experiment")
+        assert result["relocated_paths"][str(base / "predictor/mic.keras")] == str(copied_run / "mic.keras")
+        prepare_predictor_run(copied_run, output, copied_config, write=True)
+        generation, _ = load_config(result["generation_config"])
+        assert generation["predictor"]["mic_model_paths"] == [str(copied_run / "mic.keras")]
+        metadata = json.loads((output / "training/properties/mic_metadata.json").read_text())
+        assert metadata["prott5"]["model_path"] == str(copied_run)
+        assert metadata["prott5"]["lora"]["path"] == str(copied_run / "adapter.npz")
+        assert metadata["prott5"]["python_executable"] == sys.executable
+    assert {path: file_digest(path) for path in before} == before
 
 
 def test_fresh_predictor_setup_needs_no_historical_models_and_keeps_training_seeds(tmp_path, monkeypatch):
