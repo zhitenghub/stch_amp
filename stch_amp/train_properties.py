@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from hashlib import sha256
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -19,22 +20,28 @@ import pandas as pd
 import tensorflow as tf
 from tensorflow import keras
 
-from .config_io import file_digest, load_config, read_json, resolve_path, write_json
+from .config_io import (
+    SUPPORT_CALIBRATION_PROTOCOL, file_digest, load_config, read_json,
+    resolve_path, validate_support_calibration, write_json,
+)
 from .predictors.property_model import (
     DEFAULT_SPECIES,
     build_hc50_model,
     load_hc50_rows,
     load_mic_rows,
     mic_pair_ranking_metrics,
+    mic_support_layer_name,
     one_hot_inputs,
     per_species_statistics,
     regression_loss,
     regression_metrics,
     scalar_statistics,
     similarity_group_split,
+    _feature_extractor,
 )
 from .reproducibility import configure_visible_gpus, set_global_determinism
 from .sequence.sequence_constraints import net_charge
+from .sequence.fasta_utils import is_standard_sequence, normalize_sequence
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -77,114 +84,6 @@ def _batched_indices(
         indices[start : start + batch_size]
         for start in range(0, count, batch_size)
     ]
-
-
-def _balanced_mic_batched_indices(
-    rows: pd.DataFrame,
-    batch_size: int,
-    *,
-    rng: np.random.Generator,
-) -> list[np.ndarray]:
-    """Sample equal-count species batches for MIC training with replacement."""
-
-    if batch_size < 1:
-        raise ValueError("batch_size must be positive.")
-    if "Species" not in rows:
-        raise ValueError("Balanced MIC batches require a Species column.")
-    species = tuple(sorted(str(value) for value in rows["Species"].unique()))
-    if not species:
-        raise ValueError("Balanced MIC batches require at least one species.")
-    if batch_size < len(species):
-        raise ValueError("batch_size must be at least the number of MIC species.")
-
-    batches = math.ceil(len(rows) / batch_size)
-    base_count, remainder = divmod(batch_size, len(species))
-    per_species = {
-        name: base_count + int(index < remainder)
-        for index, name in enumerate(species)
-    }
-    sampled: dict[str, np.ndarray] = {}
-    for name in species:
-        indices = np.flatnonzero(rows["Species"].to_numpy() == name)
-        if not len(indices):
-            raise ValueError(f"Balanced MIC batches are missing species {name!r}.")
-        sampled[name] = rng.choice(
-            indices,
-            size=batches * per_species[name],
-            replace=True,
-        )
-
-    result: list[np.ndarray] = []
-    for batch_index in range(batches):
-        indices = np.concatenate(
-            [
-                sampled[name][
-                    batch_index * per_species[name] :
-                    (batch_index + 1) * per_species[name]
-                ]
-                for name in species
-            ]
-        )
-        rng.shuffle(indices)
-        result.append(indices.astype(np.int32, copy=False))
-    return result
-
-
-def _activity_mic_batches(
-    rows: pd.DataFrame, batch_size: int, *, rng: np.random.Generator,
-    fractions: Sequence[float],
-) -> list[pd.DataFrame]:
-    """Sample species/activity strata and distinct groups with inverse draw weights.
-
-    Each group contributes at most one row per species/activity stratum. The
-    importance weights restore the original row distribution in expectation;
-    the existing self-normalized Huber mean has finite-batch ratio bias.
-    """
-    required = {"Species", "RankingTarget", "SimilarityGroup"}
-    if not required.issubset(rows):
-        raise ValueError("Activity batches require species, raw targets and groups.")
-    proportions = np.asarray(fractions, dtype=float)
-    if proportions.shape != (3,) or not np.isfinite(proportions).all() or np.any(proportions <= 0) or not np.isclose(proportions.sum(), 1):
-        raise ValueError("Activity fractions must be three positive values summing to one.")
-    working = rows.reset_index(drop=True).copy()
-    working.attrs = {}
-    species = sorted(working.Species.unique())
-    if batch_size < 4 * len(species):
-        raise ValueError("Activity batches require at least four rows per species.")
-    pools = {}
-    for name in species:
-        selected = working.loc[working.Species.eq(name)]
-        bins = np.digitize(selected.RankingTarget.to_numpy(), [1., math.log10(20.)], right=True)
-        for region in range(3):
-            groups = [np.asarray(indices, dtype=np.int32) for indices in
-                      selected.loc[bins == region].groupby("SimilarityGroup", sort=True).groups.values()]
-            pools[name, region] = groups
-    result = []
-    for _ in range(math.ceil(len(rows) / batch_size)):
-        chosen_indices = []
-        inverse_probabilities = []
-        for index, name in enumerate(species):
-            count = batch_size // len(species) + int(index < batch_size % len(species))
-            counts = np.floor(count * proportions).astype(int)
-            for region in np.argsort(-(count * proportions - counts))[:count - counts.sum()]:
-                counts[region] += 1
-            if np.any(counts == 0):
-                raise ValueError("Every activity stratum must receive at least one batch row.")
-            for region, amount in enumerate(counts):
-                groups = pools[name, region]
-                if len(groups) < amount:
-                    raise ValueError(f"Too few independent training groups for {name}, activity stratum {region}: {len(groups)} < {amount}.")
-                for group_index in rng.choice(len(groups), size=amount, replace=False):
-                    group = groups[int(group_index)]
-                    chosen_indices.append(int(group[int(rng.integers(len(group)))]))
-                    # Marginal probability of a uniformly chosen batch row.
-                    probability = (amount / batch_size) / (len(groups) * len(group))
-                    inverse_probabilities.append(1. / (len(rows) * probability))
-        batch = working.iloc[chosen_indices].copy().reset_index(drop=True)
-        base = batch.SampleWeight.to_numpy() if "SampleWeight" in batch else np.ones(len(batch))
-        batch["SampleWeight"] = base * np.asarray(inverse_probabilities)
-        result.append(batch.iloc[rng.permutation(len(batch))].reset_index(drop=True))
-    return result
 
 
 def _model_batch(
@@ -257,6 +156,7 @@ def _evaluate_loss(
     ranking_minimum_difference: float,
     soft_input_consistency_weight: float,
     soft_input_consistency_epsilon: float,
+    loss_kind: str = "huber",
 ) -> tuple[float, float, float, float]:
     totals = np.zeros(4, dtype=np.float64)
     count = 0
@@ -283,10 +183,13 @@ def _evaluate_loss(
             ranking_targets_raw=raw_targets,
             ranking_means=raw_means,
             ranking_scales=raw_scales,
+            loss_kind=loss_kind,
         )
-        totals += np.asarray([float(value.numpy()) for value in losses]) * len(indices)
-        count += len(indices)
-    return tuple(float(value / max(count, 1)) for value in totals)
+        mass = (float(tf.reduce_sum(weights)) if loss_kind == "mse" and weights is not None
+                else len(indices))
+        totals += np.asarray([float(value.numpy()) for value in losses]) * mass
+        count += mass
+    return tuple(float(value / count) if count else 0. for value in totals)
 
 
 def _soften_model_inputs(
@@ -345,12 +248,11 @@ def _regression_with_consistency(
     ranking_targets_raw: tf.Tensor | None = None,
     ranking_means: tf.Tensor | None = None,
     ranking_scales: tf.Tensor | None = None,
-    ranking_threshold_raw: float | None = None,
-    ranking_threshold_pair_weight: float = 1.0,
     ranking_activity_max_raw: float | None = None,
     ranking_lengths: tf.Tensor | None = None,
     ranking_length_tolerance: int = 3,
     ranking_pair_mode: str = "all",
+    loss_kind: str = "huber",
 ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
     """Return supervised loss plus soft-input prediction consistency."""
 
@@ -374,12 +276,11 @@ def _regression_with_consistency(
         sample_weights=sample_weights,
         ranking_targets_raw=ranking_targets_raw,
         ranking_predictions_raw=ranking_predictions_raw,
-        ranking_threshold_raw=ranking_threshold_raw,
-        ranking_threshold_pair_weight=ranking_threshold_pair_weight,
         ranking_activity_max_raw=ranking_activity_max_raw,
         ranking_lengths=ranking_lengths,
         ranking_length_tolerance=ranking_length_tolerance,
         ranking_pair_mode=ranking_pair_mode,
+        loss_kind=loss_kind,
     )
     if consistency_weight > 0.0:
         softened_inputs = _soften_model_inputs(
@@ -399,33 +300,13 @@ def _regression_with_consistency(
     return total, huber, ranking, consistency
 
 
-def _mic_activity_training_weights(
-    rows: pd.DataFrame, *, threshold_um: float, low_activity_weight: float,
-) -> pd.DataFrame:
-    """Upweight low measured MIC and keep each species' mean weight equal to one."""
-    if not math.isfinite(threshold_um) or threshold_um <= 0.0:
-        raise ValueError("MIC activity threshold must be positive and finite.")
-    if not math.isfinite(low_activity_weight) or low_activity_weight < 1.0:
-        raise ValueError("Low-MIC weight must be finite and at least one.")
-    if not {"Species", "RankingTarget"}.issubset(rows):
-        raise ValueError("MIC activity weights require species and raw log targets.")
-    weighted = rows.copy()
-    base = weighted.get("SampleWeight", pd.Series(1.0, index=weighted.index)).astype(float)
-    factor = np.where(weighted["RankingTarget"].to_numpy() <= math.log10(threshold_um), low_activity_weight, 1.0)
-    weighted["SampleWeight"] = base.to_numpy() * factor
-    for species in weighted["Species"].unique():
-        selected = weighted["Species"] == species
-        weighted.loc[selected, "SampleWeight"] /= float(weighted.loc[selected, "SampleWeight"].mean())
-    return weighted
-
-
 def _mic_ranking_rows(
     rows: pd.DataFrame, *, species_to_index: Mapping[str, int],
     means: np.ndarray, scales: np.ndarray,
 ) -> pd.DataFrame:
-    """Attach measured pair labels using the existing train-only normalization."""
+    """Attach raw log10 labels and train-only normalization for MIC losses."""
     if not {"Log10MIC_uM", "Species", "StandardizedTarget"}.issubset(rows):
-        raise ValueError("Low-MIC pair training requires measured log MIC labels.")
+        raise ValueError("MIC training requires measured log10 MIC labels.")
     indices = np.asarray([species_to_index[str(name)] for name in rows["Species"]])
     mean = np.asarray(means)[indices]
     scale = np.asarray(scales)[indices]
@@ -442,76 +323,6 @@ def _mic_ranking_rows(
     result["RankingMean"] = mean
     result["RankingScale"] = scale
     return result
-
-
-def _mic_local_difference_pairs(
-    rows: pd.DataFrame, *, minimum_identity: float = 0.9,
-    minimum_fold_difference: float = 2.0, maximum_active_um: float = 20.0,
-) -> pd.DataFrame:
-    """Find distinct same-species measured pairs; returned indices address rows.
-
-    Only equal-length substitution neighbours are used. Duplicate bootstrap
-    rows are collapsed for the auxiliary pairs, without changing regression.
-    No held-out rows or external predictions enter this function.
-    """
-    if not (0 < minimum_identity < 1) or not math.isfinite(minimum_fold_difference) or minimum_fold_difference <= 1:
-        raise ValueError("Local pairs require identity in (0,1) and a fold difference >1.")
-    if not math.isfinite(maximum_active_um) or maximum_active_um <= 0:
-        raise ValueError("Local pair activity limit must be finite and positive.")
-    required = {"Sequence", "Species", "Log10MIC_uM"}
-    if not required.issubset(rows):
-        raise ValueError("Local pairs require measured sequence, species and log MIC.")
-    working = rows.reset_index(drop=True).copy()
-    if not np.isfinite(working.Log10MIC_uM.to_numpy(float)).all():
-        raise ValueError("Local pair measured labels must be finite.")
-    conflicts = working.groupby(["Species", "Sequence"]).Log10MIC_uM.nunique()
-    if (conflicts > 1).any():
-        raise ValueError("Conflicting measured labels for the same sequence/species.")
-    working = working.drop_duplicates(["Species", "Sequence"])
-    result = []
-    minimum_gap = math.log10(minimum_fold_difference)
-    active_limit = math.log10(maximum_active_um)
-    for (species, length), group in working.groupby(["Species", working.Sequence.str.len()], sort=True):
-        sequences = group.Sequence.tolist()
-        labels = group.Log10MIC_uM.to_numpy(float)
-        indices = group.index.to_numpy()
-        encoded = np.asarray([list(s) for s in sequences])
-        maximum_changes = math.floor(length * (1 - minimum_identity) + 1e-8)
-        for i in range(len(group) - 1):
-            changes = (encoded[i + 1:] != encoded[i]).sum(axis=1)
-            eligible = (changes > 0) & (changes <= maximum_changes)
-            eligible &= np.abs(labels[i + 1:] - labels[i]) >= minimum_gap - 1e-8
-            eligible &= np.minimum(labels[i + 1:], labels[i]) <= active_limit + 1e-8
-            for j in np.flatnonzero(eligible) + i + 1:
-                result.append({"left_index": int(indices[i]), "right_index": int(indices[j]),
-                               "Species": str(species), "left_sequence": sequences[i],
-                               "right_sequence": sequences[j], "length": int(length),
-                               "substitutions": int(changes[j - i - 1]),
-                               "measured_log10_difference": float(labels[j] - labels[i])})
-    return pd.DataFrame(result, columns=["left_index", "right_index", "Species", "left_sequence",
-        "right_sequence", "length", "substitutions", "measured_log10_difference"])
-
-
-def _local_difference_loss(
-    predictions: tf.Tensor, targets: tf.Tensor, *, huber_delta: float,
-) -> tf.Tensor:
-    """Huber error of right-minus-left differences in standardized log MIC.
-
-    Inputs have equal even length: all left rows, followed by all right rows.
-    Standardization uses each species' train-only scale, as in regression.
-    """
-    predictions = tf.reshape(predictions, [-1])
-    targets = tf.cast(tf.reshape(targets, [-1]), predictions.dtype)
-    tf.debugging.assert_equal(tf.size(predictions), tf.size(targets))
-    tf.debugging.assert_positive(tf.size(targets))
-    tf.debugging.assert_equal(tf.size(targets) % 2, 0)
-    midpoint = tf.size(targets) // 2
-    errors = ((predictions[midpoint:] - predictions[:midpoint])
-              - (targets[midpoint:] - targets[:midpoint]))
-    absolute = tf.abs(errors)
-    delta = tf.cast(huber_delta, errors.dtype)
-    return tf.reduce_mean(tf.where(absolute <= delta, .5 * tf.square(errors),
-                                  delta * (absolute - .5 * delta)))
 
 
 def train_regressor(
@@ -534,24 +345,12 @@ def train_regressor(
     verbose: int,
     soft_input_consistency_weight: float = 0.05,
     soft_input_consistency_epsilon: float = 0.05,
-    balanced_mic_batches: bool = False,
-    mic_focus_species: Sequence[str] = (),
-    mic_focus_min_length: int = 15,
-    mic_focus_max_length: int = 30,
-    mic_focus_repeat_count: int = 0,
-    checkpoint_metric: str = "val_loss",
-    mic_activity_threshold_um: float = 10.0,
-    mic_low_activity_weight: float = 1.0,
-    mic_threshold_pair_weight: float = 1.0,
-    mic_activity_batch_fractions: Sequence[float] = (),
-    mic_hard_pair_weight: float = 1.0,
     mic_pair_length_tolerance: int = 3,
     mic_ranking_pair_mode: str = "all",
     mic_ranking_maximum_um: float = 20.0,
     mic_ranking_minimum_log_difference: float = 0.15,
     mic_normalization: tuple[np.ndarray, np.ndarray] | None = None,
-    mic_local_difference_weight: float = 0.0,
-    mic_local_pair_batch_size: int = 32,
+    loss_kind: str = "huber",
 ) -> list[dict[str, float | int]]:
     """Train one scalar regressor with early stopping."""
 
@@ -568,64 +367,8 @@ def train_regressor(
         raise ValueError(
             "soft_input_consistency_epsilon must be in (0, 1) when enabled."
         )
-    if checkpoint_metric not in {"val_loss", "focused_spearman"}:
-        raise ValueError("Unsupported MIC checkpoint metric.")
-    if mic_focus_repeat_count not in (0, 1, 2):
-        raise ValueError("mic_focus_repeat_count must be 0, 1, or 2.")
-    if (mic_focus_repeat_count or checkpoint_metric == "focused_spearman") and not (
-        1 <= mic_focus_min_length <= mic_focus_max_length <= max_length
-    ):
-        raise ValueError("MIC focus length range is invalid.")
-    focus_species = tuple(str(name) for name in mic_focus_species)
-    if (mic_focus_repeat_count or checkpoint_metric == "focused_spearman") and (
-        species_to_index is None or not focus_species
-        or not set(focus_species).issubset(species_to_index)
-    ):
-        raise ValueError("MIC focus requires named species present in the model.")
-    focused_validation = validation_rows.iloc[0:0]
-    if checkpoint_metric == "focused_spearman":
-        validation_mask = validation_rows["Species"].isin(focus_species)
-        validation_mask &= validation_rows["Sequence"].str.len().between(
-            mic_focus_min_length, mic_focus_max_length,
-        )
-        focused_validation = validation_rows.loc[validation_mask]
-        if any(
-            (focused_validation["Species"] == name).sum() < 20
-            for name in focus_species
-        ):
-            raise ValueError("Too few focus validation rows for checkpoint selection.")
-    if mic_focus_repeat_count:
-        training_mask = train_rows["Species"].isin(focus_species)
-        training_mask &= train_rows["Sequence"].str.len().between(
-            mic_focus_min_length, mic_focus_max_length,
-        )
-        focused_train = train_rows.loc[training_mask]
-        if focused_train.empty:
-            raise ValueError("No MIC focus rows are available for training.")
-        train_rows = pd.concat(
-            [train_rows, *([focused_train] * mic_focus_repeat_count)],
-            ignore_index=True,
-        )
-    if not math.isfinite(mic_local_difference_weight) or mic_local_difference_weight < 0:
-        raise ValueError("Local difference weight must be finite and non-negative.")
-    local_pairs = pd.DataFrame()
-    local_rng = np.random.default_rng(seed + 49157)
-    if mic_local_difference_weight:
-        if species_to_index is None or ranking_weight != 0 or mic_ranking_pair_mode != "all":
-            raise ValueError("Local difference training replaces MIC ranking, with measured labels only.")
-        if mic_activity_batch_fractions:
-            raise ValueError("Local difference training cannot change activity sampling.")
-        if balanced_mic_batches or mic_focus_repeat_count or mic_low_activity_weight != 1:
-            raise ValueError("Local difference training requires unchanged regression sampling.")
-        if mic_local_pair_batch_size < len(species_to_index):
-            raise ValueError("Local pair batch size must cover every species.")
-        local_pairs = _mic_local_difference_pairs(train_rows)
-        missing = set(species_to_index) - set(local_pairs.Species)
-        if missing:
-            raise ValueError(f"No eligible measured local pairs for species: {sorted(missing)}")
     optimizer = keras.optimizers.Adam(learning_rate)
     trainable_variables = list(model.trainable_weights)
-    activity_batches = bool(mic_activity_batch_fractions)
     if mic_ranking_pair_mode not in {"all", "low_mic_length_matched"}:
         raise ValueError("Unsupported MIC ranking pair mode.")
     matched_pairs = (
@@ -634,12 +377,6 @@ def train_regressor(
     )
     regression_validation_rows = validation_rows
     if matched_pairs:
-        if (
-            activity_batches or balanced_mic_batches or mic_focus_repeat_count
-            or mic_low_activity_weight != 1.0 or mic_threshold_pair_weight != 1.0
-            or mic_hard_pair_weight != 1.0
-        ):
-            raise ValueError("Low-MIC pair-only training cannot also change sampling or pair weights.")
         if (
             not math.isfinite(mic_ranking_maximum_um) or mic_ranking_maximum_um <= 0.0
             or not math.isfinite(mic_ranking_minimum_log_difference)
@@ -664,61 +401,34 @@ def train_regressor(
         else ranking_minimum_difference
     )
     pair_activity_limit = math.log10(mic_ranking_maximum_um) if matched_pairs else None
-    if activity_batches and (species_to_index is None or balanced_mic_batches or mic_low_activity_weight != 1.0 or mic_threshold_pair_weight != 1.0):
-        raise ValueError("Activity stratification requires MIC training without other batch/activity weighting.")
-    if not math.isfinite(mic_hard_pair_weight) or mic_hard_pair_weight < 1 or mic_pair_length_tolerance < 0:
-        raise ValueError("Invalid hard-pair weight or length tolerance.")
-    if not math.isfinite(mic_threshold_pair_weight) or mic_threshold_pair_weight < 1.0:
-        raise ValueError("MIC threshold-pair weight must be finite and at least one.")
-    activity_weighting = species_to_index is not None and mic_low_activity_weight != 1.0
-    threshold_weighting = species_to_index is not None and mic_threshold_pair_weight != 1.0
-    if activity_weighting:
-        train_rows = _mic_activity_training_weights(
-            train_rows, threshold_um=mic_activity_threshold_um, low_activity_weight=mic_low_activity_weight,
-        )
-    if threshold_weighting and ("RankingTarget" not in train_rows or not math.isfinite(mic_activity_threshold_um) or mic_activity_threshold_um <= 0.0):
-        raise ValueError("Threshold ranking requires raw measured log MIC and a positive threshold.")
+    if mic_pair_length_tolerance < 0:
+        raise ValueError("MIC pair length tolerance must be non-negative.")
     rng = np.random.default_rng(seed)
-    use_balanced_batches = balanced_mic_batches and species_to_index is not None
-    if use_balanced_batches:
-        validation_rows = validation_rows.copy()
-        validation_rows["SampleWeight"] = 1.0
     best_validation = math.inf
     best_weights: list[np.ndarray] | None = None
     stale_epochs = 0
     history: list[dict[str, float | int]] = []
     for epoch in range(1, epochs + 1):
         batch_losses: list[tuple[float, float, float, float]] = []
-        local_losses = []
+        batch_masses: list[float] = []
         training_pair_count = 0
         batches_without_pairs = 0
-        batches = (
-            _activity_mic_batches(train_rows, batch_size, rng=rng, fractions=mic_activity_batch_fractions)
-            if activity_batches else (
-            _balanced_mic_batched_indices(train_rows, batch_size, rng=rng)
-            if use_balanced_batches
-            else _batched_indices(len(train_rows), batch_size, rng=rng)
-            )
-        )
+        batches = _batched_indices(len(train_rows), batch_size, rng=rng)
         progress = (
             keras.utils.Progbar(len(batches), stateful_metrics=["loss"])
             if verbose
             else None
         )
         for batch_index, indices in enumerate(batches, start=1):
-            batch_rows = indices if activity_batches else train_rows
-            batch_indices = np.arange(len(batch_rows)) if activity_batches else indices
             (inputs, targets, ranking_groups, weights, raw_targets,
              raw_means, raw_scales) = _model_batch(
-                batch_rows,
-                batch_indices,
+                train_rows,
+                indices,
                 max_length=max_length,
                 species_to_index=species_to_index,
             )
-            if use_balanced_batches and not activity_weighting:
-                weights = tf.ones_like(weights)
             if matched_pairs:
-                selected_rows = batch_rows.iloc[batch_indices]
+                selected_rows = train_rows.iloc[indices]
                 pair_counts = mic_pair_ranking_metrics(
                     selected_rows, selected_rows["Log10MIC_uM"].to_numpy(),
                     maximum_mic_um=mic_ranking_maximum_um,
@@ -730,18 +440,6 @@ def train_regressor(
                 )
                 training_pair_count += count
                 batches_without_pairs += int(count == 0)
-            pair_inputs = pair_targets = None
-            if not local_pairs.empty:
-                chosen = []
-                names = sorted(species_to_index)
-                for index, name in enumerate(names):
-                    pool = local_pairs.loc[local_pairs.Species.eq(name)]
-                    pair_count = mic_local_pair_batch_size // len(names) + int(index < mic_local_pair_batch_size % len(names))
-                    chosen.append(pool.iloc[local_rng.integers(len(pool), size=pair_count)])
-                sampled_pairs = pd.concat(chosen, ignore_index=True)
-                pair_indices = np.concatenate([sampled_pairs.left_index, sampled_pairs.right_index]).astype(np.int32)
-                pair_inputs, pair_targets, *_ = _model_batch(
-                    train_rows, pair_indices, max_length=max_length, species_to_index=species_to_index)
             with tf.GradientTape() as tape:
                 losses = _regression_with_consistency(
                     model,
@@ -758,23 +456,13 @@ def train_regressor(
                     ranking_targets_raw=raw_targets,
                     ranking_means=raw_means,
                     ranking_scales=raw_scales,
-                    ranking_threshold_raw=math.log10(mic_activity_threshold_um) if threshold_weighting or activity_batches else None,
-                    ranking_threshold_pair_weight=mic_hard_pair_weight if activity_batches else (mic_threshold_pair_weight if threshold_weighting else 1.0),
-                    ranking_activity_max_raw=(
-                        pair_activity_limit if matched_pairs
-                        else (math.log10(20.) if activity_batches else None)
-                    ),
-                    ranking_lengths=inputs[1] if activity_batches or matched_pairs else None,
+                    ranking_activity_max_raw=pair_activity_limit,
+                    ranking_lengths=inputs[1] if matched_pairs else None,
                     ranking_length_tolerance=mic_pair_length_tolerance,
                     ranking_pair_mode=pair_mode,
+                    loss_kind=loss_kind,
                 )
                 loss = losses[0]
-                if pair_inputs is not None:
-                    local_loss = _local_difference_loss(model(pair_inputs, training=True), pair_targets,
-                                                        huber_delta=huber_delta)
-                    loss += tf.cast(mic_local_difference_weight, loss.dtype) * local_loss
-                    losses = (loss, *losses[1:])
-                    local_losses.append(float(local_loss.numpy()))
             gradients = tape.gradient(loss, trainable_variables)
             pairs = [
                 (gradient, weight)
@@ -792,10 +480,12 @@ def train_regressor(
             if not all(math.isfinite(value) for value in values):
                 raise RuntimeError("Property model produced a non-finite loss.")
             batch_losses.append(values)
+            batch_masses.append(float(tf.reduce_sum(weights)))
             if progress is not None:
                 progress.update(batch_index, values=[("loss", values[0])])
 
-        train_losses = np.asarray(batch_losses, dtype=np.float64).mean(axis=0)
+        train_losses = (np.average(batch_losses, axis=0, weights=batch_masses)
+                        if loss_kind == "mse" else np.asarray(batch_losses, dtype=np.float64).mean(axis=0))
         validation_losses = _evaluate_loss(
             model,
             regression_validation_rows,
@@ -807,21 +497,19 @@ def train_regressor(
             ranking_minimum_difference=ranking_minimum_difference,
             soft_input_consistency_weight=soft_input_consistency_weight,
             soft_input_consistency_epsilon=soft_input_consistency_epsilon,
+            loss_kind=loss_kind,
         )
         record = {
             "epoch": epoch,
             "loss": float(train_losses[0]),
-            "huber_loss": float(train_losses[1]),
+            ("mse_loss" if loss_kind == "mse" else "huber_loss"): float(train_losses[1]),
             "ranking_loss": float(train_losses[2]),
             "consistency_loss": float(train_losses[3]),
             "val_loss": validation_losses[0],
-            "val_huber_loss": validation_losses[1],
+            ("val_mse_loss" if loss_kind == "mse" else "val_huber_loss"): validation_losses[1],
             "val_ranking_loss": validation_losses[2],
             "val_consistency_loss": validation_losses[3],
         }
-        if local_losses:
-            record["local_difference_loss"] = float(np.mean(local_losses))
-            record["training_local_pair_draws"] = len(batches) * mic_local_pair_batch_size
         if matched_pairs:
             record["training_low_mic_pairs"] = training_pair_count
             record["training_batches_without_low_mic_pairs"] = batches_without_pairs
@@ -851,35 +539,7 @@ def train_regressor(
                 record[f"{prefix}_mae_log10_um"] = float(np.mean(np.abs(
                     raw_predictions[selected] - validation_rows.loc[selected, "Log10MIC_uM"].to_numpy()
                 )))
-        if activity_batches:
-            sampled = pd.concat(batches, ignore_index=True)
-            region = np.digitize(sampled.RankingTarget.to_numpy(), [1., math.log10(20.)], right=True)
-            for index in range(3):
-                record[f"activity_stratum_{index}_rows"] = int(np.count_nonzero(region == index))
-            record["importance_weight_min"] = float(sampled.SampleWeight.min())
-            record["importance_weight_max"] = float(sampled.SampleWeight.max())
-            record["max_family_per_species_batch"] = int(max(
-                int(batch.groupby(["Species", "SimilarityGroup"]).size().max()) for batch in batches
-            ))
         selection_value = float(record["val_loss"])
-        if checkpoint_metric == "focused_spearman":
-            predictions = _predict_standardized(
-                model, focused_validation, max_length=max_length,
-                batch_size=batch_size, species_to_index=species_to_index,
-            )
-            correlations = []
-            for name in focus_species:
-                mask = focused_validation["Species"].to_numpy() == name
-                metrics = regression_metrics(
-                    focused_validation.loc[mask, "StandardizedTarget"].to_numpy(),
-                    predictions[mask],
-                )
-                correlation = metrics["spearman_r"]
-                if correlation is None:
-                    raise RuntimeError("Focused validation Spearman is undefined.")
-                correlations.append(float(correlation))
-            record["val_focus_spearman"] = float(np.mean(correlations))
-            selection_value = -float(record["val_focus_spearman"])
         history.append(record)
         if verbose:
             print(
@@ -1159,27 +819,13 @@ def _prepare_mic_splits(
     *,
     species: Sequence[str],
     benchmark_manifest: pd.DataFrame,
-    split_config: Mapping[str, object],
 ) -> dict[str, pd.DataFrame]:
     """Prepare target-species splits with train-only normalization and weights."""
 
     model_species = tuple(species)
     if len(model_species) != len(set(model_species)):
         raise ValueError("MIC species must be unique.")
-    manifest_roles = set(benchmark_manifest["Role"].astype(str))
-    if manifest_roles == {"train", "validation", "test"}:
-        splits = _official_mic_splits(
-            rows,
-            species=model_species,
-            manifest=benchmark_manifest,
-        )
-    else:
-        splits = _benchmark_aware_splits(
-            rows,
-            benchmark_manifest=benchmark_manifest,
-            split_config=split_config,
-            required_column="Species",
-        )
+    splits = _official_mic_splits(rows, species=model_species, manifest=benchmark_manifest)
     means, scales = per_species_statistics(splits["train"], model_species)
     species_to_index = {name: index for index, name in enumerate(model_species)}
     training_counts = splits["train"]["Species"].value_counts()
@@ -1253,79 +899,6 @@ def _prepare_hc50_splits(
         "method": "HemoPI2 official independent test; grouped development train/validation",
         "test_rows": len(test),
     }
-    return splits
-
-
-def _benchmark_aware_splits(
-    rows: pd.DataFrame,
-    *,
-    benchmark_manifest: pd.DataFrame,
-    split_config: Mapping[str, object],
-    required_column: str | None = None,
-) -> dict[str, pd.DataFrame]:
-    """Use a fixed QMAP test set, then split its allowed development pool."""
-
-    required_manifest_columns = {"Sequence", "Role"}
-    missing = required_manifest_columns.difference(benchmark_manifest.columns)
-    if missing:
-        raise ValueError(
-            f"QMAP split manifest is missing columns: {sorted(missing)}"
-        )
-    if bool(benchmark_manifest["Sequence"].duplicated(keep=False).any()):
-        raise ValueError("QMAP split manifest contains duplicate sequences.")
-    allowed_roles = {"development", "excluded_similar", "test"}
-    observed_roles = set(benchmark_manifest["Role"].astype(str))
-    unknown_roles = observed_roles.difference(allowed_roles)
-    if unknown_roles:
-        raise ValueError(f"QMAP split manifest has invalid roles: {unknown_roles}")
-
-    assigned = rows.merge(
-        benchmark_manifest.loc[:, ["Sequence", "Role"]],
-        on="Sequence",
-        how="left",
-        validate="many_to_one",
-    )
-    if bool(assigned["Role"].isna().any()):
-        missing_count = int(assigned["Role"].isna().sum())
-        raise ValueError(
-            f"QMAP split manifest is missing {missing_count} labeled rows."
-        )
-    development = assigned.loc[assigned["Role"] == "development"].drop(
-        columns="Role"
-    )
-    test = assigned.loc[assigned["Role"] == "test"].drop(columns="Role")
-    if development.empty or test.empty:
-        raise ValueError("QMAP split must provide development and test labels.")
-    splits = similarity_group_split(
-        development,
-        fractions={
-            "train": float(split_config["train_fraction"]),
-            "validation": float(split_config["validation_fraction"]),
-        },
-        required_column=required_column,
-        **_similarity_config(split_config),
-    )
-    if required_column is not None:
-        required_values = set(rows[required_column].astype(str))
-        test_values = set(test[required_column].astype(str))
-        missing_test_values = required_values.difference(test_values)
-        if missing_test_values:
-            raise ValueError(
-                "QMAP test split is missing configured species: "
-                f"{sorted(missing_test_values)}"
-            )
-    test = test.reset_index(drop=True)
-    test["SimilarityGroup"] = -1
-    test["Split"] = "test"
-    split_metadata = {
-        "method": "QMAP fixed test split with >=0.60 identity exclusion",
-        "excluded_similar_rows": int(
-            np.count_nonzero(assigned["Role"] == "excluded_similar")
-        ),
-        "test_rows": int(len(test)),
-    }
-    splits["train"].attrs["benchmark"] = split_metadata
-    splits["test"] = test
     return splits
 
 
@@ -1416,27 +989,28 @@ def _select_support_sequences(
 
 
 def _feature_embeddings(
-    model: keras.Model,
+    extractor: keras.Model,
     sequences: Sequence[str],
     *,
-    layer_name: str,
     max_length: int,
     batch_size: int,
+    embedding_store: object | None = None,
 ) -> np.ndarray:
     """Extract unit-normalized sequence representations from one model."""
 
-    extractor = keras.Model(
-        model.inputs[:2],
-        model.get_layer(layer_name).output,
-    )
+    if not sequences or batch_size < 1:
+        raise ValueError("Support sequences must be nonempty and batch_size positive.")
     values: list[np.ndarray] = []
     for start in range(0, len(sequences), batch_size):
         selected = sequences[start : start + batch_size]
-        probabilities, lengths = one_hot_inputs(selected, max_length)
+        inputs = (one_hot_inputs(selected, max_length) if embedding_store is None else
+                  (embedding_store.lookup(selected), np.asarray([len(s) for s in selected], np.int32)))
         batch = np.asarray(
-            extractor([probabilities, lengths], training=False),
+            extractor(list(inputs), training=False),
             dtype=np.float32,
         )
+        if batch.ndim != 2 or len(batch) != len(selected) or not np.isfinite(batch).all():
+            raise ValueError("Support feature embeddings must be finite and align with sequences.")
         values.append(batch)
     embeddings = np.concatenate(values, axis=0)
     norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
@@ -1448,6 +1022,7 @@ def _knn_distances(
     references: np.ndarray,
     *,
     k: int,
+    excluded_reference_indices: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return the mean Euclidean distance to the k nearest references."""
 
@@ -1455,23 +1030,61 @@ def _knn_distances(
         raise ValueError("Queries and references must be two-dimensional.")
     if queries.shape[1] != references.shape[1]:
         raise ValueError("Query and reference embedding widths differ.")
+    if not np.isfinite(queries).all() or not np.isfinite(references).all():
+        raise ValueError("Support distance inputs must be finite.")
     if not 1 <= k <= len(references):
         raise ValueError("k must not exceed the number of references.")
     squared = np.maximum(
         2.0 - 2.0 * np.matmul(queries, references.T),
         0.0,
     )
+    if excluded_reference_indices is not None:
+        excluded = np.asarray(excluded_reference_indices, dtype=np.int64)
+        if excluded.shape != (len(queries),) or np.any(excluded >= len(references)):
+            raise ValueError("Excluded reference indices must align with queries and fit the reference set.")
+        rows = np.flatnonzero(excluded >= 0)
+        squared[rows, excluded[rows]] = np.inf
     nearest = np.partition(squared, kth=k - 1, axis=1)[:, :k]
     return np.sqrt(nearest).mean(axis=1)
 
 
-def _build_support_artifact(
+def _support_calibration_sequences(
+    training_rows: pd.DataFrame,
+    validation_rows: pd.DataFrame,
+    *,
+    test_sequences: Sequence[str],
+    max_length: int,
+) -> tuple[tuple[str, ...], dict[str, object]]:
+    """Select unique validation queries, excluding own training and either test set."""
+    if training_rows["Sequence"].isna().any() or validation_rows["Sequence"].isna().any():
+        raise ValueError("Missing support training or validation sequences.")
+    train = set(training_rows["Sequence"].astype(str).map(normalize_sequence))
+    validation = set(validation_rows["Sequence"].astype(str).map(normalize_sequence))
+    if any(not is_standard_sequence(seq) or not 0 < len(seq) <= max_length for seq in train):
+        raise ValueError("Invalid support training sequence or length.")
+    test = {normalize_sequence(seq) for seq in test_sequences}
+    eligible = validation - train - test
+    sequences = tuple(sorted(seq for seq in eligible
+                             if is_standard_sequence(seq) and 0 < len(seq) <= max_length))
+    if len(sequences) < 2:
+        raise ValueError("Insufficient eligible validation sequences for support calibration (need at least 2).")
+    return sequences, {
+        "calibration_protocol": SUPPORT_CALIBRATION_PROTOCOL,
+        "reference_source": "property-specific labeled training splits",
+        "reference_split": "train", "calibration_split": "validation",
+        "validation_unique_count": len(validation),
+        "excluded_test_overlap": len(validation & test),
+        "excluded_train_overlap": len((validation - test) & train),
+        "excluded_invalid_or_length": len(eligible) - len(sequences),
+        "calibration_count": len(sequences),
+        "calibration_sequence_sha256": sha256("\n".join(sequences).encode()).hexdigest(),
+    }
+
+
+def _build_hc50_support_artifact(
     path: Path,
     *,
-    mic_models: Sequence[keras.Model],
     hc50_models: Sequence[keras.Model],
-    mic_train: pd.DataFrame,
-    mic_calibration: pd.DataFrame,
     hc50_train: pd.DataFrame,
     hc50_calibration: pd.DataFrame,
     max_length: int,
@@ -1480,71 +1093,44 @@ def _build_support_artifact(
     k: int,
     quantile: float,
     seed: int,
+    test_sequences: Sequence[str] = (),
 ) -> dict[str, object]:
-    """Save labeled-data embedding references and calibrated distances."""
+    """Prepare HC50 support before the ProtT5 stage adds MIC support."""
 
+    if not hc50_models:
+        raise ValueError("HC50 support requires at least one model.")
     if not 0.5 < quantile < 1.0:
         raise ValueError("Support distance quantile must be between 0.5 and 1.")
-    mic_references = _select_support_sequences(
-        mic_train,
-        count=reference_count,
-        seed=seed,
+    hc50_calibration_sequences, metadata = _support_calibration_sequences(
+        hc50_train, hc50_calibration, test_sequences=test_sequences, max_length=max_length,
     )
     hc50_references = _select_support_sequences(
         hc50_train,
         count=reference_count,
         seed=seed + 1,
     )
-    mic_calibration_sequences = tuple(
-        mic_calibration["Sequence"].drop_duplicates().astype(str)
-    )
-    hc50_calibration_sequences = tuple(
-        hc50_calibration["Sequence"].drop_duplicates().astype(str)
-    )
-    if not mic_calibration_sequences or not hc50_calibration_sequences:
-        raise ValueError("Support calibration sequences cannot be empty.")
-
-    mic_reference_embeddings: list[np.ndarray] = []
-    mic_thresholds: list[float] = []
-    for model in mic_models:
-        references = _feature_embeddings(
-            model,
-            mic_references,
-            layer_name="mic_output_norm",
-            max_length=max_length,
-            batch_size=batch_size,
-        )
-        calibration = _feature_embeddings(
-            model,
-            mic_calibration_sequences,
-            layer_name="mic_output_norm",
-            max_length=max_length,
-            batch_size=batch_size,
-        )
-        distances = _knn_distances(calibration, references, k=k)
-        mic_reference_embeddings.append(references)
-        mic_thresholds.append(
-            max(float(np.quantile(distances, quantile)), 1e-6)
-        )
+    if not 1 <= k <= len(hc50_references):
+        raise ValueError("Support reference count must cover k.")
 
     hc50_reference_embeddings: list[np.ndarray] = []
     hc50_thresholds: list[float] = []
     for model in hc50_models:
+        extractor = _feature_extractor(model, "hc50_dense")
         references = _feature_embeddings(
-            model,
+            extractor,
             hc50_references,
-            layer_name="hc50_dense",
             max_length=max_length,
             batch_size=batch_size,
         )
         calibration = _feature_embeddings(
-            model,
+            extractor,
             hc50_calibration_sequences,
-            layer_name="hc50_dense",
             max_length=max_length,
             batch_size=batch_size,
         )
         distances = _knn_distances(calibration, references, k=k)
+        if not np.isfinite(distances).all():
+            raise ValueError("Non-finite HC50 support calibration distances.")
         hc50_reference_embeddings.append(references)
         hc50_thresholds.append(
             max(float(np.quantile(distances, quantile)), 1e-6)
@@ -1553,29 +1139,18 @@ def _build_support_artifact(
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         path,
-        mic_reference_embeddings=(np.stack(mic_reference_embeddings) if mic_reference_embeddings
-                                  else np.empty((0, 0, 0), dtype=np.float32)),
         hc50_reference_embeddings=np.stack(hc50_reference_embeddings),
-        mic_distance_thresholds=np.asarray(mic_thresholds, dtype=np.float32),
         hc50_distance_thresholds=np.asarray(hc50_thresholds, dtype=np.float32),
     )
     return {
+        **metadata,
         "file": str(path),
-        "reference_source": "property-specific labeled training splits",
-        "calibration_source": {
-            "mic": "similarity-group MIC validation split",
-            "hc50": "similarity-group HC50 validation split",
-        },
-        "embedding_layers": {
-            "mic": "mic_output_norm",
-            "hc50": "hc50_dense",
-        },
-        "mic_reference_count": len(mic_references),
-        "hc50_reference_count": len(hc50_references),
+        "embedding_layer": "hc50_dense",
+        "reference_count": len(hc50_references),
+        "reference_sequence_sha256": sha256("\n".join(hc50_references).encode()).hexdigest(),
         "k": k,
         "distance_quantile": quantile,
-        "mic_distance_thresholds": mic_thresholds,
-        "hc50_distance_thresholds": hc50_thresholds,
+        "distance_thresholds": hc50_thresholds,
     }
 
 
@@ -1600,17 +1175,6 @@ def _training_arguments(config: Mapping[str, object]) -> dict[str, object]:
         "soft_input_consistency_epsilon": float(
             config.get("soft_input_consistency_epsilon", 0.05)
         ),
-        "balanced_mic_batches": bool(config.get("balanced_mic_batches", False)),
-        "mic_focus_species": tuple(config.get("mic_focus_species", ())),
-        "mic_focus_min_length": int(config.get("mic_focus_min_length", 15)),
-        "mic_focus_max_length": int(config.get("mic_focus_max_length", 30)),
-        "mic_focus_repeat_count": int(config.get("mic_focus_repeat_count", 0)),
-        "checkpoint_metric": str(config.get("checkpoint_metric", "val_loss")),
-        "mic_activity_threshold_um": float(config.get("mic_activity_threshold_um", 10.0)),
-        "mic_low_activity_weight": float(config.get("mic_low_activity_weight", 1.0)),
-        "mic_threshold_pair_weight": float(config.get("mic_threshold_pair_weight", 1.0)),
-        "mic_activity_batch_fractions": tuple(config.get("mic_activity_batch_fractions", ())),
-        "mic_hard_pair_weight": float(config.get("mic_hard_pair_weight", 1.0)),
         "mic_pair_length_tolerance": int(config.get("mic_pair_length_tolerance", 3)),
         "mic_ranking_pair_mode": str(config.get("mic_ranking_pair_mode", "all")),
         "mic_ranking_maximum_um": float(config.get("mic_ranking_maximum_um", 20.0)),
@@ -1618,15 +1182,13 @@ def _training_arguments(config: Mapping[str, object]) -> dict[str, object]:
     }
 
 
-def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed: int) -> None:
+def _train_hc50_member(config: Mapping[str, object], base_dir: Path, seed: int) -> None:
     """Train one HC50 ensemble member in a process restricted to one GPU."""
 
-    if kind != "hc50":
-        raise ValueError("Legacy MIC workers are retired; train MIC with ProtT5.")
     devices = configure_visible_gpus(tf)
     set_global_determinism(seed, tf)
     print(
-        f"Training {kind} seed={seed}; "
+        f"Training HC50 seed={seed}; "
         f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}; devices={devices}",
         flush=True,
     )
@@ -1646,7 +1208,6 @@ def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed:
         max_length=max_length,
         **model_config["hc50"],
     )
-    species_to_index = None
     train_rows = splits["train"]
     if training.get("bootstrap_similarity_groups", True):
         train_rows = _bootstrap_similarity_groups(
@@ -1656,23 +1217,20 @@ def _train_member(config: Mapping[str, object], base_dir: Path, kind: str, seed:
     arguments["seed"] = seed
     history = train_regressor(
         model, train_rows, splits["validation"], max_length=max_length,
-        species_to_index=species_to_index,
+        species_to_index=None,
         **arguments,
     )
     output = resolve_path(base_dir, training["output_dir"])
     output.mkdir(parents=True, exist_ok=True)
-    model.save(output / f"{kind}_model_seed_{seed}.keras")
-    _write_history(output / f"{kind}_training_log_seed_{seed}.csv", history)
+    model.save(output / f"hc50_model_seed_{seed}.keras")
+    _write_history(output / f"hc50_training_log_seed_{seed}.csv", history)
 
 
-def _run_member_jobs(
+def _run_hc50_jobs(
     config_path: str, config: Mapping[str, object], base_dir: Path,
-    *, kinds: Sequence[str] = ("hc50",),
 ) -> None:
     """Schedule HC50 jobs, at most one per visible GPU; reap on failure."""
 
-    if tuple(kinds) != ("hc50",):
-        raise ValueError("Only HC50 member jobs are supported; train MIC with ProtT5.")
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     devices = (
         [value.strip() for value in visible.split(",") if value.strip() and value.strip() != "-1"]
@@ -1683,16 +1241,10 @@ def _run_member_jobs(
     if len(devices) != len(set(devices)):
         raise ValueError("CUDA_VISIBLE_DEVICES must not repeat a GPU.")
     training = config["training"]
-    jobs = deque()
-    for kind in kinds:
-        seeds = tuple(int(value) for value in training.get(f"{kind}_ensemble_seeds", [training["seed"]]))
-        if not seeds or len(seeds) != len(set(seeds)):
-            raise ValueError(f"{kind}_ensemble_seeds must contain unique integer seeds.")
-        for seed in seeds:
-            directory = resolve_path(base_dir, training["output_dir"])
-            model_path = directory / f"{kind}_model_seed_{seed}.keras"
-            history_path = directory / f"{kind}_training_log_seed_{seed}.csv"
-            jobs.append((kind, seed))
+    seeds = tuple(int(value) for value in training.get("hc50_ensemble_seeds", [training["seed"]]))
+    if not seeds or len(seeds) != len(set(seeds)):
+        raise ValueError("hc50_ensemble_seeds must contain unique integer seeds.")
+    jobs = deque(seeds)
     output = resolve_path(base_dir, training["output_dir"])
     output.mkdir(parents=True, exist_ok=True)
     active: dict[str, tuple[subprocess.Popen, Path]] = {}
@@ -1701,8 +1253,8 @@ def _run_member_jobs(
             for device in devices:
                 if device in active or not jobs:
                     continue
-                kind, seed = jobs.popleft()
-                log_path = output / f"{kind}_worker_seed_{seed}.log"
+                seed = jobs.popleft()
+                log_path = output / f"hc50_worker_seed_{seed}.log"
                 environment = dict(os.environ, CUDA_VISIBLE_DEVICES=device)
                 # Bound CPU pools as well: four TF processes must not each claim every core.
                 environment.setdefault("TF_NUM_INTRAOP_THREADS", "2")
@@ -1712,12 +1264,12 @@ def _run_member_jobs(
                         [
                             sys.executable, "-m", "stch_amp.train_properties",
                             "--config", str(Path(config_path).resolve()),
-                            "--member", kind, "--member-seed", str(seed),
+                            "--member", "hc50", "--member-seed", str(seed),
                         ],
                         env=environment, stdout=log, stderr=subprocess.STDOUT,
                     )
                 active[device] = (process, log_path)
-                print(f"Started {kind} seed={seed} on GPU {device}; log={log_path}", flush=True)
+                print(f"Started HC50 seed={seed} on GPU {device}; log={log_path}", flush=True)
             for device, (process, log_path) in list(active.items()):
                 result = process.poll()
                 if result is None:
@@ -1740,41 +1292,77 @@ def _run_member_jobs(
                 process.wait()
 
 
-def _save_prott5_support(models, store, training_rows, training, previous_path, destination):
-    from .predictors.property_model import _feature_extractor
-    unique = sorted(set(training_rows.Sequence))
+def _save_prott5_support(
+    models: Sequence[keras.Model], store: object, training_rows: pd.DataFrame,
+    validation_rows: pd.DataFrame, training: Mapping[str, object],
+    previous_path: Path, destination: Path, *, test_sequences: Sequence[str] = (),
+) -> dict[str, object]:
+    """Keep training references; calibrate each frozen MIC head on validation queries."""
+    calibration_sequences, metadata = _support_calibration_sequences(
+        training_rows, validation_rows, test_sequences=test_sequences, max_length=40,
+    )
+    reference_count = int(training.get("support_reference_count", 1024))
+    k = int(training.get("support_k", 5))
+    quantile = float(training.get("support_distance_quantile", .95))
+    batch_size = int(training.get("batch_size", 128))
+    if not models or reference_count < 1 or not 0.5 < quantile < 1.0:
+        raise ValueError("Invalid MIC support models, reference count or distance quantile.")
+    unique = sorted(set(training_rows["Sequence"].map(normalize_sequence)))
     rng = np.random.default_rng(int(training.get("support_seed", 131)))
-    indices = rng.choice(len(unique), min(int(training.get("support_reference_count", 1024)), len(unique)), replace=False)
+    indices = rng.choice(len(unique), min(reference_count, len(unique)), replace=False)
     references = [unique[i] for i in indices]
-    reference_positions = {sequence: i for i, sequence in enumerate(references)}
+    if not 1 <= k <= len(references):
+        raise ValueError("Support reference count must cover k.")
     support, thresholds = [], []
     for model in models:
-        extractor = _feature_extractor(model, "mic_output_norm")
-        def features(seqs):
-            blocks = []
-            for start in range(0, len(seqs), 128):
-                batch = seqs[start:start + 128]
-                value = np.asarray(extractor([store.lookup(batch), np.asarray([len(s) for s in batch], np.int32)], training=False))
-                blocks.append(value / np.maximum(np.linalg.norm(value, axis=1, keepdims=True), 1e-12))
-            return np.concatenate(blocks)
-        reference = features(references); distances = []
-        for start in range(0, len(unique), 128):
-            batch = unique[start:start + 128]; value = features(batch)
-            d = np.maximum(2 - 2 * value @ reference.T, 0)
-            for i, seq in enumerate(batch):
-                if seq in reference_positions:
-                    d[i, reference_positions[seq]] = np.inf
-            nearest = np.partition(d, 4, axis=1)[:, :5]
-            distances.extend(np.sqrt(nearest).mean(axis=1))
+        extractor = _feature_extractor(model, mic_support_layer_name(model))
+        reference = _feature_embeddings(
+            extractor, references, max_length=40, batch_size=batch_size, embedding_store=store,
+        )
+        calibration = _feature_embeddings(
+            extractor, calibration_sequences, max_length=40, batch_size=batch_size, embedding_store=store,
+        )
+        distances = _knn_distances(calibration, reference, k=k)
+        if not np.isfinite(distances).all():
+            raise ValueError("Non-finite MIC support calibration distances.")
         support.append(reference)
-        thresholds.append(max(float(np.quantile(distances, float(training.get("support_distance_quantile", .95)))), 1e-6))
+        thresholds.append(max(float(np.quantile(distances, quantile)), 1e-6))
     with np.load(previous_path, allow_pickle=False) as previous:
-        np.savez_compressed(destination, mic_reference_embeddings=np.stack(support),
-                            mic_distance_thresholds=np.asarray(thresholds, np.float32),
-                            hc50_reference_embeddings=previous["hc50_reference_embeddings"],
-                            hc50_distance_thresholds=previous["hc50_distance_thresholds"])
-    return {"fit_split": "unique train sequences only", "support_k": 5,
-            "reference_count": len(references), "distance_quantile": float(training.get("support_distance_quantile", .95))}
+        hc50_references = previous["hc50_reference_embeddings"]
+        hc50_thresholds = previous["hc50_distance_thresholds"]
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(destination, mic_reference_embeddings=np.stack(support),
+                        mic_distance_thresholds=np.asarray(thresholds, np.float32),
+                        hc50_reference_embeddings=hc50_references, hc50_distance_thresholds=hc50_thresholds)
+    return {**metadata, "k": k, "reference_count": len(references), "distance_quantile": quantile,
+            "reference_sequence_sha256": sha256("\n".join(references).encode()).hexdigest(),
+            "distance_thresholds": thresholds}
+
+
+def _load_support_splits(
+    source_experiment: Path, mic_splits: Mapping[str, pd.DataFrame],
+) -> tuple[dict[str, Path], pd.DataFrame, tuple[str, ...]]:
+    """Bind both saved splits and prevent changing MIC roles beneath source manifests."""
+    paths = {kind: source_experiment / f"training/properties/{kind}_split_manifest.csv"
+             for kind in ("mic", "hc50")}
+    tables = {kind: pd.read_csv(path) for kind, path in paths.items()}
+    for kind, table in tables.items():
+        required = ["Sequence", "Split"] + (["Species"] if kind == "mic" else ["SimilarityGroup"])
+        missing = set(required).difference(table.columns)
+        if missing:
+            raise ValueError(f"Missing {kind} support manifest columns: {sorted(missing)}.")
+        if table[required].isna().any().any() or not set(table["Split"]).issubset({"train", "validation", "test"}):
+            raise ValueError(f"Invalid {kind} support split manifest.")
+        table["Sequence"] = table["Sequence"].astype(str).map(normalize_sequence)
+    actual = {(seq, species, role) for role, frame in mic_splits.items()
+              for seq, species in frame[["Sequence", "Species"]].itertuples(index=False, name=None)}
+    recorded = set(tables["mic"][["Sequence", "Species", "Split"]].itertuples(index=False, name=None))
+    if actual != recorded:
+        raise ValueError("MIC training splits differ from the source experiment manifest.")
+    tests = tuple(sorted(set().union(*(
+        set(table.loc[table["Split"] == "test", "Sequence"]) for table in tables.values()
+    ))))
+    return paths, tables["hc50"], tests
 
 
 def _train_prott5_lora(config, base_dir: Path, baseline: Path, output: Path):
@@ -1795,7 +1383,7 @@ def _train_prott5_lora(config, base_dir: Path, baseline: Path, output: Path):
     species = tuple(metadata["species_order"]); mapping = {name: i for i, name in enumerate(species)}
     rows = load_mic_rows(resolve_path(base_dir, data["mic_csv"]), species, max_length=40)
     splits = _prepare_mic_splits(rows, species=species,
-        benchmark_manifest=pd.read_csv(resolve_path(base_dir, data["split_manifest"])), split_config=config["split"]["mic"])
+        benchmark_manifest=pd.read_csv(resolve_path(base_dir, data["split_manifest"])))
     means, scales = splits["train"].attrs["normalization"]
     if not np.array_equal(means, metadata["normalization"]["mean_by_species"]) or not np.array_equal(scales, metadata["normalization"]["std_by_species"]):
         raise ValueError("LoRA labels/normalization differ from the frozen baseline")
@@ -1815,7 +1403,7 @@ def _train_prott5_lora(config, base_dir: Path, baseline: Path, output: Path):
     # The encoder is on physical GPU 0; small TensorFlow heads use GPU 1.
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")
     client = get_client(settings, visible[0].strip())
-    info = client.request("train_lora", rank=8, alpha=16., learning_rate=1e-5)
+    info = client.request("train_lora", **{key: signature[key] for key in ("rank", "alpha", "learning_rate")})
     write_json(output / "lora_parameters.json", info)
     print(f"LoRA trainable parameters: {info['trainable_parameters']}; heads frozen", flush=True)
     with tf.device("/GPU:1" if len(visible) > 1 else "/GPU:0"):
@@ -1864,9 +1452,9 @@ def _train_prott5_lora(config, base_dir: Path, baseline: Path, output: Path):
         client.request("save_lora", path=str(best_path))
         history = [{"epoch": 0, "val_huber_loss": initial, "train_loss": None}]
         rng = np.random.default_rng(signature["seed"])
-        for epoch in range(1, 4):
+        for epoch in range(1, signature["epochs"] + 1):
             losses = []
-            for indices in _batched_indices(len(splits["train"]), 16, rng=rng):
+            for indices in _batched_indices(len(splits["train"]), signature["batch_size"], rng=rng):
                 batch = splits["train"].iloc[indices]
                 inputs, targets, _, weights, raw, mean, scale = _model_batch(batch, np.arange(len(batch)), max_length=40, species_to_index=mapping)
                 loss, gradient_norm = train_step(inputs[0], inputs[1], inputs[2], targets, weights, raw, mean, scale)
@@ -1881,7 +1469,7 @@ def _train_prott5_lora(config, base_dir: Path, baseline: Path, output: Path):
             if value < best_value:
                 best_value, best_path = value, path
             write_json(output / "training_history.json", history)
-            print(f"LoRA epoch={epoch}/3 train_loss={np.mean(losses):.6f} val_huber={value:.6f}", flush=True)
+            print(f"LoRA epoch={epoch}/{signature['epochs']} train_loss={np.mean(losses):.6f} val_huber={value:.6f}", flush=True)
         write_json(output / "training_resources.json", client.request("stats"))
     client.close()
     settings["lora"] = {"rank": 8, "alpha": 16., "path": str(best_path), "sha256": file_digest(best_path)}
@@ -1896,23 +1484,36 @@ def _train_prott5_lora(config, base_dir: Path, baseline: Path, output: Path):
             "by_species": {name: regression_metrics(frame.loc[frame.Species.eq(name), "Log10MIC_uM"].to_numpy(),
                                     prediction[frame.Species.eq(name).to_numpy()]) for name in species},
             "scale": "log10(MIC_uM); lower is stronger"}
-    support = _save_prott5_support(models, store, splits["train"], training, prior["support_artifact"], output / "property_support.npz")
+    manifest_paths, _, test_sequences = _load_support_splits(Path(prior["source_experiment"]), splits)
+    support = _save_prott5_support(models, store, splits["train"], splits["validation"], training,
+                                   Path(prior["support_artifact"]), output / "property_support.npz",
+                                   test_sequences=test_sequences)
+    support.update(artifact_sha256=file_digest(output / "property_support.npz"),
+                   manifest_sha256={kind: file_digest(path) for kind, path in manifest_paths.items()})
+    hc50_metadata = read_json(Path(prior["hc50_metadata"]))
+    hc50_metadata["support_region"]["artifact_sha256"] = support["artifact_sha256"]
+    write_json(output / "hc50_metadata.json", hc50_metadata)
     metadata.update(prott5=settings, metrics=metrics, support_region=support)
     metadata["training"]["lora"] = {**signature, "best_epoch": int(best_path.stem.rsplit("_", 1)[1]),
                                       "best_validation_huber": best_value, "trainable_parameters": info["trainable_parameters"]}
     write_json(output / "mic_metadata.json", metadata)
     summary = {**prior, "mic_metadata": str(output / "mic_metadata.json"),
+               "hc50_metadata": str(output / "hc50_metadata.json"),
                "support_artifact": str(output / "property_support.npz"), "prott5": settings}
     write_json(output / "training_summary.json", summary)
     generation = read_json(baseline / "generation_config.json")
-    generation["predictor"].update(mic_metadata_path=summary["mic_metadata"], support_path=summary["support_artifact"])
+    generation["predictor"].update(mic_metadata_path=summary["mic_metadata"],
+                                   hc50_metadata_path=summary["hc50_metadata"], support_path=summary["support_artifact"])
     write_json(output / "generation_config.json", generation)
     print(json.dumps({"status": "complete", "best_epoch": metadata["training"]["lora"]["best_epoch"],
                       "test": metrics["test"]}), flush=True)
 
 
-def _train_prott5_mic(config, base_dir: Path, source_experiment: Path, output: Path, *, finalize=False):
-    """Frozen ProtT5 baseline; measured MIC labels, original splits and head ensemble."""
+def _train_prott5_mic(
+    config, base_dir: Path, source_experiment: Path, output: Path, *,
+    finalize=False, hc50_models: Sequence[keras.Model] | None = None,
+):
+    """Train residue Transformer heads on frozen, original ProtT5 features."""
     from .config_io import file_digest, read_json, write_json
     from .predictors.prott5 import prepare_embedding_store, build_mic_head
 
@@ -1926,13 +1527,19 @@ def _train_prott5_mic(config, base_dir: Path, source_experiment: Path, output: P
     mapping = {name: i for i, name in enumerate(species)}
     rows = load_mic_rows(resolve_path(base_dir, data["mic_csv"]), species, max_length=40)
     manifest = pd.read_csv(resolve_path(base_dir, data["split_manifest"]))
-    splits = _prepare_mic_splits(rows, species=species, benchmark_manifest=manifest,
-                                 split_config=config["split"]["mic"])
+    splits = _prepare_mic_splits(rows, species=species, benchmark_manifest=manifest)
     means, scales = splits["train"].attrs["normalization"]
     splits = {role: _mic_ranking_rows(frame, species_to_index=mapping, means=means, scales=scales)
               for role, frame in splits.items()}
     old = read_json(source_experiment / "training/properties/training_summary.json")
     metadata = read_json(source_experiment / "training/properties/mic_metadata.json")
+    manifest_paths, hc50_rows, test_sequences = _load_support_splits(source_experiment, splits)
+    manifest_sha256 = {kind: file_digest(path) for kind, path in manifest_paths.items()}
+    hc50_splits = {role: hc50_rows.loc[hc50_rows["Split"] == role].copy()
+                   for role in ("train", "validation")}
+    for own_splits in (splits, hc50_splits):
+        _support_calibration_sequences(own_splits["train"], own_splits["validation"],
+                                       test_sequences=test_sequences, max_length=40)
     python = Path(os.environ.get("CONDA_EXE", "/data/zzt/app/miniconda3/bin/conda")).resolve().parent.parent / "envs/mic_hc50/bin/python"
     settings = {"model_path": str(resolve_path(base_dir, "external/esampmic/prot_t5_xl_half_uniref50_enc")),
                 "python_executable": str(python), "dtype": "float16", "microbatch": 64}
@@ -1940,8 +1547,14 @@ def _train_prott5_mic(config, base_dir: Path, source_experiment: Path, output: P
                  "data": file_digest(resolve_path(base_dir, data["mic_csv"])),
                  "split": file_digest(resolve_path(base_dir, data["split_manifest"])),
                  "source_hc50": {path: file_digest(Path(path)) for path in old["hc50_models"]},
+                 "source_hc50_metadata": file_digest(Path(old["hc50_metadata"])),
+                 "support_manifests": manifest_sha256,
+                 "support_calibration_protocol": SUPPORT_CALIBRATION_PROTOCOL,
                  "implementation": file_digest(Path(__file__)),
                  "prott5_implementation": file_digest(Path(__file__).parent / "predictors/prott5.py")}
+    signature["head_implementation"] = file_digest(Path(__file__).parent / "vae/seq_vae.py")
+    signature["loss_implementation"] = file_digest(Path(__file__).parent / "predictors/property_model.py")
+    signature["config_implementation"] = file_digest(Path(__file__).with_name("config_io.py"))
     signature_path = output / "input_signature.json"
     if finalize:
         original = read_json(signature_path)
@@ -1956,15 +1569,15 @@ def _train_prott5_mic(config, base_dir: Path, source_experiment: Path, output: P
             raise ValueError("ProtT5 baseline inputs changed; use a new output directory")
         write_json(signature_path, signature)
     sequences = sorted(set(rows.Sequence))
-    print(f"Preparing frozen ProtT5 features for {len(sequences)} unique sequences on two GPUs", flush=True)
+    print(f"Preparing frozen ProtT5 features for {len(sequences)} unique sequences", flush=True)
     store = prepare_embedding_store(output / "embeddings", sequences, settings)
     for frame in splits.values():
         frame.attrs["prott5_embeddings"] = store
     arguments = _training_arguments(training)
-    # Cached frozen features have no amino-acid probability axis. Retain the
-    # measured-label regression/ranking loss; do not perturb protein features
-    # using an unrelated amino-acid consistency operation.
-    arguments.update(soft_input_consistency_weight=0., verbose=0)
+    arguments.update(
+        soft_input_consistency_weight=0., ranking_weight=0.,
+        mic_ranking_pair_mode="all", loss_kind="mse",
+    )
     models, members, model_paths = [], [], []
     for seed in training["mic_ensemble_seeds"]:
         model_path = output / f"mic_model_seed_{seed}.keras"
@@ -1979,9 +1592,9 @@ def _train_prott5_mic(config, base_dir: Path, source_experiment: Path, output: P
             if model_path.exists() or history_path.exists():
                 raise ValueError("Incomplete ProtT5 head checkpoint; use a new output directory")
             set_global_determinism(int(seed), tf)
-            model = build_mic_head(len(species), dense_units=int(config["model"]["mic"]["dense_units"]),
-                                   dropout=float(config["model"]["mic"]["dropout"]))
-            sampled = _bootstrap_similarity_groups(splits["train"], seed=int(seed), required_column="Species")
+            model = build_mic_head(len(species), **config["model"]["mic"])
+            sampled = (_bootstrap_similarity_groups(splits["train"], seed=int(seed), required_column="Species")
+                       if training.get("bootstrap_similarity_groups", True) else splits["train"].copy())
             sampled.attrs["prott5_embeddings"] = store
             print(f"Training frozen-ProtT5 MIC head seed={seed}", flush=True)
             history = train_regressor(model, sampled, splits["validation"], max_length=40,
@@ -2006,32 +1619,73 @@ def _train_prott5_mic(config, base_dir: Path, source_experiment: Path, output: P
             "by_species": {name: regression_metrics(frame.loc[frame.Species.eq(name), "Log10MIC_uM"].to_numpy(),
                                     prediction[frame.Species.eq(name).to_numpy()]) for name in species},
             "scale": "log10(MIC_uM); lower is stronger"}
-    support = _save_prott5_support(models, store, splits["train"], training, old["support_artifact"], output / "property_support.npz")
-    metadata.update(model_type="prott5_species_conditioned_head_ensemble", pretrained_encoder="ProtT5",
+    if hc50_models is None:
+        hc50_models = [keras.models.load_model(path, compile=False) for path in old["hc50_models"]]
+    support_path = output / "property_support.npz"
+    hc50_support = _build_hc50_support_artifact(
+        support_path, hc50_models=hc50_models, hc50_train=hc50_splits["train"],
+        hc50_calibration=hc50_splits["validation"], max_length=40,
+        batch_size=int(training["batch_size"]),
+        reference_count=int(training.get("support_reference_count", 1024)),
+        k=int(training.get("support_k", 5)),
+        quantile=float(training.get("support_distance_quantile", .95)),
+        seed=int(training.get("support_seed", int(training["seed"]) + 101)),
+        test_sequences=test_sequences,
+    )
+    support = _save_prott5_support(
+        models, store, splits["train"], splits["validation"], training, support_path, support_path,
+        test_sequences=test_sequences,
+    )
+    for region in (support, hc50_support):
+        region.update(artifact_sha256=file_digest(support_path), manifest_sha256=manifest_sha256)
+    hc50_metadata = read_json(Path(old["hc50_metadata"]))
+    hc50_metadata["support_region"] = hc50_support
+    write_json(output / "hc50_metadata.json", hc50_metadata)
+    metadata.update(model_type="prott5_residue_transformer_species_attention_ensemble_v1", pretrained_encoder="ProtT5",
                     mic_initialization_mode="frozen_pretrained_prott5_random_heads", metrics=metrics)
     metadata["normalization"] = {"fit_split": "train only", "mean_by_species": means.tolist(),
                                   "std_by_species": scales.tolist()}
     metadata.pop("physicochemical_features", None)
     metadata["prott5"] = {**settings, "microbatch": 8,
                            "checkpoint_sha256": read_json(output / "embeddings/manifest.json")["checkpoint_sha256"]}
+    metadata["architecture"] = {"input_shape": [40, 1024], **config["model"]["mic"],
+                                "ensemble_aggregation": "equal mean of log10 predictions"}
     metadata["training"] = {**metadata["training"], "members": members,
                              "soft_input_consistency_weight": 0., "encoder_trainable": False,
-                             "loss": "Huber + existing low-MIC ranking; frozen cached ProtT5 features"}
+                             "ranking_weight": 0., "loss": "sample-weighted MSE on raw log10(MIC/uM)"}
+    metadata["training"].pop("lora", None)
+    metadata["training"].pop("ranking_pairs", None)
+    metadata["training"].update(
+        optimizer="Adam", learning_rate=arguments["learning_rate"], batch_size=arguments["batch_size"],
+        epochs_requested=arguments["epochs"], early_stopping_patience=arguments["patience"],
+        early_stopping_min_delta=arguments["min_delta"], restore_best_validation_weights=True,
+        member_seeds=[int(seed) for seed in training["mic_ensemble_seeds"]],
+        ensemble_aggregation="equal mean of log10 predictions", uncertainty="population standard deviation of members",
+    )
     metadata["support_region"] = support
     write_json(output / "mic_metadata.json", metadata)
+    write_json(output / "property_support_metadata.json", {"mic": support, "hc50": hc50_support})
+    validate_support_calibration(support_path, {"mic": metadata, "hc50": hc50_metadata}, manifest_paths,
+                                 support_k=int(training.get("support_k", 5)))
     summary = {**old, "mic_models": model_paths, "mic_metadata": str(output / "mic_metadata.json"),
+               "hc50_metadata": str(output / "hc50_metadata.json"),
                "support_artifact": str(output / "property_support.npz"), "mic_initialization_mode": metadata["mic_initialization_mode"],
-               "prott5": metadata["prott5"], "source_experiment": str(source_experiment)}
+               "prott5": metadata["prott5"], "source_experiment": str(source_experiment), "status": "complete"}
     write_json(output / "training_summary.json", summary)
     generation = read_json(source_experiment / "intermediate/reproducibility/input_configs/iterative_generation.json")
     generation["project_root"] = str(base_dir)
+    generation["predictor"].setdefault("robust_objectives", {}).update(
+        version="continuous_mic_v2", mic_center=0., mic_scale=1., hc50_scale=1.,
+        support_k=int(training.get("support_k", 5)),
+    )
+    generation.setdefault("tchebycheff", {}).setdefault("augmentation_weight", .05)
     generation["vae"].update(encoder_path=str(source_experiment / "training/vae/encoder.keras"),
                               decoder_path=str(source_experiment / "training/vae/decoder.keras"))
     generation["predictor"]["objective_calibration"].update(
         mic_manifest_path=str(source_experiment / "training/properties/mic_split_manifest.csv"),
         hc50_manifest_path=str(source_experiment / "training/properties/hc50_split_manifest.csv"))
     generation["predictor"].update(mic_model_paths=model_paths, mic_metadata_path=summary["mic_metadata"],
-                                   hc50_model_paths=old["hc50_models"], hc50_metadata_path=old["hc50_metadata"],
+                                   hc50_model_paths=old["hc50_models"], hc50_metadata_path=summary["hc50_metadata"],
                                    support_path=summary["support_artifact"])
     write_json(output / "generation_config.json", generation)
     print(json.dumps({"status": "complete", "test": metrics["test"], "output": str(output)}), flush=True)
@@ -2056,7 +1710,7 @@ def main() -> None:
     if args.member is not None:
         if args.member_seed is None:
             raise ValueError("--member requires --member-seed.")
-        _train_member(config, base_dir, args.member, args.member_seed)
+        _train_hc50_member(config, base_dir, args.member_seed)
         return
     if config["data"].get("mode", "measured") != "measured":
         raise ValueError("Only measured-label property training is supported.")
@@ -2114,7 +1768,7 @@ def main() -> None:
     source_experiment = output_dir.parent.parent
     snapshot = source_experiment / "intermediate/reproducibility/input_configs/iterative_generation.json"
     if not snapshot.is_file():
-        raise FileNotFoundError("Prepare experiment configs with run.sh or run_stage.sh before training predictors.")
+        raise FileNotFoundError("Prepare experiment configs with run.sh before training predictors.")
     benchmark_manifest_path = resolve_path(base_dir, data_config["split_manifest"])
     if not benchmark_manifest_path.is_file():
         raise FileNotFoundError(
@@ -2128,8 +1782,7 @@ def main() -> None:
         max_length=max_length,
     )
     mic_excluded_over_max_length = int(mic_rows.attrs.get("excluded_over_max_length", 0))
-    mic_splits = _prepare_mic_splits(mic_rows, species=species, benchmark_manifest=benchmark_manifest,
-                                    split_config=split_config["mic"])
+    mic_splits = _prepare_mic_splits(mic_rows, species=species, benchmark_manifest=benchmark_manifest)
     mic_means, mic_scales = mic_splits["train"].attrs["normalization"]
     output_dir.mkdir(parents=True, exist_ok=True)
     mic_manifest = _concat_without_attrs(tuple(mic_splits.values()))
@@ -2156,7 +1809,7 @@ def main() -> None:
                  "rows_by_species": {name: int(mic_rows.Species.eq(name).sum()) for name in species},
                  "mic_um_range": [float(mic_rows.MIC_uM.min()), float(mic_rows.MIC_uM.max())]},
         "split": {"method": "esAMPMIC official species splits with grouped training/validation isolation",
-                  "manifest": str(benchmark_manifest_path), **_similarity_config(split_config["mic"]),
+                  "manifest": str(benchmark_manifest_path),
                   **mic_grouping, **mic_benchmark,
                   "rows": {name: len(frame) for name, frame in mic_splits.items()}},
         "training": {"epochs_requested": int(training_config["epochs"]), "ensemble_size": len(mic_seeds),
@@ -2186,7 +1839,7 @@ def main() -> None:
     )
     if not hc50_seeds or len(hc50_seeds) != len(set(hc50_seeds)):
         raise ValueError("hc50_ensemble_seeds must contain unique integer seeds.")
-    _run_member_jobs(args.config, config, base_dir, kinds=("hc50",))
+    _run_hc50_jobs(args.config, config, base_dir)
     hc50_models: list[keras.Model] = []
     hc50_histories: list[list[dict[str, float | int]]] = []
     hc50_model_paths: list[Path] = []
@@ -2337,24 +1990,6 @@ def main() -> None:
     }
 
     support_path = output_dir / "property_support.npz"
-    support_metadata = _build_support_artifact(
-        support_path,
-        mic_models=(),  # HC50 support is ready before ProtT5 heads are trained.
-        hc50_models=hc50_models,
-        mic_train=mic_splits["train"],
-        mic_calibration=mic_splits["validation"],
-        hc50_train=hc50_splits["train"],
-        hc50_calibration=hc50_splits["validation"],
-        max_length=max_length,
-        batch_size=int(training_config["batch_size"]),
-        reference_count=int(training_config.get("support_reference_count", 1024)),
-        k=int(training_config.get("support_k", 5)),
-        quantile=float(training_config.get("support_distance_quantile", 0.95)),
-        seed=int(training_config.get("support_seed", seed + 101)),
-    )
-    _write_json(output_dir / "property_support_metadata.json", support_metadata)
-    mic_metadata["support_region"] = support_metadata
-    hc50_metadata["support_region"] = support_metadata
     _write_json(output_dir / "mic_metadata.json", mic_metadata)
     _write_json(output_dir / "hc50_metadata.json", hc50_metadata)
 
@@ -2372,36 +2007,36 @@ def main() -> None:
         "hc50_metadata": str(output_dir / "hc50_metadata.json"),
         "support_artifact": str(support_path),
         "mic_initialization_mode": "frozen_pretrained_prott5_random_heads",
-        "cnn_audit_enabled": False,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
     }
     _write_json(output_dir / "training_summary.json", summary)
     print(f"Saved {len(hc50_model_paths)} HC50 predictors to {output_dir}", flush=True)
-    baseline = output_dir / "prott5_baseline"
-    adapted = output_dir / "prott5_lora"
-    _train_prott5_mic(config, base_dir, source_experiment, baseline)
-    _train_prott5_lora(config, base_dir, baseline, adapted)
-    # Publish a single reusable predictor directory only after both stages finish.
-    final = read_json(adapted / "training_summary.json")
-    write_json(output_dir / "mic_metadata.json", read_json(adapted / "mic_metadata.json"))
+    baseline = output_dir / "prott5_mic"
+    _train_prott5_mic(config, base_dir, source_experiment, baseline, hc50_models=hc50_models)
+    # Publish only after every frozen-encoder head and support resource is complete.
+    final = read_json(baseline / "training_summary.json")
+    write_json(output_dir / "mic_metadata.json", read_json(baseline / "mic_metadata.json"))
+    write_json(output_dir / "hc50_metadata.json", read_json(baseline / "hc50_metadata.json"))
     import shutil
-    shutil.copy2(adapted / "property_support.npz", support_path)
+    shutil.copy2(baseline / "property_support.npz", support_path)
     final.update(status="complete", source_experiment=str(source_experiment),
                  mic_metadata=str(output_dir / "mic_metadata.json"), support_artifact=str(support_path),
-                 predictor_architecture="ProtT5+LoRA MIC and Transformer HC50",
+                 hc50_metadata=str(output_dir / "hc50_metadata.json"),
+                 predictor_architecture="Frozen original ProtT5 + 3-layer residue Transformer MIC; Transformer HC50",
                  predictor_training_config=str(Path(args.config).resolve()))
     final.pop("reused_from", None)
     write_json(output_dir / "training_summary.json", final)
-    generation = read_json(adapted / "generation_config.json")
+    generation = read_json(baseline / "generation_config.json")
     generation["predictor"].update(mic_model_paths=final["mic_models"],
         hc50_model_paths=final["hc50_models"], mic_metadata_path=final["mic_metadata"],
         hc50_metadata_path=final["hc50_metadata"], support_path=final["support_artifact"],
-        prott5_dtype="float32", prott5_microbatch=32, prott5_matmul_precision="highest")
+        prott5_dtype="float32", prott5_microbatch=generation["predictor"].get("prott5_microbatch", 16),
+        prott5_matmul_precision="highest")
     write_json(snapshot, generation)
     write_json(output_dir / "generation_config.json", generation)
     write_json(output_dir / "property_support_metadata.json", {
         "mic": read_json(output_dir / "mic_metadata.json")["support_region"],
-        "hc50": hc50_metadata["support_region"],
+        "hc50": read_json(output_dir / "hc50_metadata.json")["support_region"],
     })
     print(f"Completed current predictors; reuse with --predictor-run {output_dir}", flush=True)
 

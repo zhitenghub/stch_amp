@@ -4,7 +4,7 @@
     "output_dir": "${AMP_OUTPUT_ROOT}/generation",
     "intermediate_dir": "${AMP_OUTPUT_ROOT}/intermediate",
     "prediction_cache": "${AMP_OUTPUT_ROOT}/intermediate/predictions.sqlite",
-    "cache_namespace": "short-peptide-mic-hc50-v1",
+    "cache_namespace": "short-peptide-continuous-mic-v2",
     "update_vae": true,
     "show_progress": true
   },
@@ -12,7 +12,7 @@
     "min_cycles": 11,
     "max_cycles": 60,
     "patience": 5,
-    "monitor_sample_count": 4000,
+    "monitor_sample_count": 5000,
     "monitor_seed": 31,
     "min_tchebycheff_loss_decrease": 0.002,
     "min_final_candidates": 1
@@ -20,25 +20,23 @@
   "vae": {
     "encoder_path": "${AMP_OUTPUT_ROOT}/training/vae/encoder.keras",
     "decoder_path": "${AMP_OUTPUT_ROOT}/training/vae/decoder.keras",
-    "replay_csv": "data/pretraining/uniref-cropped.csv",
-    "sequence_column": "sequence",
     "latent_dim": 64,
     "temperature": 0.85,
-    "replay_pool_size": 4096,
     "latent_center_count": 256,
     "local_fraction": 0.5,
     "local_scale": 0.35
   },
   "predictor": {
+    "prott5_microbatch": 8,
     "objective_calibration": {
       "mic_manifest_path": "${AMP_OUTPUT_ROOT}/training/properties/mic_split_manifest.csv",
       "hc50_manifest_path": "${AMP_OUTPUT_ROOT}/training/properties/hc50_split_manifest.csv",
       "minimum_scale": 0.1
     },
     "mic_model_paths": [
-      "${AMP_OUTPUT_ROOT}/training/properties/mic_model_seed_29.keras",
-      "${AMP_OUTPUT_ROOT}/training/properties/mic_model_seed_47.keras",
-      "${AMP_OUTPUT_ROOT}/training/properties/mic_model_seed_71.keras"
+      "${AMP_OUTPUT_ROOT}/training/properties/prott5_mic/mic_model_seed_29.keras",
+      "${AMP_OUTPUT_ROOT}/training/properties/prott5_mic/mic_model_seed_47.keras",
+      "${AMP_OUTPUT_ROOT}/training/properties/prott5_mic/mic_model_seed_71.keras"
     ],
     "mic_metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/mic_metadata.json",
     "hc50_model_paths": [
@@ -55,8 +53,9 @@
       "uncertainty_weight": 1,
       "ood_penalty_weight": 0.25,
       "support_k": 5,
-      "mic_guidance_aggregation": "smooth_worst",
-      "mic_worst_temperature": 0.05
+      "mic_worst_temperature": 0.05,
+      "version": "continuous_mic_v2",
+      "mic_center": 0.0
     }
   },
   "constraints": {
@@ -71,14 +70,14 @@
     "max_hydrophobic_fraction": 0.75,
     "min_net_charge": -2,
     "max_net_charge": 8,
-    "repair_rounds": 12,
     "max_rkw_fraction": 0.5,
     "max_trp_fraction": 0.15,
     "max_charge_density": 0.4
   },
   "generation": {
+    "fixed_candidate_count": 10000,
     "proposal_batch_size": 1024,
-    "guidance_batch_size": 256,
+    "guidance_batch_size": 32,
     "min_proposals_before_stop": 0,
     "target_selected": 2000,
     "historical_feedback_count": 1000,
@@ -86,7 +85,6 @@
     "feedback_selection_interval_batches": 4,
     "max_proposals": 50000,
     "diversity_identity_threshold": 0.65,
-    "feedback_composition_limits": true,
     "recent_feedback_cycles": 3,
     "feedback_max_rkw_fraction": 0.3,
     "feedback_max_trp_fraction": 0.05,
@@ -97,21 +95,17 @@
     "feedback_solver_time_limit": 30,
     "prefer_short_sequences": true,
     "preferred_max_length": 30,
-    "composition_signature_size": 2,
-    "composition_pool_factor": 4,
     "composition_cluster_count": 8,
-    "composition_reference_path": "data/property_predictor/qmap/dbaasp.json",
+    "composition_reference_path": "data/dbaasp.json",
     "seed": 2029,
-    "high_performance_feedback_count": 1000,
-    "species_resolved_high_performance": true
+    "high_performance_feedback_count": 0
   },
   "final_harvest": {
     "sampling_mode": "mixed",
-    "enabled": true,
+    "enabled": false,
     "target_candidates": 10000,
     "max_proposals": 30000,
-    "only_on_converged": true,
-    "automatic_global_selection": false
+    "only_on_converged": true
   },
   "candidate_selection": {
     "max_robust_broad_log10_mic": 1,
@@ -160,25 +154,22 @@
     "max_rms_displacement": 0.5,
     "decoder_temperature": 0.85,
     "seed": 57,
-    "show_progress": true
+    "show_progress": true,
+    "augmentation_weight": 0.05
   },
   "vae_update": {
     "max_length": 40,
     "feedback_max_length": 40,
     "feedback_cluster_cap_fraction": 0.3,
-    "feedback_rank_by_stch": true,
     "feedback_max_run_length": 3,
     "beta": 0.05,
     "property_loss_weight": 0.1,
     "learning_rate": 3e-05,
     "epochs": 3,
     "batch_size": 256,
+    "gradient_accumulation_steps": 4,
     "fixed_feedback_count": 2000,
-    "generated_feedback_only": true,
-    "current_candidate_fraction": 0.5,
     "historical_candidate_fraction": 0.5,
-    "no_history_current_candidate_fraction": 0.5,
-    "min_training_size": 2000,
     "validation_fraction": 0.1,
     "seed": 27,
     "temperature": 0.85,

@@ -97,6 +97,7 @@ def property_quality_mask(
         dtype=np.float64,
     )
     passed = values <= thresholds
+    passed[:, 1] = values[:, 1] < thresholds[1]
     near = values <= thresholds + margins
     return np.all(near, axis=1) & np.any(passed, axis=1)
 

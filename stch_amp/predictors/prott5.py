@@ -195,18 +195,37 @@ def prepare_embedding_store(directory: Path, sequences: list[str], settings: dic
     return EmbeddingStore(values_path, sequences)
 
 
-def build_mic_head(species_count: int, dense_units: int = 128, dropout: float = .1):
+def build_mic_head(
+    species_count: int, dense_units: int = 128, dropout: float = .1,
+    transformer_blocks: int = 3, num_heads: int = 4,
+    feed_forward_dim: int = 2048, species_embedding_dim: int = 16,
+):
     from tensorflow import keras
     from stch_amp.predictors.property_model import LengthMask
-    from stch_amp.vae.seq_vae import MaskedMeanPooling
+    from stch_amp.vae.seq_vae import TransformerBlock
 
     embeddings = keras.Input((40, 1024), name="prott5_residue_embeddings")
     lengths = keras.Input((), dtype="int32", name="sequence_lengths")
     species = keras.Input((), dtype="int32", name="species_index")
     mask = LengthMask(40, name="mic_length_mask")(lengths)
-    pooled = MaskedMeanPooling(name="mic_pooling")(embeddings, mask=mask)
-    pooled = keras.layers.LayerNormalization(epsilon=1e-6, name="mic_output_norm")(pooled)
-    strain = keras.layers.Embedding(species_count, 16, name="mic_species_embedding")(species)
+    states = embeddings
+    for index in range(transformer_blocks):
+        states = TransformerBlock(
+            1024, num_heads, feed_forward_dim, dropout,
+            name=f"mic_transformer_{index + 1}",
+        )(states, mask=mask)
+    states = keras.layers.LayerNormalization(
+        epsilon=1e-6, name="mic_sequence_features",
+    )(states)
+    strain = keras.layers.Embedding(
+        species_count, species_embedding_dim, name="mic_species_embedding",
+    )(species)
+    query = keras.layers.Dense(1024, name="mic_species_query")(strain)
+    query = keras.layers.Reshape((1, 1024))(query)
+    pooled = keras.layers.Attention(use_scale=True, name="mic_pooling")(
+        [query, states], mask=[None, mask],
+    )
+    pooled = keras.layers.Reshape((1024,))(pooled)
     combined = keras.layers.Concatenate()([pooled, strain])
     combined = keras.layers.Dense(dense_units, activation="gelu", name="mic_dense")(combined)
     combined = keras.layers.Dropout(dropout, name="mic_dropout")(combined)

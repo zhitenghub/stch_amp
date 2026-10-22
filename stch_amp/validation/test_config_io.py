@@ -3,11 +3,74 @@ from __future__ import annotations
 import json
 import sys
 
+import numpy as np
 import pytest
 
 from stch_amp.config_io import (
-    derive_generator_seeds, file_digest, load_config, prepare_predictor_run, resolve_path,
+    SUPPORT_CALIBRATION_PROTOCOL, derive_generator_seeds, file_digest, load_config, prepare_predictor_run, resolve_path,
+    validate_feedback_config,
 )
+
+
+def test_json_conversion_preserves_record_and_cache_policies():
+    from dataclasses import dataclass
+    import numpy as np
+    from stch_amp.gen_iter import _jsonable
+    from stch_amp.generation.candidate_evaluator import _to_jsonable
+    from stch_amp.vae.vae_update import _json_safe
+
+    @dataclass
+    class Record:
+        values: object
+
+    values = {7: (np.array([np.nan, np.inf, 2.]), np.float64(-np.inf))}
+    expected = {"7": [[None, None, 2.], None]}
+    assert _jsonable(Record(values)) == {"values": expected}
+    assert _json_safe(values) == expected
+    assert _json_safe(Record(values)).values is values
+    assert json.dumps(_to_jsonable(Record(values)), sort_keys=True) == (
+        '{"values": {"7": [[NaN, Infinity, 2.0], -Infinity]}}'
+    )
+
+
+def test_feedback_config_accepts_consistent_custom_quotas():
+    generation = {
+        "target_selected": 1200, "historical_feedback_count": 400,
+        "high_performance_feedback_count": 800,
+        "species_resolved_high_performance": True, "feedback_composition_limits": True,
+        "min_feasible_before_selection": 6000, "max_proposals": 24000,
+    }
+    update = {
+        "fixed_feedback_count": 1200,
+        "historical_candidate_fraction": 1 / 3,
+    }
+    validate_feedback_config(generation, update)
+
+
+@pytest.mark.parametrize(("section", "key", "value", "message"), [
+    ("generation", "max_proposals", 1999, "max_proposals"),
+    ("generation", "min_feasible_before_selection", 50001, "max_proposals"),
+    ("generation", "target_selected", True, "target_selected"),
+    ("generation", "historical_feedback_count", 2000, "quotas"),
+    ("generation", "high_performance_feedback_count", 1001, "quotas"),
+    ("generation", "species_resolved_high_performance", False, "species-resolved"),
+    ("generation", "feedback_composition_limits", False, "constrained feedback"),
+    ("generation", "feedback_composition_limits", 1, "boolean"),
+    ("vae_update", "fixed_feedback_count", 1000, "fixed_feedback_count"),
+    ("vae_update", "fixed_feedback_count", None, "fixed_feedback_count"),
+    ("vae_update", "historical_candidate_fraction", 0.25, "historical fraction"),
+    ("vae_update", "historical_candidate_fraction", float("nan"), "historical fraction"),
+])
+def test_feedback_config_rejects_inconsistent_quotas(section, key, value, message):
+    from pathlib import Path
+
+    config = json.loads((Path(__file__).parents[1] / "configs/iterative_generation.json").read_text())
+    # These cases describe the legacy budget/strict-quota contract.
+    config["generation"].pop("fixed_candidate_count", None)
+    config["generation"]["high_performance_feedback_count"] = 1000
+    config[section][key] = value
+    with pytest.raises((ValueError, TypeError), match=message):
+        validate_feedback_config(config["generation"], config["vae_update"])
 
 
 def test_project_root_is_resolved_relative_to_config_file(tmp_path):
@@ -36,6 +99,24 @@ def test_config_without_project_root_keeps_legacy_resolution(tmp_path):
     _, base_dir = load_config(config_path)
 
     assert base_dir == tmp_path.resolve()
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("data/property_predictor/qmap/dbaasp.json", "data/dbaasp.json"),
+    ("data/property_predictor/labels_esampmic/mic.csv", "data/property_predictor/labels/mic.csv"),
+    ("data/property_predictor/splits_esampmic/mic_official_split.csv", "data/property_predictor/labels/mic_official_split.csv"),
+])
+def test_saved_input_paths_follow_data_migration(tmp_path, old, new):
+    destination = tmp_path / new
+    destination.parent.mkdir(parents=True)
+    destination.write_text("original input\n")
+    assert resolve_path(tmp_path, old) == destination
+    assert resolve_path(tmp_path, tmp_path / old) == destination
+    # A still-present historical source takes precedence over relocation.
+    original = tmp_path / old
+    original.parent.mkdir(parents=True, exist_ok=True)
+    original.write_text("historical input\n")
+    assert resolve_path(tmp_path, old) == original
 
 
 @pytest.mark.parametrize("value", ["", "   ", 3])
@@ -73,10 +154,23 @@ def completed_predictor(tmp_path):
     properties.mkdir(parents=True)
     for name in ("mic_split_manifest.csv", "hc50_split_manifest.csv"):
         (properties / name).write_text("Sequence,Split\nACDE,train\n")
-    for name in ("mic.keras", "hc50.keras", "support.npz", "adapter.npz", "pytorch_model.bin"):
+    for name in ("mic.keras", "hc50.keras", "adapter.npz", "pytorch_model.bin"):
         (run / name).write_bytes(name.encode())
+    references = np.ones((1, 5, 8), np.float32) / np.sqrt(8)
+    np.savez_compressed(run / "support.npz", mic_reference_embeddings=references,
+        hc50_reference_embeddings=references, mic_distance_thresholds=np.asarray([.5], np.float32),
+        hc50_distance_thresholds=np.asarray([.7], np.float32))
+    region = {
+        "calibration_protocol": SUPPORT_CALIBRATION_PROTOCOL,
+        "reference_split": "train", "calibration_split": "validation", "k": 5,
+        "reference_count": 5, "calibration_count": 2,
+        "artifact_sha256": file_digest(run / "support.npz"),
+        "manifest_sha256": {kind: file_digest(properties / f"{kind}_split_manifest.csv")
+                            for kind in ("mic", "hc50")},
+    }
     mic = {
         "target_kind": "measured_label",
+        "support_region": {**region, "distance_thresholds": [.5]},
         "prott5": {
             "model_path": str(run), "python_executable": sys.executable,
             "lora": {"path": str(run / "adapter.npz"),
@@ -84,8 +178,9 @@ def completed_predictor(tmp_path):
         },
     }
     (run / "mic_metadata.json").write_text(json.dumps(mic))
-    (run / "hc50_metadata.json").write_text("{}")
+    (run / "hc50_metadata.json").write_text(json.dumps({"support_region": {**region, "distance_thresholds": [.7]}}))
     summary = {
+        "status": "complete",
         "source_experiment": str(source),
         "mic_metadata": str(run / "mic_metadata.json"),
         "hc50_metadata": str(run / "hc50_metadata.json"),
@@ -144,14 +239,26 @@ def test_predictor_setup_binds_fresh_vae_and_copies_independent_manifests(
         prepare_predictor_run(run, output, config, write=True)
 
 
-def test_predictor_setup_rejects_frozen_only_baseline(completed_predictor):
+def test_predictor_setup_uses_requested_microbatch_when_reusing_old_predictors(completed_predictor):
+    run, output, config = completed_predictor
+    settings = json.loads(config.read_text(encoding="utf-8"))
+    settings["predictor"]["prott5_microbatch"] = 16
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    original = file_digest(run / "generation_config.json")
+    result = prepare_predictor_run(run, output, config, write=True)
+    prepared, _ = load_config(result["generation_config"])
+    assert prepared["predictor"]["prott5_microbatch"] == 16
+    assert prepared["predictor"]["prott5_dtype"] == "float32"
+    assert file_digest(run / "generation_config.json") == original
+
+
+def test_predictor_setup_accepts_frozen_original_encoder(completed_predictor):
     run, output, config = completed_predictor
     path = run / "mic_metadata.json"
     metadata = json.loads(path.read_text())
     metadata["prott5"].pop("lora")
     path.write_text(json.dumps(metadata))
-    with pytest.raises(ValueError, match="ProtT5-LoRA"):
-        prepare_predictor_run(run, output, config)
+    assert prepare_predictor_run(run, output, config)["predictors_reused"] is True
     assert not output.exists()
 
 
@@ -159,6 +266,30 @@ def test_predictor_setup_rejects_modified_adapter(completed_predictor):
     run, output, config = completed_predictor
     (run / "adapter.npz").write_bytes(b"changed")
     with pytest.raises(ValueError, match="checksum"):
+        prepare_predictor_run(run, output, config)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("kind", ["mic", "hc50"])
+@pytest.mark.parametrize("change", ["protocol", "manifest", "artifact", "threshold", "k"])
+def test_predictor_reuse_rejects_changed_support(completed_predictor, kind, change):
+    run, output, config = completed_predictor
+    path = run / f"{kind}_metadata.json"
+    metadata = json.loads(path.read_text())
+    if change == "protocol":
+        metadata["support_region"].pop("calibration_protocol")
+    elif change == "manifest":
+        source = json.loads((run / "training_summary.json").read_text())["source_experiment"]
+        from pathlib import Path
+        (Path(source) / f"training/properties/{kind}_split_manifest.csv").write_text("Sequence,Split\nCCCC,train\n")
+    elif change == "artifact":
+        metadata["support_region"]["artifact_sha256"] = "changed"
+    elif change == "threshold":
+        metadata["support_region"]["distance_thresholds"] = [9.]
+    else:
+        metadata["support_region"]["k"] = 2
+    path.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="support"):
         prepare_predictor_run(run, output, config)
     assert not output.exists()
 
@@ -321,7 +452,11 @@ def test_fresh_predictor_setup_needs_no_historical_models_and_keeps_training_see
     assert prop["training"]["output_dir"] == str(output / "training/properties")
     generation = json.loads((snapshots / "iterative_generation.json").read_text())
     assert generation["generation"]["seed"] == 20261016
-    assert all("prott5_baseline" in path for path in generation["predictor"]["mic_model_paths"])
+    requested = json.loads(templates["iterative_generation"].read_text(encoding="utf-8"))
+    assert generation["predictor"]["prott5_microbatch"] == requested["predictor"]["prott5_microbatch"]
+    assert (generation["vae_update"]["gradient_accumulation_steps"]
+            == requested["vae_update"]["gradient_accumulation_steps"])
+    assert all("prott5_mic" in path for path in generation["predictor"]["mic_model_paths"])
     assert not (output / "training/properties").exists()
     assert json.loads((output / "intermediate/reproducibility/predictor_training.json").read_text())["predictor_run"] is None
     assert {p: file_digest(p) for p in templates.values()} == before
@@ -339,3 +474,45 @@ def test_fresh_predictor_setup_requires_property_config_and_missing_resources_fa
     with pytest.raises(FileNotFoundError, match="ProtT5 training inputs"):
         prepare_predictor_run(None, output, config, property_config=prop)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("master_seed", [None, 20261021])
+def test_shell_resume_of_finished_iteration_goes_directly_to_final_sampling(tmp_path, master_seed):
+    import os
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    script = tmp_path / "stch_amp/run.sh"
+    script.parent.mkdir()
+    shutil.copy2(Path(__file__).parents[1] / "run.sh", script)
+    experiment = tmp_path / "outputs/experiment_22"
+    records = experiment / "intermediate/reproducibility"
+    snapshot = records / "input_configs"
+    snapshot.mkdir(parents=True)
+    for name in ("iterative_generation", "measured_activity"):
+        (snapshot / f"{name}.json").write_text("{}")
+    if master_seed is not None:
+        (records / "generator_seeds.json").write_text(json.dumps({
+            "master_seed": master_seed, "stage_seeds": derive_generator_seeds(master_seed),
+        }))
+    generation = experiment / "generation"
+    generation.mkdir()
+    (generation / "run_summary.json").write_text(json.dumps({
+        "stop_reason": "converged", "cycles_completed": 1, "cycles": [{"cycle": 0}],
+    }))
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    conda = binary / "conda"
+    conda.write_text("#!/bin/sh\nexit 0\n")
+    conda.chmod(0o755)
+    environment = dict(os.environ, CONDA_DEFAULT_ENV="iter",
+                       PATH=f"{Path(sys.executable).parent}:{binary}:{os.environ['PATH']}")
+    result = subprocess.run(["bash", str(script), "--resume", "--experiment", "experiment_22", "--dry-run"],
+                            env=environment, text=True, capture_output=True, check=True)
+    assert "Iteration is complete; continuing final sampling." in result.stdout
+    assert "--activity-from" in result.stdout and "stch_amp.train" not in result.stdout
+    assert "--resume-check" not in result.stdout and "--config" not in result.stdout
+    expected_seed = derive_generator_seeds(master_seed)["final_sampling"] if master_seed is not None else 194297
+    assert f"--final-seed {expected_seed}" in result.stdout
+    assert not (experiment / "analysis").exists()

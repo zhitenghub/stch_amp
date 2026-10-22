@@ -34,3 +34,15 @@ The requirements files pin package versions and CUDA dependencies. Create both e
 Prepare the required training data under `data/` and pretrained models under `external/`. Check the resource and interpreter paths in the project configuration. If Conda is installed outside `/data/zzt/app/miniconda3`, set `CONDA_EXE` to its `bin/conda` executable.
 
 Activate `iter` and follow [README.md](README.md) to run the pipeline.
+
+New MIC training freezes the original ProtT5 encoder and caches its residue
+features. Only the three species-conditioned Transformer heads are trained.
+ProtT5 feature extraction and gradient recomputation use the existing
+`mic_hc50` worker; external MIC evaluation remains a separate analysis step.
+
+The pipeline prepares MIC labels from esAMPMIC and HC50 labels from HemoPI2.
+It downloads and verifies the pinned `data/dbaasp.json` snapshot as a composition
+reference for generation; QMAP benchmark splits are not used.
+
+Prepared labels and the MIC split are stored in `data/property_predictor/labels/`.
+`data/property_data.json` records MIC/HC50 preparation and the DBAASP reference.

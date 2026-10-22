@@ -26,7 +26,7 @@ class GuidanceWorker:
     decoder: object
     predictor: object
     # One entry per worker; decoder variables are synchronized between cycles.
-    kernels: dict[tuple[TchebycheffConfig, int], LatentGuidanceKernel] = field(
+    kernels: dict[tuple[TchebycheffConfig, int, bool], LatentGuidanceKernel] = field(
         default_factory=dict, repr=False, compare=False,
     )
 
@@ -117,11 +117,13 @@ def _run_shard(
     row_seeds: np.ndarray | None = None,
 ) -> LatentGuidanceResult:
     with tf.device(worker.device):
-        key = (config, latents.shape[1])
+        mask_empty_rows = bool(np.any(lengths[shard.start:shard.stop] == 0))
+        key = (config, latents.shape[1], mask_empty_rows)
         if key not in worker.kernels:
             worker.kernels.clear()
             worker.kernels[key] = LatentGuidanceKernel(
                 worker.decoder, worker.predictor, config, latents.shape[1],
+                mask_empty_rows=mask_empty_rows,
             )
         optional = {}
         if checkpoint_steps:
@@ -168,16 +170,18 @@ def _history_rows(
 def _weighted_objective_mean(
     results: Sequence[tuple[GuidanceShard, LatentGuidanceResult]],
     attribute: str,
+    lengths: np.ndarray,
 ) -> tuple[float, float]:
     weighted = np.zeros(2, dtype=np.float64)
     count = 0
     for shard, result in results:
-        weighted += shard.size * np.asarray(
+        valid_count = int(np.count_nonzero(lengths[shard.start:shard.stop] > 0))
+        weighted += valid_count * np.asarray(
             getattr(result, attribute),
             dtype=np.float64,
         )
-        count += shard.size
-    return tuple(float(value) for value in weighted / count)
+        count += valid_count
+    return tuple(float(value) for value in weighted / count) if count else (0., 0.)
 
 
 def _merge_results(
@@ -187,12 +191,14 @@ def _merge_results(
     ],
     *,
     guidance_batch_size: int,
+    lengths: np.ndarray,
 ) -> ShardedGuidanceResult:
     ordered = tuple(sorted(completed, key=lambda item: item[0].start))
     weighted_results = tuple((shard, result) for shard, _, result in ordered)
     initial_mean = _weighted_objective_mean(
         weighted_results,
         "initial_mean_objectives",
+        lengths,
     )
     summaries = tuple(
         GuidanceShardSummary(
@@ -272,6 +278,7 @@ def _merge_results(
     final_mean = _weighted_objective_mean(
         weighted_results,
         "final_mean_objectives",
+        lengths,
     )
     total_count = len(original_latents)
     mean_displacement = sum(
@@ -473,6 +480,7 @@ def optimize_latents_sharded(
         values,
         completed,
         guidance_batch_size=guidance_batch_size,
+        lengths=sequence_lengths,
     )
 
 
