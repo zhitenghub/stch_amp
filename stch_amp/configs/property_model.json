@@ -1,9 +1,9 @@
 {
   "project_root": "../..",
   "data": {
-    "mic_csv": "data/property_predictor/labels_esampmic/mic.csv",
+    "mic_csv": "data/property_predictor/labels/mic.csv",
     "hc50_csv": "data/property_predictor/labels/hc50.csv",
-    "split_manifest": "data/property_predictor/splits_esampmic/mic_official_split.csv",
+    "split_manifest": "data/property_predictor/labels/mic_official_split.csv",
     "species": [
       "Escherichia coli",
       "Staphylococcus aureus",
@@ -11,13 +11,6 @@
     ]
   },
   "split": {
-    "mic": {
-      "train_fraction": 0.9,
-      "validation_fraction": 0.1,
-      "seed": 29,
-      "similarity_kmer_size": 3,
-      "similarity_jaccard_threshold": 0.5
-    },
     "hc50": {
       "train_fraction": 0.85,
       "validation_fraction": 0.15,
@@ -28,16 +21,13 @@
   },
   "model": {
     "max_length": 40,
-    "mic_initial_model_paths": {},
-    "mic_pretraining": null,
     "mic": {
-      "model_dim": 64,
-      "num_heads": 4,
-      "feed_forward_dim": 128,
-      "transformer_blocks": 2,
-      "species_embedding_dim": 16,
       "dense_units": 128,
-      "dropout": 0.1
+      "dropout": 0.1,
+      "transformer_blocks": 3,
+      "num_heads": 4,
+      "feed_forward_dim": 2048,
+      "species_embedding_dim": 16
     },
     "hc50": {
       "model_dim": 64,

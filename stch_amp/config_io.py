@@ -1,15 +1,89 @@
 from __future__ import annotations
 
 from hashlib import sha256
+from dataclasses import asdict, is_dataclass
 import json
+import math
 import os
 import shutil
+from numbers import Integral
 from pathlib import Path
 from typing import Any, Mapping
+
+import numpy as np
 
 
 OUTPUT_ROOT_VARIABLE = "${AMP_OUTPUT_ROOT}"
 RESERVED_FINAL_SAMPLING_SEEDS = (3201, 3202, 3203)
+SUPPORT_CALIBRATION_PROTOCOL = "train_reference_validation_v1"
+
+
+def validate_support_calibration(
+    support_path: Path,
+    metadata: Mapping[str, Mapping[str, Any]],
+    manifest_paths: Mapping[str, Path],
+    *,
+    support_k: int,
+) -> None:
+    """Validate new-run support provenance without restricting historical loading."""
+    if isinstance(support_k, bool) or not isinstance(support_k, Integral) or support_k < 1:
+        raise ValueError("support_k must be a positive integer.")
+    artifact_sha256 = file_digest(support_path)
+    manifests = {name: file_digest(path) for name, path in manifest_paths.items()}
+    with np.load(support_path, allow_pickle=False) as artifact:
+        for kind in ("mic", "hc50"):
+            region = metadata[kind].get("support_region", {})
+            if (region.get("calibration_protocol") != SUPPORT_CALIBRATION_PROTOCOL
+                    or region.get("reference_split") != "train"
+                    or region.get("calibration_split") != "validation"):
+                raise ValueError(f"{kind} support requires {SUPPORT_CALIBRATION_PROTOCOL}; rebuild support in a new predictor output directory.")
+            if (region.get("artifact_sha256") != artifact_sha256
+                    or region.get("manifest_sha256") != manifests):
+                raise ValueError(f"{kind} support resource or split manifest differs from its recorded checksum.")
+            if region.get("k") != support_k:
+                raise ValueError(f"{kind} support_k differs from its calibration setting.")
+            required = {f"{kind}_reference_embeddings", f"{kind}_distance_thresholds"}
+            if not required.issubset(artifact.files):
+                raise ValueError(f"Missing {kind} support arrays.")
+            references = artifact[f"{kind}_reference_embeddings"]
+            thresholds = artifact[f"{kind}_distance_thresholds"]
+            recorded = np.asarray(region.get("distance_thresholds", []), dtype=np.float32)
+            members = metadata[kind].get("training", {}).get("members", [])
+            if (references.ndim != 3 or references.shape[0] < 1
+                    or (members and references.shape[0] != len(members))
+                    or references.shape[1] != region.get("reference_count")
+                    or references.shape[1] < support_k or references.shape[2] < 1
+                    or thresholds.shape != (references.shape[0],)
+                    or recorded.shape != thresholds.shape
+                    or not np.isfinite(references).all()
+                    or not np.isfinite(thresholds).all() or np.any(thresholds <= 0)
+                    or not np.array_equal(recorded, thresholds)
+                    or region.get("calibration_count", 0) < 2):
+                raise ValueError(f"Invalid {kind} support references, thresholds or calibration counts.")
+
+
+def to_jsonable(
+    value: Any, *, null_nonfinite: bool = True, convert_dataclasses: bool = True,
+) -> Any:
+    """Convert records while preserving the cache's NumPy/NaN representation."""
+    if isinstance(value, (np.ndarray, np.generic)):
+        value = value.tolist() if isinstance(value, np.ndarray) else value.item()
+        if not null_nonfinite:
+            return value
+    if isinstance(value, float) and null_nonfinite and not math.isfinite(value):
+        return None
+    if convert_dataclasses and is_dataclass(value):
+        value = asdict(value)
+    if isinstance(value, Mapping):
+        return {
+            str(key): to_jsonable(item, null_nonfinite=null_nonfinite,
+                                  convert_dataclasses=convert_dataclasses)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [to_jsonable(item, null_nonfinite=null_nonfinite,
+                           convert_dataclasses=convert_dataclasses) for item in value]
+    return value
 
 
 def derive_generator_seeds(master_seed: int) -> dict[str, int]:
@@ -46,6 +120,53 @@ def load_config(path: str | Path) -> tuple[dict[str, Any], Path]:
     return config, base_dir
 
 
+def validate_feedback_config(
+    generation: Mapping[str, Any], update: Mapping[str, Any],
+) -> None:
+    """Check proposal budgets and feedback quotas before training or generation."""
+    if update.get("generated_feedback_only", True) is not True or update.get("empirical_replay_fraction", 0.0) != 0.0:
+        raise ValueError("Only generated-feedback VAE updates are supported.")
+    target = generation.get("target_selected", 1000)
+    budget = generation.get("max_proposals", 20_000)
+    minimum = generation.get("min_feasible_before_selection", 1)
+    history = generation.get("historical_feedback_count", 0)
+    high_performance = generation.get("high_performance_feedback_count", 0)
+    fixed_count = generation.get("fixed_candidate_count")
+    if fixed_count is not None:
+        if isinstance(fixed_count, bool) or not isinstance(fixed_count, Integral) or fixed_count < target:
+            raise ValueError("fixed_candidate_count must be an integer covering target_selected.")
+        if high_performance:
+            raise ValueError("Fixed-candidate feedback requires high_performance_feedback_count=0.")
+    for name, value, lower in (
+        ("target_selected", target, 1), ("max_proposals", budget, 1),
+        ("min_feasible_before_selection", minimum, 1),
+        ("historical_feedback_count", history, 0),
+        ("high_performance_feedback_count", high_performance, 0),
+    ):
+        if isinstance(value, bool) or not isinstance(value, Integral) or value < lower:
+            raise ValueError(f"{name} must be an integer >= {lower}.")
+    if fixed_count is None and budget < max(target, minimum):
+        raise ValueError("max_proposals must cover target_selected and min_feasible_before_selection.")
+    if history >= target or high_performance > target - history:
+        raise ValueError("Current and historical feedback quotas must fit target_selected.")
+    for name in ("species_resolved_high_performance", "feedback_composition_limits"):
+        value = generation.get(name, True)
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be boolean.")
+        if not value:
+            raise ValueError("Formal species-resolved selection requires constrained feedback.")
+    if fixed_count is None and high_performance < 1:
+        raise ValueError("Formal feedback requires a positive high-performance target.")
+    fixed = update.get("fixed_feedback_count", 2000)
+    if (
+        isinstance(fixed, bool) or not isinstance(fixed, Integral) or fixed != target
+    ):
+        raise ValueError("fixed_feedback_count must match generation.target_selected.")
+    fraction = float(update.get("historical_candidate_fraction", 0.5))
+    if not math.isfinite(fraction) or not 0 <= fraction < 1 or round(target * fraction) != history:
+        raise ValueError("VAE historical fraction must match the historical feedback quota.")
+
+
 def resolve_path(base_dir: Path, value: str | Path) -> Path:
     raw_path = os.fspath(value)
     if raw_path == OUTPUT_ROOT_VARIABLE or raw_path.startswith(
@@ -55,13 +176,25 @@ def resolve_path(base_dir: Path, value: str | Path) -> Path:
         if not output_root:
             raise ValueError(
                 "AMP_OUTPUT_ROOT must be set when a configured path starts with "
-                f"{OUTPUT_ROOT_VARIABLE}. Use run.sh or run_stage.sh."
+                f"{OUTPUT_ROOT_VARIABLE}. Use run.sh."
             )
         raw_path = raw_path.replace(OUTPUT_ROOT_VARIABLE, output_root, 1)
     path = Path(raw_path)
-    if path.is_absolute():
-        return path
-    return (base_dir / path).resolve()
+    resolved = path if path.is_absolute() else (base_dir / path).resolve()
+    # Saved experiment configs can still name inputs from before consolidation.
+    if not resolved.exists():
+        try:
+            relative = resolved.relative_to(base_dir.resolve()).as_posix()
+        except ValueError:
+            return resolved
+        relocated = {
+            "data/property_predictor/qmap/dbaasp.json": "data/dbaasp.json",
+            "data/property_predictor/labels_esampmic/mic.csv": "data/property_predictor/labels/mic.csv",
+            "data/property_predictor/splits_esampmic/mic_official_split.csv": "data/property_predictor/labels/mic_official_split.csv",
+        }.get(relative)
+        if relocated is not None:
+            return (base_dir / relocated).resolve()
+    return resolved
 
 
 def file_digest(path: Path) -> str:
@@ -112,7 +245,7 @@ def prepare_predictor_run(
     activity_config: str | Path | None = None,
     property_config: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Prepare fresh predictor training, or bind a completed ProtT5-LoRA run.
+    """Prepare fresh predictor training, or bind a completed frozen ProtT5 run.
 
     The default is a read-only preflight. Initial VAE weights are never copied
     from the predictor's source experiment. Generated config paths always point
@@ -140,7 +273,7 @@ def prepare_predictor_run(
         return original
 
     if config.get("rank_correction", {}).get("enabled", False):
-        raise ValueError("Rank correction is retired; use internal ProtT5-LoRA predictions.")
+        raise ValueError("Rank correction is retired; use internal frozen-ProtT5 predictions.")
     config.pop("rank_correction", None)
     property_dir = output / "training/properties"
     if run is None:
@@ -159,7 +292,7 @@ def prepare_predictor_run(
             member_seeds = properties["training"][f"{kind}_ensemble_seeds"]
             if not member_seeds or len(set(member_seeds)) != len(member_seeds):
                 raise ValueError(f"{kind}_ensemble_seeds must contain unique integer seeds.")
-            directory = property_dir / "prott5_baseline" if kind == "mic" else property_dir
+            directory = property_dir / "prott5_mic" if kind == "mic" else property_dir
             models[kind] = [str(directory / f"{kind}_model_seed_{seed}.keras") for seed in member_seeds]
         conda = Path(os.environ.get("CONDA_EXE", "<redacted-local-path>")).resolve()
         required = [property_base / "external/esampmic/prot_t5_xl_half_uniref50_enc/pytorch_model.bin",
@@ -175,9 +308,10 @@ def prepare_predictor_run(
         metadata = read_json(mic_metadata)
         prott5 = metadata.get("prott5", {})
         adapter = prott5.get("lora")
-        if metadata.get("target_kind") != "measured_label" or not adapter:
-            raise ValueError("A completed measured-label ProtT5-LoRA predictor is required.")
-        adapter["path"] = str(artifact(adapter["path"]))
+        if metadata.get("target_kind") != "measured_label" or not prott5:
+            raise ValueError("A completed measured-label ProtT5 predictor is required.")
+        if adapter:
+            adapter["path"] = str(artifact(adapter["path"]))
         prott5["model_path"] = str(artifact(prott5["model_path"]))
         copies = {
             property_dir / "mic_metadata.json": mic_metadata,
@@ -188,15 +322,22 @@ def prepare_predictor_run(
         }
         models = {kind: [str(artifact(p)) for p in summary[f"{kind}_models"]]
                   for kind in ("mic", "hc50")}
-        required = [*copies.values(), Path(adapter["path"]),
+        required = [*copies.values(),
                     Path(prott5["model_path"]) / "pytorch_model.bin",
                     Path(prott5["python_executable"]),
                     *(Path(p) for paths in models.values() for p in paths)]
+        if adapter:
+            required.append(Path(adapter["path"]))
         missing = [str(p) for p in required if not p.is_file()]
         if missing:
             raise FileNotFoundError("Missing predictor inputs: " + ", ".join(missing))
-        if file_digest(Path(adapter["path"])) != adapter["sha256"]:
+        if adapter and file_digest(Path(adapter["path"])) != adapter["sha256"]:
             raise ValueError("LoRA adapter differs from its recorded checksum.")
+        if summary.get("status") != "complete":
+            raise ValueError("Predictor training must be complete before reuse.")
+        checkpoint_digest = prott5.get("checkpoint_sha256")
+        if checkpoint_digest is not None and file_digest(Path(prott5["model_path"]) / "pytorch_model.bin") != checkpoint_digest:
+            raise ValueError("ProtT5 checkpoint differs from its recorded checksum.")
         for kind in ("mic", "hc50"):
             model_metadata = metadata if kind == "mic" else read_json(copies[property_dir / "hc50_metadata.json"])
             members = model_metadata.get("training", {}).get("members", [])
@@ -207,6 +348,12 @@ def prepare_predictor_run(
                     expected = member.get("model_sha256")
                     if expected is not None and file_digest(Path(path)) != expected:
                         raise ValueError(f"{kind} predictor differs from its recorded checksum: {path}")
+        support_metadata = {"mic": metadata, "hc50": read_json(copies[property_dir / "hc50_metadata.json"])}
+        validate_support_calibration(
+            copies[property_dir / "property_support.npz"], support_metadata,
+            {kind: copies[property_dir / f"{kind}_split_manifest.csv"] for kind in ("mic", "hc50")},
+            support_k=config["predictor"].get("robust_objectives", {}).get("support_k", 5),
+        )
     config["project_root"] = str(base)
     for name in ("encoder", "decoder"):
         config["vae"][f"{name}_path"] = str(output / "training/vae" / f"{name}.keras")
@@ -221,9 +368,9 @@ def prepare_predictor_run(
         support_path=str(property_dir / "property_support.npz"),
     )
     for key, default in (("prott5_dtype", "float32"),
-                         ("prott5_microbatch", 32),
+                         ("prott5_microbatch", 16),
                          ("prott5_matmul_precision", "highest")):
-        predictor[key] = runtime["predictor"].get(key, default)
+        predictor[key] = predictor.get(key, runtime["predictor"].get(key, default))
     predictor["objective_calibration"].update(
         mic_manifest_path=str(property_dir / "mic_split_manifest.csv"),
         hc50_manifest_path=str(property_dir / "hc50_split_manifest.csv"),

@@ -123,10 +123,10 @@ def _generation_source(context: Mapping[str, Any]) -> tuple[dict[str, Any], dict
     raise ValueError("Measured activity requires an explicit source experiment.")
 
 
-def _prepare_pipeline_references(context: Mapping[str, Any]) -> None:
+def _prepare_pipeline_references(context: Mapping[str, Any], *, local_centers_only: bool = False) -> None:
     """Isolate measured training families and local centers from both held-out targets."""
     from stch_amp.gen_iter import _known_kwargs
-    from stch_amp.generation.pipeline import _select_final_harvest_centres
+    from stch_amp.generation.pipeline import _cycle_feedback_path, _select_final_harvest_centres
     from stch_amp.generation.candidate_quality import CandidateQualityConfig
     from stch_amp.sequence.similarity_groups import kmer_jaccard_groups
     from stch_amp.sequence.fasta_utils import is_standard_sequence
@@ -151,7 +151,10 @@ def _prepare_pipeline_references(context: Mapping[str, Any]) -> None:
     mic["MIC_uM"] = pd.to_numeric(mic.MIC_uM, errors="raise")
     if not np.isfinite(mic.MIC_uM).all() or (mic.MIC_uM <= 0).any():
         raise ValueError("Measured MIC labels must be positive and finite.")
-    feedback_path = Path(best.get("feedback_candidates_csv", source_dir / "intermediate/cycles" / f"cycle_{int(best['cycle']):03d}/update_candidates.csv"))
+    feedback_path = Path(best.get(
+        "feedback_candidates_csv",
+        _cycle_feedback_path(source_dir / "intermediate/cycles" / f"cycle_{int(best['cycle']):03d}"),
+    ))
     centers = _select_final_harvest_centres(feedback_path, cycle=int(best["cycle"]), count=256,
         quality_config=CandidateQualityConfig(**_known_kwargs(CandidateQualityConfig, source["candidate_selection"])),
         similarity_threshold=float(source["generation"]["diversity_identity_threshold"]))
@@ -172,9 +175,10 @@ def _prepare_pipeline_references(context: Mapping[str, Any]) -> None:
                 for s, frame in active.groupby("Sequence", sort=True)}
     active_table = pd.DataFrame([{"Sequence": s, "SimilarityGroup": int(groups[s]), "eligible_species": names}
                                 for s, names in eligible.items() if names])
-    if active_table.empty:
+    if active_table.empty and not local_centers_only:
         raise ValueError("No measured high-activity families remain after held-out isolation.")
-    active_table.to_csv(reference / "activity_centers.csv", index=False)
+    if not local_centers_only:
+        active_table.to_csv(reference / "activity_centers.csv", index=False)
     centers = centers.loc[centers.sequence.str.len().between(3, 40)
                           & ~centers.sequence.map(lambda s: int(groups[s]) in held_groups)].copy()
     if centers.empty:
@@ -229,25 +233,25 @@ def _measured_generator_prepare(context: Mapping[str, Any]) -> dict[str, Any]:
     if not math.isfinite(activity_fraction) or not 0 < activity_fraction <= 1:
         raise ValueError("Measured activity fraction must be finite and in (0, 1].")
     active_count = round(4000 * activity_fraction)
-    plans = {
-        "ordinary": sample_empirical_activity_sequences(ordinary_pools, count=4000, excluded_sequences=(), seed=resampling_seed),
-        "activity": sample_empirical_activity_sequences(active_pools, count=active_count, excluded_sequences=(), seed=resampling_seed)
-                  + sample_empirical_activity_sequences(ordinary_pools, count=4000-active_count, excluded_sequences=(), seed=seeds.get("ordinary_resampling", 7848)),
-    }
+    sequences = sample_empirical_activity_sequences(
+        active_pools, count=active_count, excluded_sequences=(), seed=resampling_seed,
+    ) + sample_empirical_activity_sequences(
+        ordinary_pools, count=4000-active_count, excluded_sequences=(),
+        seed=seeds.get("ordinary_resampling", 7848),
+    )
     template = _read_json(source_dir / "intermediate/reproducibility/input_configs/pretrain_vae.json")
     configurations, candidates, plan_hashes = {}, {}, {}
-    for arm in context.get("training_arms", ("activity",)):
-        sequences = plans[arm]
-        plan = root / f"{arm}_resampling.csv"; pd.DataFrame({"sequence": sequences}).to_csv(plan, index=False)
-        plan_hashes[str(plan)] = _file_digest(plan)
-        cfg = json.loads(json.dumps(template)); cfg["project_root"] = str(ROOT)
-        cfg["data"].update(pretrain_csv=str(data_path), fixed_split_path=str(data_path), training_resampling_path=str(plan), minimum_length=3, maximum_length=40, max_sequences=None)
-        cfg["model"].update(beta=float(source["vae_update"]["beta"]), residue_weight=.5)
-        cfg["training"].update(seed=seeds.get("activity_training", 7733), epochs=6, minimum_epochs=6, snapshot_epochs=[1, 3, 6], batch_size=512,
-            learning_rate=float(source["vae_update"]["learning_rate"]), checkpoint_metric="val_residue_loss", overwrite=False,
-            initial_encoder_path=frozen["encoder"], initial_decoder_path=frozen["decoder"], output_dir=str(root / "models" / arm))
-        path = root / "configs" / f"{arm}.json"; _write_json(path, cfg); configurations[arm] = str(path)
-        for epoch in (1, 3, 6): candidates[f"{arm}_ep{epoch}"] = str(root / "models" / arm / "checkpoints" / f"epoch_{epoch:03d}")
+    arm = "activity"
+    plan = root / f"{arm}_resampling.csv"; pd.DataFrame({"sequence": sequences}).to_csv(plan, index=False)
+    plan_hashes[str(plan)] = _file_digest(plan)
+    cfg = json.loads(json.dumps(template)); cfg["project_root"] = str(ROOT)
+    cfg["data"].update(pretrain_csv=str(data_path), fixed_split_path=str(data_path), training_resampling_path=str(plan), minimum_length=3, maximum_length=40, max_sequences=None)
+    cfg["model"].update(beta=float(source["vae_update"]["beta"]), residue_weight=.5)
+    cfg["training"].update(seed=seeds.get("activity_training", 7733), epochs=6, minimum_epochs=6, snapshot_epochs=[1, 3, 6], batch_size=512,
+        learning_rate=float(source["vae_update"]["learning_rate"]), checkpoint_metric="val_residue_loss", overwrite=False,
+        initial_encoder_path=frozen["encoder"], initial_decoder_path=frozen["decoder"], output_dir=str(root / "models" / arm))
+    path = root / "configs" / f"{arm}.json"; _write_json(path, cfg); configurations[arm] = str(path)
+    for epoch in (1, 3, 6): candidates[f"{arm}_ep{epoch}"] = str(root / "models" / arm / "checkpoints" / f"epoch_{epoch:03d}")
     result = {"status": "complete", "data": str(data_path), "data_sha256": _file_digest(data_path),
         "configs": configurations, "config_hashes": {arm: _file_digest(Path(path)) for arm, path in configurations.items()},
         "resampling_hashes": plan_hashes, "evaluation_candidates": candidates,
@@ -275,7 +279,7 @@ def run_measured_activity(
     root = source_dir / "training/measured_activity"
     reference = root / "reference"
     context = {"config": config, "base": base, "root": root,
-               "source_dir": source_dir, "reference_dir": reference, "training_arms": ("activity",),
+               "source_dir": source_dir, "reference_dir": reference,
                "activity_fraction": config.get("experiment", {}).get("activity_fraction", 1.),
                "activity_config_path": activity_config}
     if seed in _ACTIVITY_PILOT_SEEDS:
@@ -291,9 +295,14 @@ def run_measured_activity(
             raise ValueError("Iteration best-checkpoint weights changed.")
     if stage == "check":
         return {"status": "ready", "stage": stage, "source_experiment": str(source_dir)}
+    from .generation.pipeline import _cycle_feedback_path
+
     root.mkdir(parents=True, exist_ok=True)
     snapshot = source_dir / "intermediate/reproducibility/input_configs"
-    feedback = Path(best.get("feedback_candidates_csv", source_dir / "intermediate/cycles" / f"cycle_{int(best['cycle']):03d}/update_candidates.csv"))
+    feedback = Path(best.get(
+        "feedback_candidates_csv",
+        _cycle_feedback_path(source_dir / "intermediate/cycles" / f"cycle_{int(best['cycle']):03d}"),
+    ))
     inputs = [Path(__file__), activity_config, ROOT / "stch_amp/train.py", ROOT / "stch_amp/vae/seq_vae.py",
               ROOT / "stch_amp/vae/decoder_utils.py", snapshot / "pretrain_vae.json", snapshot / "iterative_generation.json",
               source_dir / "generation/best_checkpoint.json", Path(best["encoder"]), Path(best["decoder"]), feedback,
@@ -394,7 +403,7 @@ def train_from_config(config_path: str | Path) -> dict[str, object]:
         ) from exc
 
     from .vae.decoder_utils import DECODER_LENGTH_MODE
-    from .vae.seq_vae import build_sequence_vae, inherit_decoder_weights, load_encoder, load_decoder
+    from .vae.seq_vae import build_sequence_vae, load_encoder, load_decoder
 
     configure_visible_gpus(tf)
     strategy = training_strategy(tf)
@@ -472,29 +481,14 @@ def train_from_config(config_path: str | Path) -> dict[str, object]:
         raise ValueError("VAE output already contains training artifacts; use a new output directory.")
     train_tokens = encode_sequences(train_sequences, max_length=max_length)
     val_tokens = encode_sequences(validation_sequences, max_length=max_length)
-    condition_dim = int(model_config.get("condition_dim", 0))
-    condition_hash = None
-    if condition_dim:
-        import numpy as np
-        path = resolve_path(base_dir, data_config["condition_csv"])
-        condition_hash = sha256(path.read_bytes()).hexdigest()
-        columns = ("low_sa", "low_ec", "low_pa", "observed_sa", "observed_ec", "observed_pa")
-        with path.open(newline="", encoding="utf-8") as handle:
-            records = list(csv.DictReader(handle))
-        conditions = {row[sequence_column]: [float(row[c]) for c in columns] for row in records}
-        if len(conditions) != len(records) or set(conditions) != set(sequences):
-            raise ValueError("Condition table must contain each input sequence exactly once.")
-        values = np.asarray(list(conditions.values()))
-        if condition_dim != 6 or not np.isin(values, (0., 1.)).all() or (values[:, :3] > values[:, 3:]).any():
-            raise ValueError("Conditions must be binary flags/masks; missing labels cannot be low-MIC labels.")
-        train_tokens = {"tokens": train_tokens, "conditions": np.asarray([conditions[s] for s in train_sequences], dtype=np.float32)}
-        val_tokens = {"tokens": val_tokens, "conditions": np.asarray([conditions[s] for s in validation_sequences], dtype=np.float32)}
+    if model_config.get("condition_dim", 0) or data_config.get("condition_csv"):
+        raise ValueError("STCH-AMP training requires an unconditional VAE.")
     batch_size = int(train_config["batch_size"])
     replicas = strategy.num_replicas_in_sync
     if batch_size % replicas:
         raise ValueError("training.batch_size must be divisible by the GPU replica count.")
-    train_count = len(train_tokens["tokens"]) if condition_dim else len(train_tokens)
-    val_count = len(val_tokens["tokens"]) if condition_dim else len(val_tokens)
+    train_count = len(train_tokens)
+    val_count = len(val_tokens)
     if min(train_count, val_count) < replicas:
         raise ValueError("Training and validation must each contain at least one sequence per GPU.")
     # Keras 3.15 symbolically builds from the first distributed validation batch.
@@ -514,12 +508,9 @@ def train_from_config(config_path: str | Path) -> dict[str, object]:
             beta=float(model_config["beta"]),
             dropout=float(model_config.get("dropout", 0.1)),
             residue_weight=float(model_config.get("residue_weight", .5)),
-            condition_dim=condition_dim,
         )
         vae.compile(optimizer=keras.optimizers.Adam(float(train_config["learning_rate"])))
         build_inputs = tf.zeros((1, max_length), dtype=tf.int32)
-        if condition_dim:
-            build_inputs = {"tokens": build_inputs, "conditions": tf.zeros((1, condition_dim))}
         vae(build_inputs)
         vae.optimizer.build(vae.trainable_weights)
         initial_paths = [train_config.get(f"initial_{kind}_path") for kind in ("encoder", "decoder")]
@@ -531,10 +522,7 @@ def train_from_config(config_path: str | Path) -> dict[str, object]:
                 resolved = resolve_path(base_dir, path)
                 initial_hashes[kind] = sha256(resolved.read_bytes()).hexdigest()
                 loaded = loader(str(resolved))
-                if kind == "decoder" and condition_dim:
-                    inherit_decoder_weights(model, loaded)
-                else:
-                    model.set_weights(loaded.get_weights())
+                model.set_weights(loaded.get_weights())
 
     checkpoint_metric = str(train_config.get("checkpoint_metric", "val_loss"))
     early_stopping_patience = int(train_config["early_stopping_patience"])
@@ -641,9 +629,6 @@ def train_from_config(config_path: str | Path) -> dict[str, object]:
         "input_unique_training_sequences": unique_training_count,
         "effective_unique_training_sequences": len(set(train_sequences)),
         "training_resampling_sha256": resampling_hash,
-        "condition_dim": condition_dim,
-        "condition_sha256": condition_hash,
-        "condition_schema": ["low_sa", "low_ec", "low_pa", "observed_sa", "observed_ec", "observed_pa"] if condition_dim else [],
         "snapshot_epochs": list(snapshot_epochs),
         "validation_sequences": len(validation_sequences),
         "validation_split": "fixed sequence manifest" if fixed_split else "stable exact-sequence hash; duplicates remain together",

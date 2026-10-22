@@ -36,21 +36,22 @@ from stch_amp.generation.progress import IterationStopConfig
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 
 
-def test_formal_feedback_continues_until_quota_or_proposal_cap():
+def test_formal_generation_collects_exact_fixed_cohort_without_proposal_cap():
     path = PROJECT_DIR / "configs/iterative_generation.json"
     config = json.loads(path.read_text(encoding="utf-8"))
     generation = CandidateGenerationConfig(**config["generation"])
     assert generation.target_selected == 2000
     assert generation.historical_feedback_count == 1000
     assert generation.max_proposals == 50000
-    assert config["vae_update"]["generated_feedback_only"] is True
     assert config["vae_update"]["fixed_feedback_count"] == 2000
-    assert generation.high_performance_feedback_count == 1000
+    assert generation.high_performance_feedback_count == 0
+    assert generation.fixed_candidate_count == 10000
     assert generation.min_feasible_before_selection == 10000
     assert _should_generate_more(12288, 0, generation)
     assert _should_generate_more(12288, 1000, generation)
-    assert not _should_generate_more(12288, 2000, generation)
-    assert not _should_generate_more(generation.max_proposals, 0, generation)
+    assert _should_generate_more(12288, 2000, generation)
+    assert _should_generate_more(generation.max_proposals * 2, 9999, generation)
+    assert not _should_generate_more(generation.max_proposals * 2, 10000, generation)
     harvest = FinalHarvestConfig(**config["final_harvest"])
     assert not _final_harvest_should_run(
         harvest, stop_reason="constrained_feedback_shortfall_at_proposal_cap"
@@ -80,23 +81,6 @@ def test_updated_monitor_rejects_no_feasible_samples():
     assert metrics["monitor_rejection"] == "no_finite_feasible_monitor_samples"
 
 
-def test_whole_batch_monitor_keeps_infeasible_rows_in_the_denominator():
-    objectives = np.asarray([[0.4, 0.5], [0.4, 0.5], [0.4, 0.5]])
-    metrics = _monitor_tchebycheff_metrics(
-        objectives, [True, False, False], TchebycheffConfig(),
-        monitor_mode="whole_batch",
-    )
-    assert metrics["monitor_sample_count"] == 3
-    assert metrics["monitor_scored_sample_count"] == 1
-    assert metrics["monitor_tchebycheff_loss"] > 2.0 / 3.0
-    all_invalid = _monitor_tchebycheff_metrics(
-        objectives, [False, False, False], TchebycheffConfig(),
-        monitor_mode="whole_batch",
-    )
-    assert all_invalid["monitor_tchebycheff_loss"] == 1.0
-    assert all_invalid["monitor_mean_mic_objective"] is None
-
-
 def test_repository_generation_config_matches_candidate_schema():
     config_path = PROJECT_DIR / "configs" / "iterative_generation.json"
     with config_path.open("r", encoding="utf-8") as handle:
@@ -107,17 +91,16 @@ def test_repository_generation_config_matches_candidate_schema():
 
     assert generation_config.composition_cluster_count == 8
     assert generation_config.composition_reference_path == (
-        "data/property_predictor/qmap/dbaasp.json"
+        "data/dbaasp.json"
     )
     assert config["vae"]["local_fraction"] == pytest.approx(0.5)
     assert update_config.feedback_cluster_cap_fraction == pytest.approx(0.3)
     assert config["final_harvest"] == {
         "sampling_mode": "mixed",
-        "enabled": True,
+        "enabled": False,
         "target_candidates": 10000,
         "max_proposals": 30000,
         "only_on_converged": True,
-        "automatic_global_selection": False,
     }
 
 
@@ -154,6 +137,443 @@ def _harvest_feedback_row(sequence, mic=(0.6, 0.6, 0.6), hc50=2.4, **extra):
         **{f"robust_log10_MIC_{name}": value for name, value in zip(species, mic)},
         **extra,
     }
+
+
+def test_cycle_exports_rank_full_pool_and_preserve_feedback_sources(tmp_path):
+    alphabet = "ACDEFGHIKLMNPQRSTVWY"
+    sequences = tuple(
+        "K" + "".join(alphabet[(index // (20**power)) % 20] for power in range(4))
+        for index in range(10_002)
+    )
+    records = tuple(
+        _harvest_feedback_row(
+            sequence, mic=(1.5 - index * .00005,) * 3,
+            basic_feasible=True, source_cycle=2, selected_for_vae_update=False,
+        )
+        for index, sequence in enumerate(sequences)
+    )
+    objectives = np.ones((len(sequences), 2))
+    pool = CandidateSelection(
+        sequences, objectives, records, np.arange(len(sequences)) % 5,
+        np.arange(len(sequences), dtype=float), {},
+    )
+    feedback = CandidateSelection(
+        (sequences[0], "WWWWWW"), np.ones((2, 2)),
+        ({**records[0], "feedback_source": "current", "selected_for_vae_update": True},
+         _harvest_feedback_row("WWWWWW", source_cycle=0, feedback_source="historical",
+                               selected_for_vae_update=True)),
+        np.asarray([0, 1]), np.ones(2), {},
+    )
+    metrics = pipeline._write_cycle_candidates(tmp_path, pool, feedback, CandidateQualityConfig())
+    top = pd.read_csv(tmp_path / "candidates_10000.csv")
+    current = pd.read_csv(tmp_path / "feedback_1000.csv")
+    full = pd.read_csv(tmp_path / "update_2000.cvs")
+    assert len(top) == 10_000
+    assert top.sequence.iloc[0] == sequences[-1]
+    assert sequences[0] not in set(top.sequence)
+    assert top.feedback_four_target_score.is_monotonic_increasing
+    assert top.performance_rank.tolist() == list(range(1, 10_001))
+    assert current.sequence.tolist() == [sequences[0]]
+    pd.testing.assert_frame_equal(current, full.loc[full.feedback_source.eq("current")].reset_index(drop=True))
+    assert full.sequence.tolist() == list(feedback.sequences)
+    assert metrics["current_feedback_count"] == metrics["historical_feedback_count"] == 1
+    assert len(pool.sequences) == 10_002
+    assert {path.name for path in tmp_path.iterdir()} == {
+        "candidates_10000.csv", "feedback_1000.csv", "update_2000.cvs",
+    }
+
+
+def test_first_cycle_exports_every_current_training_sequence(tmp_path):
+    sequences = ("ACDEFG", "HIKLMN")
+    records = tuple(_harvest_feedback_row(
+        sequence, feedback_source="current", basic_feasible=True,
+        source_cycle=0, selected_for_vae_update=True,
+    ) for sequence in sequences)
+    feedback = CandidateSelection(
+        sequences, np.ones((2, 2)), records, np.asarray([0, 1]), np.ones(2), {},
+    )
+    pipeline._write_cycle_candidates(tmp_path, feedback, feedback, CandidateQualityConfig())
+    current = pd.read_csv(tmp_path / "feedback_1000.csv")
+    full = pd.read_csv(tmp_path / "update_2000.cvs")
+    pd.testing.assert_frame_equal(current, full)
+    assert len(current) == 2
+    top = pd.read_csv(tmp_path / "candidates_10000.csv")
+    assert top.selected_for_vae_update.all()
+    assert top.sequence.tolist() == sorted(sequences)
+
+
+def test_feedback_path_supports_new_and_existing_experiments(tmp_path):
+    legacy = tmp_path / "update_candidates.csv"
+    legacy.write_text("sequence\nACDEFG\n")
+    assert pipeline._cycle_feedback_path(tmp_path) == legacy
+    current = tmp_path / "update_2000.cvs"
+    current.write_text("sequence\nHIKLMN\n")
+    assert pipeline._cycle_feedback_path(tmp_path) == current
+
+
+def test_outer_cycles_keep_compact_outputs_and_monitor_results(tmp_path, monkeypatch):
+    from stch_amp.generation.candidate_evaluator import EvaluationBatch
+    from stch_amp.vae.vae_update import VAEUpdateResult
+
+    weights = tmp_path / "initial.keras"
+    weights.write_bytes(b"initial")
+    config = {
+        "pipeline": {"output_dir": str(tmp_path / "generation"),
+                     "intermediate_dir": str(tmp_path / "intermediate"),
+                     "prediction_cache": str(tmp_path / "cache.sqlite"), "show_progress": False},
+        "predictor": {"objective_calibration": {"mic_manifest_path": "mic.csv",
+                                                 "hc50_manifest_path": "hc50.csv"}},
+        "vae": {"encoder_path": str(weights), "decoder_path": str(weights), "latent_dim": 2},
+        "generation": {"target_selected": 5, "high_performance_feedback_count": 1,
+                       "historical_feedback_count": 0, "min_feasible_before_selection": 1,
+                       "min_proposals_before_stop": 0, "max_proposals": 10,
+                       "proposal_batch_size": 10, "diversity_identity_threshold": 1.0},
+        "vae_update": {"fixed_feedback_count": 5, "historical_candidate_fraction": 0.,
+                       "show_progress": False},
+        "stopping": {"min_cycles": 2, "max_cycles": 2, "monitor_sample_count": 4},
+        "tchebycheff": {"show_progress": False},
+    }
+    monkeypatch.setattr(pipeline, "load_config", lambda path: (config, tmp_path))
+    monkeypatch.setattr(pipeline, "configure_visible_gpus", lambda tf: ())
+    predictor = SimpleNamespace(
+        objective_config=pipeline.RobustObjectiveConfig(),
+        calibrate_objective_scales=lambda **kwargs: {},
+        mic_model_paths=[weights], hc50_model_paths=[weights], support_path=weights,
+    )
+    monkeypatch.setattr(pipeline, "_build_property_predictor", lambda *args: predictor)
+    monkeypatch.setattr(pipeline, "_validate_decoder_length_mode", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pipeline, "_load_vae_models", lambda *args, **kwargs: (
+        object(), SimpleNamespace(get_weights=lambda: [], set_weights=lambda values: None),
+    ))
+    state = {"fixed": 0, "generation": 0}
+
+    def fixed(*args, **kwargs):
+        state["fixed"] += 1
+        return ("ACDEFG", "HIKLMN", "PQRSTV", "WYACDE")
+
+    class Evaluator:
+        last_cache_stats = {}
+        evaluator_key = "test"
+        cache_key_payload = {}
+
+        def __init__(self, **kwargs):
+            pass
+
+        def evaluate(self, sequences):
+            post = len(sequences) == 4 and state["fixed"] == 2
+            return EvaluationBatch(
+                tuple(sequences), np.full((len(sequences), 2), .8 if post else .2),
+                np.zeros(len(sequences)), np.ones(len(sequences), dtype=bool),
+                tuple(_harvest_feedback_row(
+                    sequence, basic_feasible=True, robust_broad_log10_mic=.6,
+                    broad_log10_mic_score=.6,
+                    hc50=1.5 if post else 2.4,
+                    source_cycle=max(state["generation"] - 1, 0),
+                ) for sequence in sequences),
+            )
+
+        def close(self):
+            pass
+
+    def generate(*args, **kwargs):
+        prefix = "AC"[state["generation"]]
+        state["generation"] += 1
+        sequences = tuple(prefix + "ACDEFGHIKLMNPQRSTVWY"[i] + "KLME" for i in range(10))
+        return SimpleNamespace(
+            sequences=sequences, raw_sequences=sequences, preference_indices=np.arange(10) % 5,
+            latent_guidance={"decoded_count": 10, "decoded_length_distribution": {6: 10}},
+            latent_history=(),
+        )
+
+    def select(pool, **kwargs):
+        sequences, objectives, records, preferences, scores = pool.arrays()
+        indices = [i for i, row in enumerate(records) if row["feedback_source"] == "current"][:5]
+        return CandidateSelection(
+            tuple(sequences[i] for i in indices), objectives[indices],
+            tuple(records[i] for i in indices), preferences[indices], scores[indices],
+            {"target_reached": len(indices) == 5},
+        )
+
+    def update(*args, **kwargs):
+        folder = args[4]
+        folder.mkdir()
+        for name in ("encoder.keras", "decoder.keras"):
+            (folder / name).write_bytes(b"candidate")
+        (folder / "update_metadata.json").write_text("{}")
+        return VAEUpdateResult(True, str(folder / "encoder.keras"),
+                               str(folder / "decoder.keras"), str(folder), {})
+
+    monkeypatch.setattr(pipeline, "generate_fixed_vae_samples", fixed)
+    monkeypatch.setattr(pipeline, "CandidateEvaluator", Evaluator)
+    monkeypatch.setattr(pipeline, "_generate_vae_population_result", generate)
+    monkeypatch.setattr(pipeline, "select_feedback_candidates", select)
+    monkeypatch.setattr(pipeline, "update_vae", update)
+    (tmp_path / 'config.json').write_text(json.dumps(config), encoding='utf-8')
+    result = pipeline.run_pipeline(tmp_path / "config.json")
+    assert result["cycles_completed"] == 2
+    folder = tmp_path / "intermediate/cycles/cycle_000"
+    assert {item.name for item in folder.iterdir()} == {
+        "candidates_10000.csv", "feedback_1000.csv", "update_2000.cvs", "summary.json",
+        "candidate_collection.json", "latent_guidance_history.csv", "vae_update",
+    }
+    summary = json.loads((folder / "summary.json").read_text())
+    assert summary["fixed_sample_metrics"]["strict_four_target_joint_count"] == 4
+    post = summary["vae_update_result"]["post_update_fixed_metrics"]
+    assert post["proposal_count"] == post["feasible_count"] == 4
+    assert post["strict_four_target_joint_count"] == 0
+    assert summary["vae_update_result"]["adopted_for_next_cycle"] is False
+    assert "batches" not in json.loads((folder / "candidate_collection.json").read_text())
+    assert result["best_checkpoint"]["feedback_candidates_csv"].endswith("update_2000.cvs")
+    assert len(pd.read_csv(tmp_path / "generation/all_candidates.csv")) == 20
+
+
+def _resume_fixture(tmp_path, *, cache_hit=False):
+    from dataclasses import asdict
+    from stch_amp.config_io import write_json
+    from stch_amp.generation.prediction_cache import PredictionCache
+    from stch_amp.generation.candidate_selection import CandidatePool
+
+    intermediate = tmp_path / 'intermediate'
+    folder = intermediate / 'cycles/cycle_000'
+    folder.mkdir(parents=True)
+    (tmp_path / 'generation').mkdir()
+    weights = tmp_path / 'weights.keras'
+    weights.write_bytes(b'weights')
+    config = {'project_root': str(tmp_path),
+        'pipeline': {'intermediate_dir': str(intermediate), 'output_dir': str(tmp_path / 'generation'),
+                     'prediction_cache': str(tmp_path / 'predictions.sqlite')},
+        'predictor': {'robust_objectives': asdict(pipeline.RobustObjectiveConfig()),
+                      'objective_calibration': {'mic_manifest_path': 'mic.csv', 'hc50_manifest_path': 'hc50.csv'}},
+        'vae': {'encoder_path': str(weights), 'decoder_path': str(weights), 'latent_center_count': 3, 'latent_dim': 2},
+        'generation': {'target_selected': 5, 'high_performance_feedback_count': 1, 'historical_feedback_count': 0,
+                       'min_feasible_before_selection': 1, 'min_proposals_before_stop': 0, 'max_proposals': 10,
+                       'proposal_batch_size': 10, 'composition_cluster_count': 0, 'diversity_identity_threshold': 1.},
+        'vae_update': {'fixed_feedback_count': 5, 'historical_candidate_fraction': 0., 'show_progress': False},
+        'stopping': {'min_cycles': 2, 'max_cycles': 2, 'monitor_sample_count': 4},
+        'tchebycheff': {'show_progress': False}}
+    config_path = tmp_path / 'config.json'
+    write_json(config_path, config)
+    write_json(intermediate / 'resolved_config.json', config)
+    objectives_config = asdict(pipeline.RobustObjectiveConfig())
+    write_json(intermediate / 'objective_calibration.json', {
+        'objectives': objectives_config, 'calibration': {},
+        'predictor_signature': {'robust_objectives': objectives_config, 'objective_calibration': {}}})
+    sequences = tuple('A' + 'CDEFGH'[i] + 'KLMNPQ' for i in range(6))
+    records = tuple(_harvest_feedback_row(
+        s, source_cycle=0, F1=.2, F2=.3,
+        broad_log10_mic_score=.6, robust_broad_log10_mic=.6,
+    ) for s in sequences)
+    guidance = TchebycheffConfig(show_progress=False)
+    pool = CandidatePool()
+    pool.add(sequences, np.full((6, 2), [.2, .3]), records, np.arange(6) % 5, guidance)
+    s, objectives, records, preferences, scores = pool.arrays()
+    selection = pipeline._annotate_selection(CandidateSelection(s, objectives, records, preferences, scores, {}),
+        cycle=0, preferences=guidance.preference_vectors, selected_for_vae_update=False)
+    feedback = CandidateSelection(s[:5], objectives[:5],
+        tuple({**row, 'feedback_source': 'current'} for row in records[:5]), preferences[:5], scores[:5], {})
+    exports = pipeline._write_cycle_candidates(folder, selection, feedback, CandidateQualityConfig())
+    summary = {'cycle': 0, 'basic_candidate_count': 6, 'cross_cycle_candidate_count': 6,
+        'candidate_exports': exports, 'vae_updated': False,
+        'active_encoder_after_cycle': str(weights), 'active_decoder_after_cycle': str(weights),
+        'validation_sequences': [sequences[-1]],
+        'vae_update_result': {'trainer_accepted': False, 'effective_update_count': 0},
+        'stopping': {'should_stop': False, 'reason': None, 'stagnant_count': 0,
+                     'metrics': {'current_tchebycheff_loss': .3}},
+        'candidate_collection': {'batches': [{'batch': 0, 'decoded_count': 6, 'pool_admitted_count': 6,
+            'raw_prediction_cache': {'unique_count': 6, 'cache_hits': int(cache_hit), 'cache_misses': 6-int(cache_hit)},
+            'optimized_prediction_cache': {'cache_misses': 0}}]}}
+    write_json(folder / 'summary.json', summary)
+    monitor = sequences[0] if cache_hit else 'MONITOR'
+    cache = PredictionCache(tmp_path / 'predictions.sqlite')
+    cache.set_many('test', {monitor: dict(records[0])})
+    cache.set_many('test', {s: dict(row) for s, row in zip(sequences, records) if s != monitor})
+    cache.close()
+    return config_path, config, selection, monitor, guidance
+
+
+@pytest.mark.parametrize('cache_hit', [False, True])
+def test_resume_recovers_full_ordered_history_and_reuses_verified_checkpoint(tmp_path, cache_hit):
+    from stch_amp.generation.resume import inspect_resume, restore_history
+    path, config, selection, monitor, guidance = _resume_fixture(tmp_path, cache_hit=cache_hit)
+    calls = []
+
+    def replay(*args):
+        calls.append(args)
+        return SimpleNamespace(sequences=selection.sequences)
+
+    def restore(report, fixed):
+        return restore_history(path, config, report, guidance,
+            CandidateGenerationConfig(target_selected=5, composition_cluster_count=0, diversity_identity_threshold=1.),
+            CandidateQualityConfig(), VAEUpdateConfig(), fixed, replay)
+
+    report = inspect_resume(path)
+    state = restore(report, lambda path: [monitor])
+    assert state['archive'].arrays()[0] == selection.sequences
+    np.testing.assert_array_equal(state['archive'].arrays()[3], selection.preference_indices)
+    assert state['validation_archive'] == {selection.sequences[-1]}
+    assert len(state['feedback_use_counts']) == 5
+    assert len(calls) == int(cache_hit)
+    report = inspect_resume(path)
+    assert report['checkpoint_cycles'] == 1 and report['legacy_cycles'] == 0
+    assert report['legacy_batches_requiring_replay'] == 0
+    state = restore(report, lambda path: pytest.fail('Committed checkpoints must not replay monitors'))
+    assert state['archive'].arrays()[0] == selection.sequences
+    assert len(calls) == int(cache_hit)
+
+
+def test_resume_rejects_cache_order_or_checkpoint_tampering(tmp_path):
+    from stch_amp.generation.resume import inspect_resume, restore_history
+    path, config, selection, monitor, guidance = _resume_fixture(tmp_path)
+    generation = CandidateGenerationConfig(target_selected=5, composition_cluster_count=0, diversity_identity_threshold=1.)
+    report = inspect_resume(path)
+    with pytest.raises(ValueError, match='cache order mismatch'):
+        restore_history(path, config, report, guidance, generation, CandidateQualityConfig(),
+                        VAEUpdateConfig(), lambda path: ['WRONG'], lambda *args: None)
+    restore_history(path, config, report, guidance, generation, CandidateQualityConfig(),
+                    VAEUpdateConfig(), lambda path: [monitor], lambda *args: None)
+    data = tmp_path / 'intermediate/resume/cycle_000.jsonl.gz'
+    with data.open('ab') as handle:
+        handle.write(b'changed')
+    with pytest.raises(ValueError, match='checkpoint inputs changed'):
+        restore_history(path, config, inspect_resume(path), guidance, generation, CandidateQualityConfig(),
+                        VAEUpdateConfig(), lambda path: pytest.fail('Must reject before replay'), lambda *args: None)
+
+
+def test_resume_check_refuses_changed_configuration_and_nonconsecutive_cycles(tmp_path):
+    from stch_amp.generation.resume import inspect_resume
+    path, config, *_ = _resume_fixture(tmp_path)
+    config['vae']['latent_center_count'] = 4
+    path.write_text(json.dumps(config), encoding='utf-8')
+    with pytest.raises(ValueError, match='original generation configuration'):
+        inspect_resume(path)
+    config['vae']['latent_center_count'] = 3
+    path.write_text(json.dumps(config), encoding='utf-8')
+    (tmp_path / 'intermediate/cycles/cycle_002').mkdir()
+    with pytest.raises(ValueError, match='at most one incomplete cycle'):
+        inspect_resume(path)
+
+
+def test_historical_replay_kernel_is_bound_to_original_inputs(tmp_path):
+    import importlib.util
+    import marshal
+    import sys
+    from stch_amp.config_io import file_digest, write_json
+    from stch_amp.generation.resume import inspect_resume, load_historical_kernel
+
+    path, *_ = _resume_fixture(tmp_path)
+    report = inspect_resume(path)
+    assert load_historical_kernel(path, report) is None
+    directory = tmp_path / 'intermediate/resume'
+    directory.mkdir()
+    data = directory / 'historical.pyc'
+    code = compile('class LatentGuidanceKernel:\n    original = True\n', '<historical>', 'exec')
+    data.write_bytes(importlib.util.MAGIC_NUMBER + bytes(12) + marshal.dumps(code))
+    write_json(directory / 'historical_kernel.json', {
+        'filename': data.name, 'python_cache_tag': sys.implementation.cache_tag,
+        'sha256': file_digest(data), 'config_sha256': file_digest(path),
+        'evaluator_key': report['cache_key'],
+    })
+    assert load_historical_kernel(path, report).original
+    data.write_bytes(b'changed')
+    with pytest.raises(ValueError, match='Historical replay kernel'):
+        load_historical_kernel(path, report)
+
+
+def test_legacy_resume_replays_post_update_monitor_with_distributed_inference(tmp_path):
+    from stch_amp.config_io import write_json
+    from stch_amp.generation.prediction_cache import PredictionCache
+    from stch_amp.generation.resume import inspect_resume, restore_history
+    path, config, selection, monitor, guidance = _resume_fixture(tmp_path)
+    summary_path = tmp_path / 'intermediate/cycles/cycle_000/summary.json'
+    summary = json.loads(summary_path.read_text())
+    summary['vae_update_result'].update(post_update_fixed_metrics={}, decoder_path=config['vae']['decoder_path'])
+    write_json(summary_path, summary)
+    cache = PredictionCache(tmp_path / 'predictions.sqlite')
+    cache.set_many('test', {'POST': {'sequence': 'POST'}})
+    cache.close()
+    phases = []
+
+    def fixed(path, distributed=False):
+        phases.append(distributed)
+        return ['POST'] if distributed else [monitor]
+
+    restore_history(path, config, inspect_resume(path), guidance,
+        CandidateGenerationConfig(target_selected=5, composition_cluster_count=0, diversity_identity_threshold=1.),
+        CandidateQualityConfig(), VAEUpdateConfig(), fixed, lambda *args: None)
+    assert phases == [False, True]
+
+
+def test_resume_continues_next_cycle_with_full_archive_and_no_past_training(tmp_path, monkeypatch):
+    from stch_amp.config_io import file_digest
+    from stch_amp.generation.candidate_evaluator import EvaluationBatch
+    from stch_amp.generation.resume import inspect_resume, restore_history
+    path, config, selection, monitor, guidance = _resume_fixture(tmp_path)
+    restore_history(path, config, inspect_resume(path), guidance,
+        CandidateGenerationConfig(**config['generation']), CandidateQualityConfig(), VAEUpdateConfig(),
+        lambda path: [monitor], lambda *args: pytest.fail('No replay required'))
+    original_summary = tmp_path / 'intermediate/cycles/cycle_000/summary.json'
+    original_digest = file_digest(original_summary)
+    weights = tmp_path / 'weights.keras'
+    objective_config = pipeline.RobustObjectiveConfig()
+    predictor = SimpleNamespace(objective_config=objective_config,
+        cache_signature={'robust_objectives': config['predictor']['robust_objectives']},
+        mic_model_paths=[weights], hc50_model_paths=[weights], support_path=weights,
+        calibrate_objective_scales=lambda **kwargs: pytest.fail('Must reuse saved calibration'))
+    monkeypatch.setattr(pipeline, 'configure_visible_gpus', lambda tf: ())
+    monkeypatch.setattr(pipeline, '_build_property_predictor', lambda *args: predictor)
+    monkeypatch.setattr(pipeline, '_validate_decoder_length_mode', lambda *args, **kwargs: None)
+    monkeypatch.setattr(pipeline, '_load_vae_models', lambda *args, **kwargs:
+        (object(), SimpleNamespace(get_weights=lambda: [], set_weights=lambda values: None)))
+    monkeypatch.setattr(pipeline, 'generate_fixed_vae_samples', lambda *args, **kwargs:
+        ('ACDEFG', 'HIKLMN', 'PQRSTV', 'WYACDE'))
+    monkeypatch.setattr(pipeline, 'update_vae', lambda *args, **kwargs: pytest.fail('Must not repeat completed training'))
+
+    class Evaluator:
+        evaluator_key = 'test'
+        cache_key_payload = {}
+        last_cache_stats = {}
+
+        def __init__(self, **kwargs):
+            pass
+
+        def evaluate(self, sequences):
+            return EvaluationBatch(tuple(sequences), np.full((len(sequences), 2), .2),
+                np.zeros(len(sequences)), np.ones(len(sequences), bool),
+                tuple(_harvest_feedback_row(s, source_cycle=1, F1=.2, F2=.2,
+                    robust_broad_log10_mic=.6, broad_log10_mic_score=.6,
+                    hc50_um=10**2.4, log10_hc50=2.4) for s in sequences))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pipeline, 'CandidateEvaluator', Evaluator)
+    calls = []
+
+    def generate(*args, **kwargs):
+        calls.append(kwargs['seed'])
+        sequences = tuple('K' + 'ACDEFGHIKL'[i] + 'MNPQRS' for i in range(10))
+        return SimpleNamespace(sequences=sequences, raw_sequences=sequences,
+            preference_indices=np.arange(10) % 5, latent_history=(),
+            latent_guidance={'decoded_count': 10, 'decoded_length_distribution': {8: 10}})
+
+    def select(pool, **kwargs):
+        sequences, objectives, records, preferences, scores = pool.arrays()
+        indices = [i for i, row in enumerate(records) if row['feedback_source'] == 'current'][:5]
+        return CandidateSelection(tuple(sequences[i] for i in indices), objectives[indices],
+            tuple(records[i] for i in indices), preferences[indices], scores[indices],
+            {'target_reached': len(indices) == 5})
+
+    monkeypatch.setattr(pipeline, '_generate_vae_population_result', generate)
+    monkeypatch.setattr(pipeline, 'select_feedback_candidates', select)
+    (tmp_path / 'intermediate/cycles/cycle_001').mkdir()
+    (tmp_path / 'intermediate/cycles/cycle_001/partial.txt').write_text('retained')
+    result = pipeline.run_pipeline(path, resume=True)
+    assert calls == [2025 + 10000]
+    assert result['cycles_completed'] == 2
+    assert result['all_candidate_count'] == 16
+    assert file_digest(original_summary) == original_digest
+    assert weights.read_bytes() == b'weights'
+    assert list((tmp_path / 'intermediate/resume').glob('failed_cycle_001_*/partial.txt'))
 
 
 def test_harvest_centres_use_internal_worst_species_hc50_and_diversity(tmp_path):
@@ -323,8 +743,8 @@ def test_final_harvest_preserves_budget_constraints_and_origin(
     assert (tmp_path / mode / "final_harvest" / "sampling_centres.csv").is_file()
 
 
-@pytest.fixture
-def frozen_harvest_source(tmp_path):
+@pytest.fixture(params=["update_candidates.csv", "update_2000.cvs"])
+def frozen_harvest_source(tmp_path, request):
     source = tmp_path / "source"
     intermediate = source / "intermediate"
     generation = source / "generation"
@@ -364,7 +784,7 @@ def frozen_harvest_source(tmp_path):
     for cycle, sequence in ((25, "ACDEFGHIKL"), (28, "MNPQRSTVWY"), (29, "VRYTWPQNMS")):
         path = intermediate / "cycles" / f"cycle_{cycle:03d}"
         path.mkdir(parents=True)
-        pd.DataFrame([_harvest_feedback_row(sequence, source_cycle=cycle)]).to_csv(path / "update_candidates.csv", index=False)
+        pd.DataFrame([_harvest_feedback_row(sequence, source_cycle=cycle)]).to_csv(path / request.param, index=False)
     pd.DataFrame({"sequence": ["ACDEFGHIKL", "MNPQRSTVWY", "VRYTWPQNMS"]}).to_csv(
         generation / "all_candidates.csv", index=False,
     )
@@ -842,7 +1262,8 @@ def test_iteration_scoring_uses_unique_query_ids_and_keeps_all_pairing_rows(monk
     assert result.scored.all()
 
 
-def test_integrated_activity_excludes_cross_target_heldout_families(tmp_path, monkeypatch):
+@pytest.mark.parametrize("local_only", [False, True])
+def test_integrated_activity_excludes_cross_target_heldout_families(tmp_path, monkeypatch, local_only):
     from stch_amp import train as trial
     from stch_amp.generation import pipeline as generation
 
@@ -862,13 +1283,20 @@ def test_integrated_activity_excludes_cross_target_heldout_families(tmp_path, mo
     monkeypatch.setattr(generation, "_select_final_harvest_centres", lambda *args, **kwargs:
         pd.DataFrame({"sequence": ["ACDEFG", "QQMMNN"], "latent_origin_id": ["a", "b"]}))
     reference = tmp_path / "reference"
-    trial._prepare_pipeline_references({"source_dir": tmp_path, "reference_dir": reference})
-    active = pd.read_csv(reference / "activity_centers.csv")
+    if local_only:
+        rows = pd.read_csv(properties / "mic_split_manifest.csv")
+        rows["MIC_uM"] = 40.
+        rows.to_csv(properties / "mic_split_manifest.csv", index=False)
+    trial._prepare_pipeline_references({"source_dir": tmp_path, "reference_dir": reference}, local_centers_only=local_only)
     centers = pd.read_csv(reference / "control_centers.csv")
-    assert set(active.Sequence) == {"KKLLAA", "RRWWVV", "PPGGTT"}
-    assert set(active.eligible_species) == {"SA", "EC", "PA"}
     assert centers.sequence.tolist() == ["QQMMNN"]
-    assert "ACDEFG" not in active.Sequence.tolist()
+    if local_only:
+        assert not (reference / "activity_centers.csv").exists()
+    else:
+        active = pd.read_csv(reference / "activity_centers.csv")
+        assert set(active.Sequence) == {"KKLLAA", "RRWWVV", "PPGGTT"}
+        assert set(active.eligible_species) == {"SA", "EC", "PA"}
+        assert "ACDEFG" not in active.Sequence.tolist()
 
 
 def test_activity_generation_cli_uses_explicit_source_and_never_evaluates(tmp_path, monkeypatch):
@@ -935,7 +1363,7 @@ def test_activity_generation_seals_all_rows_without_deduplication_or_external_se
 
     monkeypatch.setattr(pipeline, "_decode_activity_queue", decode)
     output = tmp_path / "full"
-    result = pipeline.generate_activity_batch(experiment, output)
+    result = pipeline.generate_activity_batch(experiment, output, checkpoint_dir=model)
     rows = pd.read_csv(output / "cohorts.csv")
     assert result["n_generated"] == 10000 and result["vae_updates"] == 0
     assert len(rows) == 10000 and rows.sequence.nunique() == 1 and rows.sample_id.is_unique
@@ -944,10 +1372,10 @@ def test_activity_generation_seals_all_rows_without_deduplication_or_external_se
     assert not (output / "predictions.csv").exists()
     signature = json.loads((output / "input_signature.json").read_text())
     assert "external_models" not in signature
-    assert pipeline.generate_activity_batch(experiment, output)["cohort_sha256"] == result["cohort_sha256"]
+    assert pipeline.generate_activity_batch(experiment, output, checkpoint_dir=model)["cohort_sha256"] == result["cohort_sha256"]
     (model / "decoder.keras").write_bytes(b"changed")
     with pytest.raises(ValueError, match="completed training record"):
-        pipeline.generate_activity_batch(experiment, output)
+        pipeline.generate_activity_batch(experiment, output, checkpoint_dir=model)
 
 
 def test_measured_training_cli_calls_only_training(tmp_path, monkeypatch):
@@ -1088,3 +1516,352 @@ def test_standalone_external_check_needs_models_but_no_historical_outputs(tmp_pa
         assert len(assets["fingerprint"]) == 64
     assert not context["root"].exists()
     assert not (tmp_path / "outputs").exists()
+
+
+@pytest.fixture
+def external_prediction_run(tmp_path, monkeypatch):
+    from analysis import stch_eval as trial
+
+    experiment = tmp_path / "outputs/experiment_01"
+    config = tmp_path / "activity.json"
+    config.write_text(json.dumps({"external_evaluation": {"historical_comparison": False}}), encoding="utf-8")
+    io_code = tmp_path / "stch_amp/config_io.py"
+    io_code.parent.mkdir()
+    io_code.write_text("# fixture\n", encoding="utf-8")
+    for number in (2, 10):
+        source = experiment / f"intermediate/cycles/cycle_{number:03d}/candidates_10000.csv"
+        source.parent.mkdir(parents=True)
+        pd.DataFrame({"sequence": ["ACDEFG", "MNPQRST"] * 5000,
+                      "hc50_um": 1.0}).to_csv(source, index=False)
+    harvest = experiment / "generation/final_harvest"
+    harvest.mkdir(parents=True)
+    pd.DataFrame({"sample_id": [f"harvest:{i}" for i in range(10000)],
+                  "sequence": ["MNPQRST", "ACDEFG"] * 5000,
+                  "hc50_um": 1.0}).to_csv(harvest / "final_harvest_candidates.csv", index=False)
+    (harvest / "final_harvest_summary.json").write_text(
+        json.dumps({"completed": True, "accepted_candidate_count": 10000}), encoding="utf-8")
+    monkeypatch.setattr(trial, "ROOT", tmp_path)
+    monkeypatch.setattr(trial, "ACTIVITY_CONFIG", config)
+    monkeypatch.setattr(trial, "_check_external", lambda context: {"fingerprint": "models"})
+    monkeypatch.setattr(trial, "_external_assets", lambda context: {"fingerprint": "models"})
+    calls = []
+
+    def query(context, sequences, *, kind, purpose):
+        calls.append((kind, purpose, len(sequences)))
+        columns = trial.SCORE_COLUMNS[:3] if kind == "mic" else trial.SCORE_COLUMNS[3:]
+        return pd.DataFrame({"sequence": sorted(set(sequences))}).assign(**{c: 120.0 for c in columns})
+
+    monkeypatch.setattr(trial, "_external_query", query)
+    return trial, experiment, calls
+
+
+def test_selected_external_cycles_preserve_rows_sort_numerically_and_resume(external_prediction_run):
+    trial, experiment, calls = external_prediction_run
+    root = experiment / "analysis/mic_hc50"
+    checked = trial.evaluate_experiment(experiment, "cycle", "check")
+    assert checked["n_rows"] == 20000
+    assert not root.exists()
+    result = trial.evaluate_experiment(experiment, "cycle")
+    assert [Path(p).name for p in result["outputs"]] == ["mic_hc50_cycle_2.csv", "mic_hc50_cycle_10.csv"]
+    assert result["n_scored"] == 20000
+    predictions = pd.read_csv(result["outputs"][0])
+    assert predictions.sequence.tolist() == ["ACDEFG", "MNPQRST"] * 5000
+    assert predictions.sample_id.is_unique
+    assert predictions.row_number.tolist() == list(range(1, 10001))
+    assert predictions.cycle.eq(2).all()
+    assert predictions.hc50_um.eq(120.0).all()  # The internal hc50_um=1 must not leak into results.
+    assert len(calls) == 4
+    calls.clear()
+    reused = trial.evaluate_experiment(experiment, "cycle_002")
+    assert reused["outputs"] == result["outputs"][:1]
+    assert not calls
+    trial.evaluate_experiment(experiment, "cycle_2", "report")
+    source = experiment / "intermediate/cycles/cycle_002/candidates_10000.csv"
+    data = pd.read_csv(source)
+    data.loc[0, "sequence"] = "ACDEFA"
+    data.to_csv(source, index=False)
+    with pytest.raises(ValueError, match="input changed"):
+        trial.evaluate_experiment(experiment, "cycle_2")
+    assert not calls
+
+
+@pytest.mark.parametrize("selector", ["cycle2", "cycle_-1", "cycle_", "unknown"])
+def test_selected_external_cycles_reject_invalid_selectors(external_prediction_run, selector):
+    trial, experiment, calls = external_prediction_run
+    with pytest.raises(ValueError, match="--cycle"):
+        trial.evaluate_experiment(experiment, selector)
+    assert not calls
+
+
+@pytest.mark.parametrize("failure", ["missing", "short", "invalid", "duplicate_id", "missing_column"])
+def test_selected_external_cycles_validate_inputs_before_scoring(external_prediction_run, failure):
+    trial, experiment, calls = external_prediction_run
+    source = experiment / "intermediate/cycles/cycle_002/candidates_10000.csv"
+    if failure == "missing":
+        with pytest.raises(FileNotFoundError, match="Cycle 3"):
+            trial.evaluate_experiment(experiment, "cycle_3")
+    else:
+        rows = pd.read_csv(source)
+        if failure == "short":
+            rows = rows.iloc[:-1]
+        elif failure == "invalid":
+            rows.loc[0, "sequence"] = "ACXEFG"
+        elif failure == "duplicate_id":
+            rows["sample_id"] = "duplicate"
+        else:
+            rows = rows.drop(columns="sequence")
+        rows.to_csv(source, index=False)
+        with pytest.raises(ValueError):
+            trial.evaluate_experiment(experiment, "cycle")
+    assert not calls
+    assert not (experiment / "analysis/mic_hc50").exists()
+
+
+def test_selected_external_final_reads_sealed_post_fine_tuning_cohort(external_prediction_run):
+    trial, experiment, calls = external_prediction_run
+    root = experiment / "analysis/measured_activity/full_10000"
+    root.mkdir(parents=True)
+    cohort = pd.DataFrame({"sample_id": [f"final:{i}" for i in range(10000)],
+                           "sequence": "ACDEFG", "scored_sequence": "ACDEFG"})
+    cohort.to_csv(root / "cohorts.csv", index=False)
+    checkpoint = experiment / "training/measured_activity/models/activity/checkpoints/epoch_006/decoder.keras"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"frozen checkpoint")
+    trial._write_json(root / "generation.json", {"cohort_sha256": trial._file_digest(root / "cohorts.csv"),
+                                                "proposal_artifacts": {}})
+    trial._write_json(root / "input_signature.json", {"inputs": {str(checkpoint): trial._file_digest(checkpoint)}})
+    result = trial.evaluate_experiment(experiment, "final")
+    destination = experiment / "analysis/mic_hc50/mic_hc50_final.csv"
+    assert result["outputs"] == [str(destination)]
+    predictions = pd.read_csv(destination)
+    assert predictions.sample_id.tolist() == cohort.sample_id.tolist()
+    assert "cycle" not in predictions
+    assert "scored_sequence" not in predictions
+    assert len(calls) == 2
+    checkpoint.write_bytes(b"changed checkpoint")
+    with pytest.raises(ValueError, match="checkpoint changed"):
+        trial.evaluate_experiment(experiment, "final")
+
+
+@pytest.mark.parametrize("legacy_compact", [False, True])
+def test_external_final_reads_nine_columns_and_preserves_stable_row_ids(external_prediction_run, legacy_compact):
+    trial, experiment, calls = external_prediction_run
+    root = experiment / ("analysis/measured_activity/full_10000" if legacy_compact else "analysis/final_10000")
+    root.mkdir(parents=True)
+    csv = root / ("cohorts.csv" if legacy_compact else "final_10000.csv")
+    fasta = csv.with_suffix(".fasta")
+    pd.DataFrame({"sequence": ["ACDEFG", "MNPQRST"]*5000, "length": [6,7]*5000,
+        "mic_ec_um": 2., "mic_pa_um": 2., "mic_sa_um": 2., "hc50_um": 200.,
+        "F1": -.5, "F2": 0., "mean_stch_score": -.1}).to_csv(csv, index=False)
+    fasta.write_text("".join(f">final_{i+1}\n{s}\n" for i, s in enumerate(["ACDEFG", "MNPQRST"]*5000)))
+    model = experiment / "actual_best/decoder.keras"
+    model.parent.mkdir()
+    model.write_bytes(b"actual best model")
+    signature = root / "input_signature.json"
+    trial._write_json(signature, {"inputs": {str(model): trial._file_digest(model)}})
+    trial._write_json(root / "generation.json", {
+        "cohort_sha256": trial._file_digest(csv), "fasta_sha256": trial._file_digest(fasta),
+        "input_sha256": trial._file_digest(signature),
+        "model_paths": {"decoder": str(model)}, "model_sha256": {"decoder": trial._file_digest(model)},
+    })
+    result = trial.evaluate_experiment(experiment, "final")
+    predicted = pd.read_csv(result["outputs"][0])
+    assert predicted.sample_id.tolist() == [f"final:row:{i}" for i in range(1,10001)]
+    assert predicted.sequence.tolist() == ["ACDEFG", "MNPQRST"]*5000
+    assert "F1" not in predicted
+    calls.clear()
+    trial.evaluate_experiment(experiment, "final")
+    assert not calls
+    fasta.write_text("changed")
+    with pytest.raises(ValueError, match="FASTA changed"):
+        trial.evaluate_experiment(experiment, "final")
+
+
+def test_selected_external_harvest_preserves_legacy_results_and_resumes(external_prediction_run):
+    trial, experiment, calls = external_prediction_run
+    root = experiment / "analysis/mic_hc50"
+    root.mkdir(parents=True)
+    legacy_protocol = root / "prediction_protocol.json"
+    legacy_final = root / "mic_hc50_final.csv"
+    legacy_protocol.write_text('{"protocol": "older script fingerprint"}', encoding="utf-8")
+    legacy_final.write_text("existing final predictions\n", encoding="utf-8")
+    prior = {path: path.read_bytes() for path in (legacy_protocol, legacy_final)}
+    checked = trial.evaluate_experiment(experiment, "harvest", "check")
+    assert checked["n_rows"] == 10000 and not calls
+    assert not (root / ".harvest_cache").exists()
+    result = trial.evaluate_experiment(experiment, "harvest")
+    destination = root / "mic_hc50_harvest.csv"
+    assert result["outputs"] == [str(destination)]
+    predictions = pd.read_csv(destination)
+    assert predictions.sequence.tolist() == ["MNPQRST", "ACDEFG"] * 5000
+    assert predictions.sample_id.tolist() == [f"harvest:row:{i}" for i in range(1, 10001)]
+    assert predictions.source_sample_id.tolist() == [f"harvest:{i}" for i in range(10000)]
+    assert predictions.row_number.tolist() == list(range(1, 10001))
+    assert list(predictions.columns) == ["sample_id", "row_number", "source_sample_id", "sequence", *trial.SCORE_COLUMNS]
+    assert predictions.hc50_um.eq(120.0).all()
+    assert calls == [("mic", "harvest", 10000), ("hc50", "harvest", 10000)]
+    assert (root / ".harvest_cache/prediction_protocol.json").is_file()
+    record = json.loads(destination.with_suffix(".json").read_text())
+    summary = experiment / "generation/final_harvest/final_harvest_summary.json"
+    assert record["signature"]["inputs"][str(summary)] == trial._file_digest(summary)
+    calls.clear()
+    assert trial.evaluate_experiment(experiment, "harvest")["outputs"] == [str(destination)]
+    trial.evaluate_experiment(experiment, "harvest", "report")
+    assert not calls
+    assert all(path.read_bytes() == content for path, content in prior.items())
+
+
+@pytest.mark.parametrize("failure", ["missing", "short", "invalid"])
+def test_selected_external_harvest_validates_input_before_scoring(external_prediction_run, failure):
+    trial, experiment, calls = external_prediction_run
+    source = experiment / "generation/final_harvest/final_harvest_candidates.csv"
+    if failure == "missing":
+        source.rename(source.with_suffix(".retained.csv"))
+        with pytest.raises(FileNotFoundError, match="Prediction input not found"):
+            trial.evaluate_experiment(experiment, "harvest")
+    else:
+        rows = pd.read_csv(source)
+        if failure == "short":
+            rows = rows.iloc[:-1]
+        elif failure == "invalid":
+            rows.loc[0, "sequence"] = "ACXEFG"
+        rows.to_csv(source, index=False)
+        with pytest.raises(ValueError):
+            trial.evaluate_experiment(experiment, "harvest")
+    assert not calls
+    assert not (experiment / "analysis/mic_hc50").exists()
+
+
+def test_selected_external_harvest_preserves_reused_source_ids(external_prediction_run):
+    trial, experiment, calls = external_prediction_run
+    source = experiment / "generation/final_harvest/final_harvest_candidates.csv"
+    original = pd.read_csv(source)
+    original["sample_id"] = "001"
+    original.to_csv(source, index=False)
+    result = trial.evaluate_experiment(experiment, "harvest")
+    predictions = pd.read_csv(result["outputs"][0], dtype={"source_sample_id": str})
+    assert len(predictions) == 10000 and predictions.sample_id.is_unique
+    assert predictions.source_sample_id.eq("001").all()
+    assert predictions.sequence.tolist() == original.sequence.tolist()
+    assert len(calls) == 2
+    calls.clear()
+    trial.evaluate_experiment(experiment, "harvest", "report")
+    assert not calls
+
+
+@pytest.mark.parametrize("change", ["input", "summary", "model", "code", "result"])
+def test_selected_external_harvest_rejects_changed_fingerprints(external_prediction_run, monkeypatch, change):
+    trial, experiment, calls = external_prediction_run
+    result = trial.evaluate_experiment(experiment, "harvest")
+    calls.clear()
+    source = experiment / "generation/final_harvest/final_harvest_candidates.csv"
+    if change == "input":
+        rows = pd.read_csv(source)
+        rows.loc[0, "sequence"] = "ACDEFA"
+        rows.to_csv(source, index=False)
+    elif change == "summary":
+        source.with_name("final_harvest_summary.json").write_text('{"completed": false}', encoding="utf-8")
+    elif change == "model":
+        monkeypatch.setattr(trial, "_check_external", lambda context: {"fingerprint": "new models"})
+    elif change == "code":
+        (trial.ROOT / "stch_amp/config_io.py").write_text("# changed\n", encoding="utf-8")
+    else:
+        destination = Path(result["outputs"][0])
+        destination.write_text(destination.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="changed"):
+        trial.evaluate_experiment(experiment, "harvest")
+    assert not calls
+
+
+def test_selected_external_harvest_switches_experiment_and_output(external_prediction_run):
+    trial, experiment, calls = external_prediction_run
+    other = experiment.parent / "experiment_22"
+    source = other / "generation/final_harvest/final_harvest_candidates.csv"
+    source.parent.mkdir(parents=True)
+    pd.DataFrame({"sequence": "WKR", "sample_id": [f"other:{i}" for i in range(10000)]}).to_csv(source, index=False)
+    output = other / "custom_scores"
+    result = trial.evaluate_experiment(other, "harvest", output_dir=output)
+    assert result["outputs"] == [str(output / "mic_hc50_harvest.csv")]
+    assert pd.read_csv(result["outputs"][0]).sequence.eq("WKR").all()
+    assert (output / ".harvest_cache/prediction_protocol.json").is_file()
+    assert not (experiment / "analysis/mic_hc50").exists()
+
+
+@pytest.mark.parametrize("change", ["model", "code", "result"])
+def test_selected_external_predictions_refuse_changed_fingerprints(external_prediction_run, monkeypatch, change):
+    trial, experiment, calls = external_prediction_run
+    result = trial.evaluate_experiment(experiment, "cycle_2")
+    calls.clear()
+    if change == "model":
+        monkeypatch.setattr(trial, "_check_external", lambda context: {"fingerprint": "new models"})
+    elif change == "code":
+        (trial.ROOT / "stch_amp/config_io.py").write_text("# changed\n", encoding="utf-8")
+    else:
+        destination = Path(result["outputs"][0])
+        destination.write_text(destination.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="changed"):
+        trial.evaluate_experiment(experiment, "cycle_2")
+    assert not calls
+
+
+@pytest.mark.parametrize("selector", ["cycle", "cycle_5", "harvest", "final"])
+def test_selected_external_cli_resolves_experiment_and_selector(external_prediction_run, monkeypatch, selector):
+    import sys
+
+    trial, experiment, _ = external_prediction_run
+    calls = []
+    monkeypatch.setattr(trial, "evaluate_experiment", lambda *args, **kwargs:
+                        calls.append((args, kwargs)) or {"status": "complete"})
+    monkeypatch.setattr(sys, "argv", ["stch_eval", "--experiment", "experiment_01", "--cycle", selector])
+    trial.main()
+    assert calls[0][0] == (experiment, selector, "all")
+
+
+@pytest.mark.parametrize("failure", ["zero", "nan", "reordered"])
+def test_selected_external_predictions_reject_incomplete_or_misaligned_scores(external_prediction_run, monkeypatch, failure):
+    trial, experiment, _ = external_prediction_run
+
+    def score(context, rows, purpose):
+        predictions = rows.assign(**{c: 120.0 for c in trial.SCORE_COLUMNS})
+        if failure == "reordered":
+            return predictions.iloc[::-1]
+        predictions.loc[0, "hc50_um"] = 0.0 if failure == "zero" else np.nan
+        return predictions
+
+    monkeypatch.setattr(trial, "_external_score_rows", score)
+    with pytest.raises(ValueError):
+        trial.evaluate_experiment(experiment, "cycle_2")
+    assert not (experiment / "analysis/mic_hc50/mic_hc50_cycle_2.csv").exists()
+
+
+def test_selected_external_pending_run_reuses_retained_batches(tmp_path, monkeypatch):
+    from analysis import stch_eval as trial
+
+    context = {"root": tmp_path, "base": tmp_path, "config": {"external_evaluation": {
+        "query_batch_size": 1, "esampmic_model_dir": "models/mic",
+        "prott5_weights_path": "models/prott5/weights.bin"}}}
+    calls = []
+
+    def external(arguments):
+        output = Path(arguments[arguments.index("--output") + 1])
+        calls.append(output.name)
+        if "embed" in arguments:
+            output.write_bytes(b"retained embedding fixture")
+            return
+        source = Path(arguments[arguments.index("--input") + 1])
+        frame = pd.read_csv(source).assign(mic_sa_um=1.0, mic_ec_um=2.0, mic_pa_um=3.0)
+        frame.to_csv(output, index=False)
+
+    monkeypatch.setattr(trial, "_external_command", external)
+    sequences = ["ACDE", "FGHI", "KLMN", "PQRS", "TVWY", "ACDE"]
+    result = trial._external_query(context, sequences, kind="mic", purpose="cycle_0")
+    assert len(result) == 5
+    assert calls == ["embeddings.npy", "mic.csv", "embeddings.npy", "mic.csv"]
+    calls.clear()
+    # A crash before the cache's final rename leaves retained subprocess outputs.
+    (tmp_path / "external_mic_cache.csv").rename(tmp_path / "retained_cache.csv")
+    replayed = trial._external_query(context, sequences, kind="mic", purpose="cycle_0")
+    pd.testing.assert_frame_equal(replayed, result)
+    assert not calls
+    trial._external_query(context, sequences, kind="mic", purpose="cycle_0")
+    assert not calls

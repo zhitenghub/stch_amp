@@ -73,6 +73,31 @@ def test_split_guidance_shards_uses_fixed_boundaries():
     ]
 
 
+def test_historical_kernels_survive_parallel_progress_configuration(monkeypatch):
+    config = TchebycheffConfig(steps=1, min_steps=1, show_progress=True)
+    shard_config = replace(config, show_progress=False)
+    workers = _workers(2)
+    kernels = [object(), object()]
+    for worker, kernel in zip(workers, kernels):
+        worker.kernels[(shard_config, 2, False)] = kernel
+
+    monkeypatch.setattr(parallel, 'LatentGuidanceKernel',
+        lambda *args, **kwargs: pytest.fail('Must reuse the preserved historical kernel'))
+
+    def optimize(decoder, predictor, latents, lengths, passed_config, **kwargs):
+        index = int(decoder[-1])
+        assert passed_config == shard_config
+        assert kwargs['kernel'] is kernels[index]
+        return _fake_result(latents)
+
+    monkeypatch.setattr(parallel, 'optimize_latents', optimize)
+    result = optimize_latents_sharded(workers, np.zeros((4, 2), np.float32),
+        np.full(4, 4, np.int32), config, guidance_batch_size=2)
+    assert result.guidance.applied
+    for worker, kernel in zip(workers, kernels):
+        assert next(iter(worker.kernels.values())) is kernel
+
+
 @pytest.mark.parametrize("fail_one_shard", [False, True])
 def test_shards_preserve_scored_sequences_seeds_and_whole_batch_rollback(monkeypatch, fail_one_shard):
     def fake_optimize(decoder, predictor, latents, lengths, config, **kwargs):
@@ -150,6 +175,16 @@ def test_compiled_worker_reuse_preserves_parallel_results():
         assert next(iter(worker.kernels.values())) is kernel
         assert kernel.gradient.experimental_get_tracing_count() == 1
         assert kernel.evaluate.experimental_get_tracing_count() == 1
+
+    mixed_lengths = lengths.copy()
+    mixed_lengths[[1, 3, 4, 5]] = 0
+    mixed = optimize_latents_sharded(workers, latents, mixed_lengths, config, guidance_batch_size=3)
+    assert mixed.guidance.applied
+    empty = mixed_lengths == 0
+    np.testing.assert_array_equal(mixed.guidance.latents[empty], latents[empty])
+    assert all(sequence == '' for sequence, is_empty in zip(mixed.guidance.scored_sequences, empty) if is_empty)
+    restored = optimize_latents_sharded(workers, latents, lengths, config, guidance_batch_size=3)
+    np.testing.assert_allclose(restored.guidance.latents, changed.guidance.latents)
 
 
 def test_sharded_guidance_merges_by_input_order(monkeypatch):

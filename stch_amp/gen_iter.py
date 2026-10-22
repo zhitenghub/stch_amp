@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-from dataclasses import asdict, dataclass, fields, is_dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+
+from .config_io import to_jsonable as _jsonable
 
 from .generation.candidate_evaluator import EvaluationBatch
 from .generation.candidate_quality import (
@@ -58,27 +60,34 @@ ALL_CANDIDATE_COLUMNS = (
 )
 
 def _known_kwargs(cls: type, values: Mapping[str, Any]) -> dict[str, Any]:
+    values = dict(values)
+    # Current experiment snapshots still contain these former default switches.
+    retired_defaults = {
+        "RobustObjectiveConfig": {
+            "hc50_saturate_at_target": False,
+            "mic_guidance_aggregation": "smooth_worst",
+            "mic_uncertainty_gradient": True,
+        },
+        "FinalHarvestConfig": {"automatic_global_selection": False},
+        "IterationStopConfig": {"monitor_mode": "legacy", "monitor_queue_path": None},
+        "CandidateGenerationConfig": {
+            "species_resolved_high_performance": True, "feedback_composition_limits": True,
+        },
+    }
+    for name, expected in retired_defaults.get(cls.__name__, {}).items():
+        if name in values and (
+            type(values[name]) is not type(expected) or values[name] != expected
+        ):
+            raise ValueError(f"{cls.__name__}.{name} no longer supports {values[name]!r}.")
+        values.pop(name, None)
+    if cls.__name__ == "CandidateGenerationConfig":
+        values.pop("composition_signature_size", None)
+        values.pop("composition_pool_factor", None)
     names = {field.name for field in fields(cls)}
     unknown = sorted(set(values).difference(names))
     if unknown:
         raise ValueError(f"Unknown {cls.__name__} fields: {unknown}")
     return dict(values)
-
-
-def _jsonable(value: Any) -> Any:
-    if isinstance(value, np.ndarray):
-        return _jsonable(value.tolist())
-    if isinstance(value, np.generic):
-        return _jsonable(value.item())
-    if isinstance(value, float) and not np.isfinite(value):
-        return None
-    if is_dataclass(value):
-        return _jsonable(asdict(value))
-    if isinstance(value, Mapping):
-        return {str(key): _jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(item) for item in value]
-    return value
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -173,7 +182,7 @@ def _write_candidate_csv(
 
 
 def _write_scored_batch(
-    path: Path,
+    path: Path | None,
     batch: EvaluationBatch,
     quality_config: CandidateQualityConfig,
 ) -> dict[str, object]:
@@ -206,21 +215,22 @@ def _write_scored_batch(
         & uncertainty_mask
         & support_mask
     )
-    records: list[dict[str, object]] = []
-    for index, record in enumerate(batch.records):
-        annotated = dict(record)
-        annotated["target_property_rule_met"] = bool(property_mask[index])
-        annotated["mic_uncertainty_rule_met"] = bool(uncertainty_mask[index])
-        annotated["support_region_rule_met"] = bool(support_mask[index])
-        annotated["target_quality_candidate"] = bool(quality_mask[index])
-        records.append(annotated)
-    _write_candidate_csv(
-        path,
-        batch.sequences,
-        batch.objectives,
-        batch.constraint_violation,
-        records,
-    )
+    if path is not None:
+        records: list[dict[str, object]] = []
+        for index, record in enumerate(batch.records):
+            annotated = dict(record)
+            annotated["target_property_rule_met"] = bool(property_mask[index])
+            annotated["mic_uncertainty_rule_met"] = bool(uncertainty_mask[index])
+            annotated["support_region_rule_met"] = bool(support_mask[index])
+            annotated["target_quality_candidate"] = bool(quality_mask[index])
+            records.append(annotated)
+        _write_candidate_csv(
+            path,
+            batch.sequences,
+            batch.objectives,
+            batch.constraint_violation,
+            records,
+        )
     metrics: dict[str, object] = dict(
         summarize_proposal_quality(
             batch.objectives,
@@ -639,12 +649,10 @@ def _generate_vae_population_result(
                 )
         if len(unique) >= target_count:
             break
-    if not unique:
-        raise RuntimeError("Decoder did not produce any non-empty sequence.")
     selected_sequences = tuple(list(unique)[:target_count])
     selected_latents = np.stack(
         [unique[sequence][0] for sequence in selected_sequences]
-    )
+    ) if selected_sequences else np.empty((0, latent_dim), dtype=np.float32)
     selected_origins = tuple(unique[sequence][1] for sequence in selected_sequences)
     selected_preferences = np.asarray(
         [unique[sequence][2] for sequence in selected_sequences],
@@ -704,8 +712,6 @@ def generate_fixed_vae_samples(
     temperature: float,
     seed: int,
     loaded_decoder: object | None = None,
-    row_seeds: np.ndarray | Sequence[int] | None = None,
-    fixed_latents: np.ndarray | None = None,
 ) -> list[str]:
     if sample_count < 1:
         raise ValueError("sample_count must be positive.")
@@ -727,24 +733,16 @@ def generate_fixed_vae_samples(
                 "Requested sequence length exceeds Decoder output length."
             )
     rng = np.random.default_rng(seed)
-    latents = (
-        rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
-        if fixed_latents is None else np.asarray(fixed_latents, dtype=np.float32)
-    )
-    if latents.shape != (sample_count, latent_dim) or not np.isfinite(latents).all():
-        raise ValueError("fixed_latents must have finite shape [sample_count, latent_dim].")
+    latents = rng.normal(size=(sample_count, latent_dim)).astype(np.float32)
     logits = np.asarray(
         decoder.predict(latents, verbose=0),
         dtype=np.float32,
     )[:, :max_length, :]
     lengths = infer_decoder_lengths(logits)
-    decoder_arguments = {
-        "temperature": temperature,
-        "seed": int(rng.integers(0, 2**31 - 1)),
-    }
-    if row_seeds is not None:
-        decoder_arguments["row_seeds"] = row_seeds
-    sequences = sample_decoder(decoder, latents, lengths, **decoder_arguments)
+    sequences = sample_decoder(
+        decoder, latents, lengths,
+        temperature=temperature, seed=int(rng.integers(0, 2**31 - 1)),
+    )
     if len(sequences) != sample_count:
         raise RuntimeError("Decoder returned an incomplete fixed sample.")
     return sequences
@@ -811,11 +809,15 @@ def _write_guidance_history(
         writer.writerows(history)
 
 
-def run_pipeline(config_path: str | Path) -> dict[str, object]:
+def run_pipeline(config_path: str | Path, *, resume: bool = False,
+                 resume_check: bool = False, resume_prepare: bool = False) -> dict[str, object]:
     """Run the current Tchebycheff-guided short-peptide pipeline."""
 
     from .generation.pipeline import run_pipeline as run_generation_pipeline
 
+    if resume or resume_check or resume_prepare:
+        return run_generation_pipeline(config_path, resume=resume, resume_check=resume_check,
+                                       resume_prepare=resume_prepare)
     return run_generation_pipeline(config_path)
 
 
@@ -833,6 +835,9 @@ def main() -> None:
         "--harvest-only-from", type=Path,
         help="Completed experiment root; reuse its best checkpoint without training.",
     )
+    parser.add_argument('--resume', action='store_true', help='Recover complete history and restart the interrupted outer cycle.')
+    parser.add_argument('--resume-check', action='store_true', help='Read-only inspection of recovery inputs; no GPU work.')
+    parser.add_argument('--resume-prepare', action='store_true', help='Build and validate resume checkpoints without advancing generation.')
     parser.add_argument("--harvest-output", type=Path, help="New output directory for harvest-only mode.")
     parser.add_argument("--harvest-sampling", choices=("global", "mixed"), default="mixed")
     parser.add_argument("--harvest-target-count", type=int)
@@ -845,13 +850,24 @@ def main() -> None:
     parser.add_argument("--activity-config", type=Path)
     parser.add_argument("--final-seed", type=int, default=194297)
     args = parser.parse_args()
+    if args.resume or args.resume_check or args.resume_prepare:
+        if (args.activity_from is not None or args.harvest_only_from is not None
+            or args.harvest_output is not None or args.harvest_sampling != 'mixed'
+            or args.harvest_target_count is not None or args.harvest_seed is not None
+            or args.harvest_max_proposals is not None or args.checkpoint_dir is not None
+            or args.output_dir is not None or args.activity_stage != 'all'
+            or args.activity_config is not None or args.final_seed != 194297):
+            parser.error('Resume options cannot be combined with harvest or activity sampling.')
+        print(json.dumps(run_pipeline(args.config, resume=args.resume, resume_check=args.resume_check,
+                                      resume_prepare=args.resume_prepare), indent=2))
+        return
     if args.activity_from is not None:
         if (args.harvest_only_from is not None or args.harvest_output is not None
             or args.harvest_sampling != "mixed" or args.harvest_target_count is not None
             or args.harvest_seed is not None or args.harvest_max_proposals is not None):
             parser.error("Frozen activity sampling cannot be combined with harvest options.")
         from .generation.pipeline import generate_activity_batch
-        output = args.output_dir or args.activity_from / "analysis/measured_activity/full_10000"
+        output = args.output_dir or args.activity_from / "analysis/final_10000"
         result = generate_activity_batch(args.activity_from, output, checkpoint_dir=args.checkpoint_dir,
                                         seed=args.final_seed, stage=args.activity_stage,
                                         activity_config=args.activity_config)

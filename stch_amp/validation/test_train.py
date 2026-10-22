@@ -176,10 +176,12 @@ def test_measured_preparation_consumes_master_seed_and_is_repeatable(tmp_path, m
         "activity_training": 7733, "activity_split": 7747,
         "activity_resampling": 7847, "ordinary_resampling": 7848,
     }
-    assert recorded == [expected["activity_resampling"], expected["activity_resampling"],
-                        expected["ordinary_resampling"]]
+    assert recorded == [expected["activity_resampling"], expected["ordinary_resampling"]]
     assert cfg["training"]["seed"] == expected["activity_training"]
     assert cfg["training"]["initial_decoder_path"] == "iteration_decoder.keras"
+    assert cfg["training"]["initial_encoder_path"] == "iteration_encoder.keras"
+    assert cfg["training"]["epochs"] == 6
+    assert cfg["training"]["snapshot_epochs"] == [1, 3, 6]
     assert expected["activity_split"] <= result["family_split_seed"] < expected["activity_split"] + 100
     assert result["generator_master_seed"] == master_seed
     assert result["generator_stage_seeds"] == (expected if master_seed is not None else {})
