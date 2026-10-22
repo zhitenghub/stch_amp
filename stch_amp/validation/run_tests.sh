@@ -16,5 +16,15 @@ if [[ "${CONDA_DEFAULT_ENV:-}" != "iter" ]]; then
   exit 1
 fi
 
+export LD_LIBRARY_PATH="$(python - <<'PY_CUDA'
+import os
+import sysconfig
+from pathlib import Path
+paths = [str(path) for path in sorted((Path(sysconfig.get_path("purelib")) / "nvidia").glob("*/lib"))]
+paths.extend(path for path in os.environ.get("LD_LIBRARY_PATH", "").split(":") if path)
+print(":".join(dict.fromkeys(paths)))
+PY_CUDA
+)"
+
 cd "${REPOSITORY_DIR}"
 python -m pytest -q "${PROJECT_DIR}/validation"

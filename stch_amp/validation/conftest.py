@@ -3,6 +3,15 @@
 import pytest
 
 
+def pytest_configure():
+    """Initialize GPUs before collection and use full float32 for gradient checks."""
+    import tensorflow as tf
+    from stch_amp.reproducibility import configure_visible_gpus
+
+    configure_visible_gpus(tf)
+    tf.config.experimental.enable_tensor_float_32_execution(False)
+
+
 @pytest.fixture(scope="session")
 def four_gpu_strategy():
     """Reuse one collective group, as the production generation process does."""

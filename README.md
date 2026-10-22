@@ -10,7 +10,7 @@ Prepare the `iter` and `mic_hc50` Conda environments and the required datasets a
 cd <redacted-local-path>
 source <redacted-local-path>
 conda activate iter
-export CUDA_VISIBLE_DEVICES=0,1,2,3
+export CUDA_VISIBLE_DEVICES=0,1
 
 # Check inputs and preview the pipeline.
 bash stch_amp/run.sh --seed 17 --dry-run
@@ -20,6 +20,17 @@ bash stch_amp/run.sh --seed 17
 ```
 
 Each run automatically creates a new experiment under `outputs/experiment_NN/`. Configuration files are in `stch_amp/configs/`.
+
+The run and test scripts automatically add
+the active environment's NVIDIA shared libraries to `LD_LIBRARY_PATH`.
+To run validation after activating `iter`:
+
+```bash
+bash stch_amp/validation/run_tests.sh
+```
+
+GPU memory growth is initialized before test collection. Tests disable TF32
+for the strict gradient comparisons.
 
 To resume an interrupted experiment after activating `iter` and selecting the
 same GPUs as the original run:
@@ -41,6 +52,9 @@ Runs without an explicit master seed retain the saved stage configuration and
 the original default final-sampling seed.
 If a verified historical kernel was preserved for an older experiment, it is
 used only for that historical replay; new cycles use the current code.
+
+When reusing predictors from a copied project, recorded artifact paths are
+relocated to the current project and their checksums are verified.
 
 ## 固定万条候选与模型留存
 

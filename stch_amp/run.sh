@@ -122,6 +122,17 @@ for executable in python conda; do
   fi
 done
 
+# TensorFlow must find the CUDA libraries installed in the active environment.
+export LD_LIBRARY_PATH="$(python - <<'PY_CUDA'
+import os
+import sysconfig
+from pathlib import Path
+paths = [str(path) for path in sorted((Path(sysconfig.get_path("purelib")) / "nvidia").glob("*/lib"))]
+paths.extend(path for path in os.environ.get("LD_LIBRARY_PATH", "").split(":") if path)
+print(":".join(dict.fromkeys(paths)))
+PY_CUDA
+)"
+
 if [[ -n "${MASTER_SEED}" ]]; then
   seed_values="$(python - "${MASTER_SEED}" <<'PY_SEED'
 import sys

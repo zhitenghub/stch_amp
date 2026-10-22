@@ -258,19 +258,29 @@ def prepare_predictor_run(
     output = Path(output_root).resolve()
     config, base = load_config(generation_config)
     relocations: dict[str, str] = {}
+    recorded_base: Path | None = None
 
     def artifact(value: str | Path) -> Path:
         original = resolve_path(base, value)
+        resolved = original
+        if recorded_base is not None and recorded_base != base and run.is_relative_to(base):
+            # Selecting a copied run binds its artifacts to the copied project,
+            # even when the original project is still accessible on this node.
+            try:
+                resolved = base / original.relative_to(recorded_base)
+            except ValueError:
+                pass
         try:
-            archived = base / "backup" / original.relative_to(base / "outputs")
+            archived = base / "backup" / resolved.relative_to(base / "outputs")
         except ValueError:
-            return original
-        # A selected archived run must not accidentally load a newly created
-        # outputs/experiment_01 in place of its original source experiment.
-        if archived.exists() and (run.is_relative_to(base / "backup") or not original.exists()):
-            relocations[str(original)] = str(archived)
-            return archived
-        return original
+            pass
+        else:
+            # A selected archived run must not load a new outputs/experiment_01.
+            if archived.exists() and (run.is_relative_to(base / "backup") or not resolved.exists()):
+                resolved = archived
+        if resolved != original:
+            relocations[str(original)] = str(resolved)
+        return resolved
 
     if config.get("rank_correction", {}).get("enabled", False):
         raise ValueError("Rank correction is retired; use internal frozen-ProtT5 predictions.")
@@ -302,7 +312,7 @@ def prepare_predictor_run(
             raise FileNotFoundError("Missing ProtT5 training inputs: " + ", ".join(missing))
     else:
         summary = read_json(run / "training_summary.json")
-        runtime, _ = load_config(run / "generation_config.json")
+        runtime, recorded_base = load_config(run / "generation_config.json")
         source = artifact(summary["source_experiment"])
         mic_metadata = artifact(summary["mic_metadata"])
         metadata = read_json(mic_metadata)
