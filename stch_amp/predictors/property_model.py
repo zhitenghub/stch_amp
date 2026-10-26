@@ -43,7 +43,7 @@ DEFAULT_SPECIES = (
 
 @dataclass(frozen=True)
 class RobustObjectiveConfig:
-    """Fixed-scale, smooth, uncertainty-aware property objectives."""
+    """Fixed MIC reference/scale and a smooth, saturating HC50 target loss."""
 
     mic_target_um: float = 10.0
     hc50_target_um: float = 100.0
@@ -54,6 +54,7 @@ class RobustObjectiveConfig:
     hc50_scale: float = 1.0
     target_softplus_temperature: float = 0.2
     mic_worst_temperature: float = 0.05
+    mic_reference_log10: float = 0.0
 
     def __post_init__(self) -> None:
         for name in (
@@ -68,6 +69,8 @@ class RobustObjectiveConfig:
             value = float(getattr(self, name))
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and non-negative.")
+        if not math.isfinite(self.mic_reference_log10):
+            raise ValueError("mic_reference_log10 must be finite.")
         if (
             isinstance(self.support_k, bool)
             or not isinstance(self.support_k, Integral)
@@ -84,7 +87,7 @@ def smooth_target_loss(log_gap: tf.Tensor, *, scale: float, temperature: float) 
 
 
 def smooth_worst_log_gap(gaps: tf.Tensor, *, temperature: float) -> tf.Tensor:
-    """Smooth the worst of S log10 MIC target gaps; equal gaps stay unchanged."""
+    """Smooth the worst of S log10 MIC values or gaps; equal values stay unchanged."""
     values = tf.convert_to_tensor(gaps)
     tau = tf.cast(temperature, values.dtype)
     species_count = tf.cast(tf.shape(values)[1], values.dtype)
@@ -1275,7 +1278,7 @@ class DifferentiablePropertyPredictor:
         probabilities: tf.Tensor,
         lengths: tf.Tensor,
     ) -> dict[str, tf.Tensor]:
-        """Return raw predictions and robust bounded objective components."""
+        """Return raw predictions, linear MIC loss and saturating HC50 loss."""
 
         mic_inputs = probabilities
         if getattr(self, "_prott5_client", None) is not None:
@@ -1350,23 +1353,19 @@ class DifferentiablePropertyPredictor:
             hc50_log.dtype,
         ) * hc50_log_uncertainty
 
-        mic_target = tf.cast(
-            math.log10(self.objective_config.mic_target_um),
-            mic_log.dtype,
-        )
         hc50_target = tf.cast(
             math.log10(self.objective_config.hc50_target_um),
             hc50_log.dtype,
         )
-        mic_gap = smooth_worst_log_gap(
-            objective_robust_mic_log - mic_target,
+        worst_mic_log = smooth_worst_log_gap(
+            objective_robust_mic_log,
             temperature=self.objective_config.mic_worst_temperature,
         )
-        mic_target_loss = smooth_target_loss(
-            mic_gap,
-            scale=self.objective_config.mic_scale,
-            temperature=self.objective_config.target_softplus_temperature,
-        )
+        # The calibrated reference is fixed; improving past it must not clip
+        # the MIC objective or remove its gradient.
+        mic_target_loss = (
+            worst_mic_log - tf.cast(self.objective_config.mic_reference_log10, mic_log.dtype)
+        ) / tf.cast(self.objective_config.mic_scale, mic_log.dtype)
         hc50_log_gap = hc50_target - robust_hc50_log
         hc50_target_loss = smooth_target_loss(
             hc50_log_gap,
@@ -1431,7 +1430,7 @@ class DifferentiablePropertyPredictor:
         hc50_manifest_path: str | Path,
         minimum_scale: float = 0.1,
     ) -> dict[str, object]:
-        """Fit once on validation sequences, before tracing or candidate caching.
+        """Fit the MIC reference and both scales once, before tracing or caching.
 
         Each objective uses its own validation split. Sequences present in
         either test split or the same objective's training split are excluded.
@@ -1485,10 +1484,20 @@ class DifferentiablePropertyPredictor:
             if len(sequences) < 2:
                 raise ValueError(f"Insufficient eligible {name} validation sequences for IQR.")
             predictions = self.predict(sequences)
-            values = (
-                predictions.robust_broad_log10_mic if name == "mic"
-                else predictions.robust_log10_hc50
-            )
+            if name == "mic":
+                mic_values = np.asarray(predictions.robust_log10_mic_by_species, dtype=np.float32)
+                if mic_values.ndim != 2 or mic_values.shape[0] != len(sequences):
+                    raise ValueError("MIC calibration predictions must align with sequences and species.")
+                if not np.isfinite(mic_values).all():
+                    raise ValueError("Non-finite mic calibration predictions.")
+                values = smooth_worst_log_gap(
+                    tf.gather(mic_values, self._objective_species_indices, axis=1),
+                    temperature=self.objective_config.mic_worst_temperature,
+                ).numpy()
+            else:
+                values = np.asarray(predictions.robust_log10_hc50)
+            if values.shape != (len(sequences),):
+                raise ValueError(f"{name} calibration predictions must align with sequences.")
             if not np.isfinite(values).all():
                 raise ValueError(f"Non-finite {name} calibration predictions.")
             q25, q75 = np.quantile(values, [0.25, 0.75])
@@ -1504,11 +1513,15 @@ class DifferentiablePropertyPredictor:
                 "calibration_count": len(sequences),
                 "sequence_sha256": sha256("\n".join(sequences).encode()).hexdigest(),
                 "q25": float(q25), "q75": float(q75), "iqr": iqr,
+                "minimum": float(np.min(values)),
                 "scale": scales[name], "scale_floor_applied": iqr < minimum_scale,
                 "sequences": sequences,
             }
+        mic_reference = details["mic"]["minimum"] - scales["mic"]
+        details["mic"]["reference_log10"] = mic_reference
         self.objective_config = replace(
             self.objective_config, mic_scale=scales["mic"], hc50_scale=scales["hc50"],
+            mic_reference_log10=mic_reference,
         )
         self.cache_signature["robust_objectives"] = asdict(self.objective_config)
         # Calibration provenance is part of the candidate-cache identity.
@@ -1517,7 +1530,7 @@ class DifferentiablePropertyPredictor:
             for name, detail in details.items()
         }
         self.objective_calibration = {
-            "method": "property-specific validation robust-log10 prediction IQR",
+            "method": "validation smooth-worst MIC minimum-minus-IQR reference and MIC/HC50 IQR scales",
             "minimum_scale": minimum_scale,
             "objectives": asdict(self.objective_config),
             "calibration": details,
@@ -1530,7 +1543,7 @@ class DifferentiablePropertyPredictor:
         probabilities: tf.Tensor,
         lengths: tf.Tensor,
     ) -> tf.Tensor:
-        """Return robust, fixed-scale Softplus minimization objectives."""
+        """Return fixed-reference linear MIC and smooth HC50 minimization objectives."""
 
         return self.objective_components(probabilities, lengths)["objectives"]
 

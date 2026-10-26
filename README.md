@@ -1,94 +1,51 @@
-# STCH-AMP
+使用的是旧内部预测器，无微调，4000的前后对比，0.002的STCH阈值。
 
-STCH-AMP is an iterative framework for antimicrobial peptide generation. It combines a Transformer-based generator with smooth Tchebycheff-guided latent optimization and feedback training to improve predicted antimicrobial activity and reduce hemolytic toxicity.
+## 正式训练与生成
 
-## How to Run
-
-Prepare the `iter` and `mic_hc50` Conda environments and the required datasets and pretrained models. See [SETUP.md](SETUP.md) for environment setup instructions.
+在项目根目录运行：
 
 ```bash
-cd <redacted-local-path>
-source <redacted-local-path>
 conda activate iter
-export CUDA_VISIBLE_DEVICES=0,1
-
-# Check inputs and preview the pipeline.
-bash stch_amp/run.sh --seed 17 --dry-run
-
-# Run the complete pipeline.
-bash stch_amp/run.sh --seed 17
+# 默认重新训练内部预测器和 VAE，然后执行02策略的迭代生成。
+bash stch_amp/run.sh --experiment experiment_XX
+# 显式复用已保存的02内部预测器；VAE仍重新训练。
+bash stch_amp/run.sh --experiment experiment_XX \
+  --predictor-run external/models/internal_predictors/experiment_best
+# 只读预检，不启动训练或写入实验输出。
+bash stch_amp/run.sh --experiment experiment_XX --dry-run
+# 从已提交的迭代状态恢复，使用该实验保存的配置与种子。
+bash stch_amp/run.sh --experiment experiment_XX --resume
 ```
 
-Each run automatically creates a new experiment under `outputs/experiment_NN/`. Configuration files are in `stch_amp/configs/`.
+`experiment_XX` 替换为新的实验名；也可省略 `--experiment` 自动分配编号。
+默认主种子为1688，`--seed` 可覆盖。每轮收集10000条合规候选，按原有规则选取2000条反馈并更新VAE；
+保留STCH引导、多样性约束、固定监测与停止条件。默认重新训练的预测器采用02相同的训练配置。
+最佳轮次是在合格轮次中固定样本STCH损失最低者，不固定为第24轮，外部预测器不参与选择。
 
-This node has two RTX 5070 Ti GPUs. The run and test scripts automatically add
-the active environment's NVIDIA shared libraries to `LD_LIBRARY_PATH`.
-To run validation after activating `iter`:
+MIC目标使用三种菌保守`log10(MIC)`预测（均值加不确定性）的平滑最差值`m`，
+`F1 = (m - mic_reference_log10 + MIC分布外惩罚) / mic_scale`。
+MIC不使用softplus或截断；10 μM仅用于达标统计，继续降低MIC始终改善其自身目标。
+HC50保留以100 μM为目标的softplus损失，超过目标后推动力逐渐减弱。
+实验开始时，仅用现有隔离规则允许的验证序列校准：MIC尺度为`max(IQR(m), 0.1)`，
+参考点为`min(m) - mic_scale`；HC50尺度沿用保守`log10(HC50)`的验证集IQR。
+参考点和尺度随`intermediate/objective_calibration.json`保存，整次实验及恢复期间冻结；
+归一化后STCH仍使用`(0, 0)`，候选优于参考点时允许F1为负。
+STCH温度、五组偏好、更新门槛和停止条件保持原值。新目标需使用新实验目录，
+可复用已有预测器权重，但不混用旧目标的缓存或直接比较两种目标的STCH分数。
 
-```bash
-bash stch_amp/validation/run_tests.sh
-```
+迭代结束后不再额外活性微调或重新采样。`generation/final_candidates.csv` 是最佳轮次
+`intermediate/cycles/cycle_NNN/candidates_10000.csv` 的完整副本，两者SHA256一致；
+`final_candidates.fasta` 保持相同序列和顺序。`best_checkpoint.json`、`final_candidates.json`
+及 `run_summary.json` 记录来源、模型权重轮次、候选数量与哈希。
+没有合格最佳轮次或候选不完整时明确失败，不回退到最后一轮或补采样。
 
-GPU memory growth is initialized before test collection. Tests disable TF32
-for the strict gradient comparisons.
+02内部预测器保存在 `external/models/internal_predictors/experiment_best/`，包含六个模型、
+第3轮LoRA适配器、必要元数据、支持集、划分清单和配置；`manifest.json` 记录来源及哈希。
+加载不依赖02实验目录，仍依赖项目共享的 `external/esampmic/prot_t5_xl_half_uniref50_enc/`
+和 `mic_hc50` 环境。指定 `--predictor-run` 后校验失败即报错，不自动重训。
+该模型目录由项目的 `external/` 忽略规则管理，备份项目时需同时保留这些资产。
 
-To resume an interrupted experiment after activating `iter` and selecting the
-same GPUs as the original run:
-
-```bash
-bash stch_amp/run.sh --resume --experiment experiment_02 --dry-run
-bash stch_amp/run.sh --resume --experiment experiment_02
-```
-
-The saved seed is reused. Recovery retains completed cycles, restores candidate
-history and stopping counters, archives the incomplete cycle, and restarts that
-cycle before continuing fine-tuning and final sampling. It does not repeat VAE
-pretraining or predictor training. Complete cycle checkpoints are saved under
-`intermediate/resume/`. Older runs rebuild and verify their full history from
-the ordered prediction cache; batches with cache hits are replayed with their
-original seeds. Recovery refuses changed or inconsistent inputs.
-If a verified historical kernel was preserved for an older experiment, it is
-used only for that historical replay; new cycles use the current code.
-
-## 固定万条候选与模型留存
-
-新配置通过 `generation.fixed_candidate_count=10000` 启用固定候选流程。
-每轮按生成顺序收满一万条基础合规、去重且满足入池相似性要求的序列；
-`max_proposals` 仅用于旧流程，不限制新流程的原始生成数量。
-五组偏好各选当前200、历史200条用于反馈；历史不足由同组当前候选补齐。
-已启动微调的序列永久消耗，即使模型未采用也不再次用于反馈。
-
-每轮保存 `candidates_10000.csv`（11列）、`feedback_1000.csv`（当前反馈，13列）、
-`feedback_2000.csv`（完整反馈，13列）和持续更新的 `summary.json`。
-首轮及历史补缺时，`feedback_1000.csv` 的实际行数可能超过1000。
-实际微调轮次的 `vae_update/encoder.keras`、`decoder.keras` 均保留；
-未采用的模型也保留，未执行微调的轮次记录其沿用的模型路径。
-原有实验和模型不清理、不覆盖。完整预测保存在SQLite缓存中，精简CSV依赖该缓存恢复完整属性。
-
-基础列为 `sequence,length,mic_ec_um,mic_pa_um,mic_sa_um,hc50_um,pref_group,F1,F2,stch_score,mean_stch_score`。
-MIC和HC50单位为μM，偏好组为0–4；反馈表追加 `feedback_source,source_cycle`。
-`stch_score` 用于所属组择优，`mean_stch_score` 是同一候选按全部偏好计算后的均分，供统一评价。
-
-正式最终流程保持“最佳迭代模型 → 实测活性数据额外微调6个epoch → epoch_006采样”。
-终末训练保留第1、3、6个epoch的encoder/decoder快照，迭代最佳模型指针保持独立。
-最终结果位于 `analysis/measured_activity/full_10000/`：`cohorts.csv`、`cohorts.fasta`、
-`generation.json` 及必要输入签名、预测缓存和恢复状态。
-最终无偏好引导，CSV去掉 `pref_group,stch_score` 后为9列；先确定全部序列，再预测和评分，
-不按分数筛选、重排或去掉最终采样中的重复序列。新策略不另行导出累计候选大表和直接采样万条表。
-
-以下命令由用户手动运行，先激活 `iter` 环境：
-
-```bash
-# 自动选择新实验编号，复用已有预测器；仍按现有流程预训练本次VAE。
-bash stch_amp/run.sh --seed 17 --predictor-run outputs/experiment_01/training/properties --dry-run
-bash stch_amp/run.sh --seed 17 --predictor-run outputs/experiment_01/training/properties
-# 将编号换成上一步实际创建的实验编号。
-# 仅在实验中断、需要恢复时执行。
-bash stch_amp/run.sh --resume --experiment experiment_02
-python analysis/plot_stch_score.py --experiment 02
-```
-
-复制项目后，预测器复用会将保存配置中的旧项目根目录映射到当前项目，
-并继续校验模型和 LoRA 权重。原实验文件不改写。
-当前复制的 `experiment_01` 已完成34轮迭代并收敛，可按上述命令复用其预测器。
-`--resume` 用于恢复未完成的实验；跨节点迁移旧实验的完整恢复状态仍需单独校验。
+训练后在 `mic_hc50` 环境执行 `python -m analysis.stch_eval --config XX-final`，
+评估正式交付的同一批10000条序列，使用现有图4绘图工具分析结果。
+内部预测值与外评结果分开保存。详细命令与历史实验兼容规则见 [analysis/README.md](analysis/README.md)。
+旧额外微调与采样功能仍可单独调用，不属于默认流程。

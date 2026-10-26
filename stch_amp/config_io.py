@@ -41,7 +41,7 @@ def to_jsonable(
     return value
 
 
-def derive_generator_seeds(master_seed: int) -> dict[str, int]:
+def derive_generator_seeds(master_seed: int, *, include_activity: bool = True) -> dict[str, int]:
     """Stable stage offsets; predictor training seeds are deliberately excluded."""
     if isinstance(master_seed, bool) or not isinstance(master_seed, int) or not 0 <= master_seed < 2**31:
         raise ValueError("Generator master seed must be an integer in [0, 2147483647].")
@@ -50,8 +50,10 @@ def derive_generator_seeds(master_seed: int) -> dict[str, int]:
         "activity_training", "activity_split", "activity_resampling",
         "ordinary_resampling", "final_sampling",
     )
+    if not include_activity:
+        names = names[:5]
     seeds = {name: (master_seed + offset) % 2**31 for offset, name in enumerate(names)}
-    if seeds["final_sampling"] in RESERVED_FINAL_SAMPLING_SEEDS:
+    if include_activity and seeds["final_sampling"] in RESERVED_FINAL_SAMPLING_SEEDS:
         raise ValueError("Master seed derives a reserved pilot final-sampling seed; choose another master seed.")
     return seeds
 
@@ -206,9 +208,10 @@ def prepare_predictor_run(
     from the predictor's source experiment. Generated config paths always point
     to this experiment's freshly trained VAE and copied property manifests.
     """
-    seeds = derive_generator_seeds(master_seed) if master_seed is not None else None
-    if seeds is not None and (vae_config is None or activity_config is None):
-        raise ValueError("Seeded full runs require both VAE and measured-activity config templates.")
+    seeds = (derive_generator_seeds(master_seed, include_activity=activity_config is not None)
+             if master_seed is not None else None)
+    if seeds is not None and vae_config is None:
+        raise ValueError("Seeded full runs require a VAE config template.")
     run = Path(predictor_run).resolve() if predictor_run is not None else None
     output = Path(output_root).resolve()
     config, base = load_config(generation_config)
@@ -266,6 +269,19 @@ def prepare_predictor_run(
         if missing:
             raise FileNotFoundError("Missing ProtT5 training inputs: " + ", ".join(missing))
     else:
+        manifest_path = run / "manifest.json"
+        if manifest_path.exists():
+            manifest = read_json(manifest_path)
+            if manifest.get("protocol") != "internal_predictor_bundle_v1":
+                raise ValueError("Unsupported internal predictor bundle protocol.")
+            for name, record in manifest["files"].items():
+                path = (run / name).resolve()
+                if not path.is_relative_to(run) or file_digest(path) != record["sha256"]:
+                    raise ValueError(f"Predictor bundle checksum mismatch: {name}")
+            for name, digest in manifest["shared_files"].items():
+                path = (base / name).resolve()
+                if not path.is_relative_to(base) or file_digest(path) != digest:
+                    raise ValueError(f"Shared ProtT5 asset checksum mismatch: {name}")
         summary = read_json(run / "training_summary.json")
         runtime, recorded_base = load_config(run / "generation_config.json")
         source = artifact(summary["source_experiment"])
@@ -281,7 +297,9 @@ def prepare_predictor_run(
             property_dir / "mic_metadata.json": mic_metadata,
             property_dir / "hc50_metadata.json": artifact(summary["hc50_metadata"]),
             property_dir / "property_support.npz": artifact(summary["support_artifact"]),
-            **{property_dir / name: source / "training/properties" / name
+            **{property_dir / name: (artifact(summary[name.removesuffix(".csv")])
+                                    if name.removesuffix(".csv") in summary
+                                    else source / "training/properties" / name)
                for name in ("mic_split_manifest.csv", "hc50_split_manifest.csv")},
         }
         models = {kind: [str(artifact(p)) for p in summary[f"{kind}_models"]]
@@ -319,9 +337,10 @@ def prepare_predictor_run(
         support_path=str(property_dir / "property_support.npz"),
     )
     for key, default in (("prott5_dtype", "float32"),
-                         ("prott5_microbatch", 16),
                          ("prott5_matmul_precision", "highest")):
         predictor[key] = runtime["predictor"].get(key, default)
+    # Microbatch is this run's memory setting, not a frozen predictor property.
+    predictor.setdefault("prott5_microbatch", 8)
     predictor["objective_calibration"].update(
         mic_manifest_path=str(property_dir / "mic_split_manifest.csv"),
         hc50_manifest_path=str(property_dir / "hc50_split_manifest.csv"),
@@ -352,7 +371,8 @@ def prepare_predictor_run(
         "predictors_reused": run is not None, "predictor_training_repeated": run is None,
         "relocated_paths": relocations,
         "master_seed": master_seed, "stage_seeds": seeds,
-        "final_seed": seeds["final_sampling"] if seeds is not None else 194297,
+        "final_seed": seeds.get("final_sampling") if seeds is not None else (
+            194297 if activity_config is not None else None),
     }
     setup_path = output / "intermediate/reproducibility" / ("reused_inputs.json" if run is not None else "predictor_training.json")
     if write:

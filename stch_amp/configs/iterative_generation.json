@@ -13,7 +13,7 @@
     "max_cycles": 60,
     "patience": 5,
     "monitor_sample_count": 4000,
-    "monitor_seed": 31,
+    "monitor_seed": 1692,
     "min_tchebycheff_loss_decrease": 0.002,
     "min_final_candidates": 1
   },
@@ -24,7 +24,8 @@
     "temperature": 0.85,
     "latent_center_count": 256,
     "local_fraction": 0.5,
-    "local_scale": 0.35
+    "local_scale": 0.35,
+    "metadata_path": "${AMP_OUTPUT_ROOT}/training/vae/vae_metadata.json"
   },
   "predictor": {
     "objective_calibration": {
@@ -33,9 +34,9 @@
       "minimum_scale": 0.1
     },
     "mic_model_paths": [
-      "${AMP_OUTPUT_ROOT}/training/properties/mic_model_seed_29.keras",
-      "${AMP_OUTPUT_ROOT}/training/properties/mic_model_seed_47.keras",
-      "${AMP_OUTPUT_ROOT}/training/properties/mic_model_seed_71.keras"
+      "${AMP_OUTPUT_ROOT}/training/properties/prott5_baseline/mic_model_seed_29.keras",
+      "${AMP_OUTPUT_ROOT}/training/properties/prott5_baseline/mic_model_seed_47.keras",
+      "${AMP_OUTPUT_ROOT}/training/properties/prott5_baseline/mic_model_seed_71.keras"
     ],
     "mic_metadata_path": "${AMP_OUTPUT_ROOT}/training/properties/mic_metadata.json",
     "hc50_model_paths": [
@@ -53,7 +54,10 @@
       "ood_penalty_weight": 0.25,
       "support_k": 5,
       "mic_worst_temperature": 0.05
-    }
+    },
+    "prott5_dtype": "float32",
+    "prott5_microbatch": 8,
+    "prott5_matmul_precision": "highest"
   },
   "constraints": {
     "min_length": 1,
@@ -94,7 +98,7 @@
     "preferred_max_length": 30,
     "composition_cluster_count": 8,
     "composition_reference_path": "data/dbaasp.json",
-    "seed": 2029,
+    "seed": 1689,
     "high_performance_feedback_count": 0
   },
   "final_harvest": {
@@ -150,7 +154,7 @@
     "distance_weight": 0.1,
     "max_rms_displacement": 0.5,
     "decoder_temperature": 0.85,
-    "seed": 57,
+    "seed": 1690,
     "show_progress": true
   },
   "vae_update": {
@@ -166,7 +170,7 @@
     "fixed_feedback_count": 2000,
     "historical_candidate_fraction": 0.5,
     "validation_fraction": 0.1,
-    "seed": 27,
+    "seed": 1691,
     "temperature": 0.85,
     "diagnostic_samples": 256,
     "min_kl_per_dimension": 0.0001,

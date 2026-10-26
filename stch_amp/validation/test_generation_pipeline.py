@@ -8,8 +8,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from analysis.stch_eval import _external_query as retained_external_query
+
 import stch_amp.generation.pipeline as pipeline
 from stch_amp.gen_iter import VAEPopulationResult
+from stch_amp.generation.candidate_io import export_best_candidates, validate_final_candidates
 from stch_amp.generation.candidate_quality import CandidateQualityConfig
 from stch_amp.generation.candidate_selection import (
     CandidateGenerationConfig,
@@ -1214,12 +1217,15 @@ def test_external_scoring_backfills_duplicate_sequences_and_retains_invalid_rows
             values[column] = 5. if kind == 'mic' else 120.
         return values
     monkeypatch.setattr(trial, '_external_query', query)
-    rows = pd.DataFrame({'sample_id': ['a', 'b', 'c', 'd'], 'sequence': ['ACDE', 'ACDE', 'FGHI', 'R']})
+    rows = pd.DataFrame({'row_number': [1, 2, 3, 4], 'sequence': ['ACDE', 'ACDE', 'FGHI', 'R'],
+                         'length': [4, 4, 4, 1]})
     scored = trial._external_score_rows({}, rows, 'synthetic')
-    assert scored['sample_id'].tolist() == rows['sample_id'].tolist()
+    pd.testing.assert_frame_equal(scored[rows.columns], rows)
     assert len(scored) == 4
     assert scored['scored'].tolist() == [True, True, True, False]
     assert scored.loc[0, 'mic_sa_um'] == scored.loc[1, 'mic_sa_um']
+    with pytest.raises(ValueError, match='row_number must be unique'):
+        trial._external_score_rows({}, rows.assign(row_number=1), 'synthetic')
 
 
 def test_harvest_source_rejects_changed_vae_independently_of_predictors(frozen_harvest_source):
@@ -1241,25 +1247,12 @@ def test_harvest_source_rejects_changed_vae_independently_of_predictors(frozen_h
 def test_evaluation_cli_rejects_training_stage(monkeypatch):
     import sys
     from analysis import stch_eval as trial
-    monkeypatch.setattr(sys,'argv',['eval','--experiment-dir','.','--stage','train'])
+    monkeypatch.setattr(sys,'argv',['eval','--config','third','--stage','train'])
     with pytest.raises(SystemExit) as error:
         trial.main()
     assert error.value.code == 2
 
 
-def test_iteration_scoring_uses_unique_query_ids_and_keeps_all_pairing_rows(monkeypatch):
-    from analysis import stch_eval as trial
-    rows=pd.DataFrame({'arm':['raw','guided','raw','guided'],'sample_id':['a','a','b','b'],
-        'sequence':['AAK','AAK','LLK','RRK']})
-    def score(context,queries,purpose):
-        assert queries.sample_id.is_unique
-        assert len(queries)==4 and queries.sequence.tolist()==rows.sequence.tolist()
-        return queries.assign(scored=True)
-    monkeypatch.setattr(trial,'_external_score_rows',score)
-    result=trial._score_cohorts({},rows)
-    assert result.sample_id.tolist()==rows.sample_id.tolist()
-    assert result.arm.tolist()==rows.arm.tolist()
-    assert result.scored.all()
 
 
 def test_integrated_activity_excludes_cross_target_heldout_families(tmp_path, monkeypatch):
@@ -1299,7 +1292,7 @@ def test_activity_generation_cli_uses_explicit_source_and_never_evaluates(tmp_pa
     calls = []
     monkeypatch.setattr(pipeline, "generate_activity_batch", lambda *args, **kwargs:
                         calls.append((args, kwargs)) or {"status": "ready", "vae_updates": 0})
-    monkeypatch.setattr(stch_eval, "evaluate_full_batch", lambda *args, **kwargs: pytest.fail("Generation must not evaluate"))
+    monkeypatch.setattr(stch_eval, "evaluate_config", lambda *args, **kwargs: pytest.fail("Generation must not evaluate"))
     monkeypatch.setattr(sys, "argv", ["generate", "--activity-from", str(tmp_path / "experiment"),
         "--checkpoint-dir", str(tmp_path / "weights"), "--output-dir", str(tmp_path / "full"),
         "--activity-stage", "prepare", "--final-seed", "204297"])
@@ -1384,89 +1377,6 @@ def test_measured_training_cli_calls_only_training(tmp_path, monkeypatch):
     assert calls[0][1]["seed"] == 194297
 
 
-@pytest.mark.parametrize("passed", [False, True])
-@pytest.mark.parametrize("historical_comparison", [True, False])
-def test_external_evaluation_preserves_full_cohort_and_promotes_only_after_gate(tmp_path, monkeypatch, passed, historical_comparison):
-    from analysis import stch_eval as trial
-    from stch_amp import train
-
-    experiment = tmp_path / "experiment"
-    output = experiment / "analysis/measured_activity/full_10000"
-    output.mkdir(parents=True)
-    best = experiment / "generation/best_checkpoint.json"
-    trial._write_json(best, {"original": "iteration"})
-    original_best = best.read_bytes()
-    model = experiment / "training/measured_activity/models/activity/checkpoints/epoch_006"
-    model.mkdir(parents=True)
-    selected = {"epoch": 6}
-    for kind in ("encoder", "decoder"):
-        path = model / f"{kind}.keras"
-        path.write_bytes(kind.encode())
-        selected[kind] = str(path)
-        selected[f"{kind}_sha256"] = trial._file_digest(path)
-    trial._write_json(experiment / "training/measured_activity/after_fine_tuning.json", selected)
-    trial._write_json(output / "input_signature.json", {"inputs": {
-        selected[kind]: selected[f"{kind}_sha256"] for kind in ("encoder", "decoder")}})
-    rows = pd.DataFrame({"sample_id": [f"row:{i}" for i in range(10000)], "sequence": "ACDEFG",
-                         "scored_sequence": "ACDEFG", "arm": "activity", "charge_above_8": False})
-    rows.to_csv(output / "cohorts.csv", index=False)
-    trial._write_json(output / "generation.json", {"cohort_sha256": trial._file_digest(output / "cohorts.csv"),
-                                                   "proposal_artifacts": {}})
-    baseline_path = tmp_path / "baseline.csv"
-    original_path = tmp_path / "outputs/experiment_05/analysis/figure_04_10000/scoring/experiment_05/predictions.csv"
-    if historical_comparison:
-        pd.DataFrame([{"method": method, "joint_pass_percent": 0.,
-                      **{f"median_{c}": 15. for c in trial.SCORE_COLUMNS}} for method in ("OurMethod", "ThirdParty")]).to_csv(baseline_path, index=False)
-        original_path.parent.mkdir(parents=True)
-        pd.DataFrame({"method": ["OurMethod"] * 10000, "sequence": ["ACDEFG"] * 10000}).to_csv(original_path, index=False)
-    io_code = tmp_path / "stch_amp/config_io.py"
-    io_code.parent.mkdir()
-    io_code.touch()
-    monkeypatch.setattr(trial, "ROOT", tmp_path)
-    monkeypatch.setattr(trial, "DEFAULT_BASELINE_SUMMARY", baseline_path)
-    monkeypatch.setattr(trial, "load_config", lambda path: ({"external_evaluation": {
-        "reference_caches": {}, "historical_comparison": historical_comparison}}, tmp_path))
-    monkeypatch.setattr(trial, "_check_external", lambda context: {"fingerprint": "same"})
-    monkeypatch.setattr(trial, "_external_assets", lambda *args, **kwargs: {"fingerprint": "same"})
-    if historical_comparison:
-        for kind in ("mic", "hc50"):
-            (output / f"external_{kind}_cache.csv").write_text("sequence\n")
-    else:
-        monkeypatch.setattr(trial, "_copy_verified_file", lambda *args: pytest.fail("Standalone scoring must not copy historical caches"))
-    calls = []
-
-    def score(context, cohort):
-        calls.append(cohort.copy())
-        assert len(cohort) == 10000 and cohort.sequence.nunique() == 1
-        return cohort.assign(mic_sa_um=5., mic_ec_um=5., mic_pa_um=5.,
-                             hc50_um=120. if passed else 99., scored=True)
-
-    monkeypatch.setattr(trial, "_score_cohorts", score)
-    monkeypatch.setattr(pipeline, "generate_activity_batch", lambda *args, **kwargs: pytest.fail("Analysis must not generate"))
-    monkeypatch.setattr(train, "train_from_config", lambda *args, **kwargs: pytest.fail("Analysis must not train"))
-    result = trial.evaluate_full_batch(experiment, output)
-    expected_passed = passed if historical_comparison else None
-    expected_promoted = historical_comparison and passed
-    assert result["passed"] is expected_passed and result["promoted"] is expected_promoted
-    assert result["n_scored"] == 10000 and len(calls) == 1
-    assert best.read_bytes() == original_best
-    assert (experiment / "generation/measured_activity_checkpoint.json").exists() is expected_promoted
-    assert trial._read_json(experiment / "analysis/measured_activity/acceptance.json")["passed"] is expected_passed
-    if not historical_comparison:
-        assert len(pd.read_csv(output / "comparison_summary.csv")) == 1
-        signature = trial._read_json(output / "evaluation_signature.json")
-        assert str(baseline_path) not in signature["inputs"]
-        assert str(original_path) not in signature["inputs"]
-        assert result["gates"] == {}
-    predictions = pd.read_csv(output / "predictions.csv")
-    pd.testing.assert_frame_equal(predictions[rows.columns], rows)
-    incomplete = rows.iloc[:-1]
-    incomplete.to_csv(output / "cohorts.csv", index=False)
-    trial._write_json(output / "generation.json", {"cohort_sha256": trial._file_digest(output / "cohorts.csv"),
-                                                   "proposal_artifacts": {}})
-    with pytest.raises(ValueError, match="Incomplete"):
-        trial.evaluate_full_batch(experiment, output)
-    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("missing_model", [False, True])
@@ -1523,7 +1433,7 @@ def external_prediction_run(tmp_path, monkeypatch):
     for number in (2, 10):
         source = experiment / f"intermediate/cycles/cycle_{number:03d}/candidates_10000.csv"
         source.parent.mkdir(parents=True)
-        pd.DataFrame({"sequence": ["ACDEFG", "MNPQRST"] * 5000,
+        pd.DataFrame({"sequence": ["ACDEFG", "MNPQRST"] * 5000, "length": 99,
                       "hc50_um": 1.0}).to_csv(source, index=False)
     monkeypatch.setattr(trial, "ROOT", tmp_path)
     monkeypatch.setattr(trial, "ACTIVITY_CONFIG", config)
@@ -1540,6 +1450,79 @@ def external_prediction_run(tmp_path, monkeypatch):
     return trial, experiment, calls
 
 
+def _best_candidate_fixture(experiment):
+    from stch_amp.config_io import file_digest
+    cycle = experiment / "intermediate/cycles/cycle_002"
+    cycle.mkdir(parents=True, exist_ok=True)
+    alphabet = "ACDEFGHIKLMNPQRSTVWY"
+    sequences = ["K" + "".join(alphabet[(n // 20**p) % 20] for p in range(4)) for n in range(10000)]
+    # Deliberately preserve CRLF and a non-score ordering.
+    pd.DataFrame({"sequence": sequences, "length": 5, "stch_score": np.arange(10000)[::-1]}).to_csv(
+        cycle / "candidates_10000.csv", index=False, lineterminator="\r\n")
+    weights = experiment / "intermediate/cycles/cycle_001/vae_update"
+    weights.mkdir(parents=True)
+    best = {"cycle": 2, "evaluation_cycle": 2, "weights_training_cycle": 1}
+    for kind in ("encoder", "decoder"):
+        path = weights / f"{kind}.keras"
+        path.write_bytes(kind.encode())
+        best[kind] = str(path)
+        best[f"{kind}_sha256"] = file_digest(path)
+    return best, sequences
+
+
+def test_best_candidate_export_is_exact_repeatable_and_selects_earlier_cycle(tmp_path):
+    best, sequences = _best_candidate_fixture(tmp_path)
+    later = tmp_path / "intermediate/cycles/cycle_003"
+    later.mkdir()
+    (later / "candidates_10000.csv").write_text("sequence\nWWWW\n")
+    output = tmp_path / "generation"
+    record = export_best_candidates(output, tmp_path / "intermediate/cycles", best)
+    assert (output / "final_candidates.csv").read_bytes() == Path(record["candidate_source"]).read_bytes()
+    assert (output / "final_candidates.fasta").read_text().splitlines()[1::2] == sequences
+    assert validate_final_candidates(output) == record
+    assert export_best_candidates(output, tmp_path / "intermediate/cycles", best) == record
+    (output / "final_candidates.csv").write_text("sequence\nACDE\n")
+    with pytest.raises(ValueError, match="checksum"):
+        validate_final_candidates(output)
+    with pytest.raises(ValueError, match="differs"):
+        export_best_candidates(output, tmp_path / "intermediate/cycles", best)
+
+
+@pytest.mark.parametrize("failure", ["missing_best", "short", "duplicate", "weights"])
+def test_best_candidate_export_rejects_invalid_source(tmp_path, failure):
+    best, _ = _best_candidate_fixture(tmp_path)
+    source = tmp_path / "intermediate/cycles/cycle_002/candidates_10000.csv"
+    if failure == "missing_best":
+        best = None
+    elif failure == "short":
+        source.write_text("sequence\nACDE\n")
+    elif failure == "duplicate":
+        pd.DataFrame({"sequence": ["ACDE"] * 10000}).to_csv(source, index=False)
+    else:
+        Path(best["encoder"]).write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        export_best_candidates(tmp_path / "generation", tmp_path / "intermediate/cycles", best)
+    assert not (tmp_path / "generation/final_candidates.json").exists()
+
+
+def test_selected_external_final_reads_best_cycle_and_checks_provenance(external_prediction_run):
+    trial, experiment, calls = external_prediction_run
+    best, sequences = _best_candidate_fixture(experiment)
+    generation = experiment / "generation"
+    export_best_candidates(generation, experiment / "intermediate/cycles", best)
+    result = trial.evaluate_experiment(experiment, "final", "score")
+    assert result["n_scored"] == 10000
+    prediction = pd.read_csv(experiment / "analysis/mic_hc50/mic_hc50_final.csv")
+    assert prediction.sequence.tolist() == sequences
+    calls.clear()
+    trial.evaluate_experiment(experiment, "final", "report")
+    assert not calls
+    # An interrupted/new-protocol export cannot fall back to legacy fine-tuned rows.
+    (generation / "final_candidates.json").unlink()
+    with pytest.raises(ValueError, match="provenance"):
+        trial.evaluate_experiment(experiment, "final", "check")
+
+
 def test_selected_external_cycles_preserve_rows_sort_numerically_and_resume(external_prediction_run):
     trial, experiment, calls = external_prediction_run
     root = experiment / "analysis/mic_hc50"
@@ -1550,8 +1533,10 @@ def test_selected_external_cycles_preserve_rows_sort_numerically_and_resume(exte
     assert [Path(p).name for p in result["outputs"]] == ["mic_hc50_cycle_2.csv", "mic_hc50_cycle_10.csv"]
     assert result["n_scored"] == 20000
     predictions = pd.read_csv(result["outputs"][0])
+    assert list(predictions.columns) == ["cycle", "row_number", "sequence", "length", *trial.SCORE_COLUMNS]
     assert predictions.sequence.tolist() == ["ACDEFG", "MNPQRST"] * 5000
-    assert predictions.sample_id.is_unique
+    assert predictions.length.tolist() == [6, 7] * 5000  # Recompute lengths from sequences.
+    assert pd.api.types.is_integer_dtype(predictions.length)
     assert predictions.row_number.tolist() == list(range(1, 10001))
     assert predictions.cycle.eq(2).all()
     assert predictions.hc50_um.eq(120.0).all()  # The internal hc50_um=1 must not leak into results.
@@ -1573,12 +1558,12 @@ def test_selected_external_cycles_preserve_rows_sort_numerically_and_resume(exte
 @pytest.mark.parametrize("selector", ["cycle2", "cycle_-1", "cycle_", "unknown"])
 def test_selected_external_cycles_reject_invalid_selectors(external_prediction_run, selector):
     trial, experiment, calls = external_prediction_run
-    with pytest.raises(ValueError, match="--cycle"):
+    with pytest.raises(ValueError, match="Invalid cycle selector"):
         trial.evaluate_experiment(experiment, selector)
     assert not calls
 
 
-@pytest.mark.parametrize("failure", ["missing", "short", "invalid", "duplicate_id", "missing_column"])
+@pytest.mark.parametrize("failure", ["missing", "short", "invalid", "duplicate_id", "empty_id", "missing_column"])
 def test_selected_external_cycles_validate_inputs_before_scoring(external_prediction_run, failure):
     trial, experiment, calls = external_prediction_run
     source = experiment / "intermediate/cycles/cycle_002/candidates_10000.csv"
@@ -1593,6 +1578,9 @@ def test_selected_external_cycles_validate_inputs_before_scoring(external_predic
             rows.loc[0, "sequence"] = "ACXEFG"
         elif failure == "duplicate_id":
             rows["sample_id"] = "duplicate"
+        elif failure == "empty_id":
+            rows["sample_id"] = [f"legacy:{i}" for i in range(len(rows))]
+            rows.loc[0, "sample_id"] = ""
         else:
             rows = rows.drop(columns="sequence")
         rows.to_csv(source, index=False)
@@ -1602,27 +1590,82 @@ def test_selected_external_cycles_validate_inputs_before_scoring(external_predic
     assert not (experiment / "analysis/mic_hc50").exists()
 
 
-def test_selected_external_final_reads_sealed_post_fine_tuning_cohort(external_prediction_run):
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("relocated", [False, True])
+def test_selected_external_final_reads_sealed_post_fine_tuning_cohort(external_prediction_run, compact, relocated):
     trial, experiment, calls = external_prediction_run
     root = experiment / "analysis/measured_activity/full_10000"
     root.mkdir(parents=True)
     cohort = pd.DataFrame({"sample_id": [f"final:{i}" for i in range(10000)],
                            "sequence": "ACDEFG", "scored_sequence": "ACDEFG"})
+    if compact:
+        cohort = pd.DataFrame({"sequence": ["MNPQRST", "ACDEFG"] * 5000,
+                               "length": [7, 6] * 5000, "mic_ec_um": 1., "mic_pa_um": 2.,
+                               "mic_sa_um": 3., "hc50_um": 4., "F1": .1, "F2": .2,
+                               "mean_stch_score": .15})
     cohort.to_csv(root / "cohorts.csv", index=False)
     checkpoint = experiment / "training/measured_activity/models/activity/checkpoints/epoch_006/decoder.keras"
     checkpoint.parent.mkdir(parents=True)
-    checkpoint.write_bytes(b"frozen checkpoint")
-    trial._write_json(root / "generation.json", {"cohort_sha256": trial._file_digest(root / "cohorts.csv"),
-                                                "proposal_artifacts": {}})
-    trial._write_json(root / "input_signature.json", {"inputs": {str(checkpoint): trial._file_digest(checkpoint)}})
+    inputs = {}
+    model_hashes = {}
+    for kind in ("encoder", "decoder"):
+        path = checkpoint.with_name(f"{kind}.keras")
+        path.write_bytes(kind.encode())
+        inputs[str(path)] = model_hashes[kind] = trial._file_digest(path)
+    signature = {"inputs": inputs}
+    record = {"cohort_sha256": trial._file_digest(root / "cohorts.csv")}
+    if compact:
+        signature["output_schema"] = "compact_final_v2"
+        fasta = root / "cohorts.fasta"
+        fasta.write_text("".join(f">final_{i}\n{s}\n" for i, s in enumerate(cohort.sequence)), encoding="utf-8")
+        record.update(fasta_sha256=trial._file_digest(fasta),
+                      terminal_checkpoint=str(checkpoint.parent), model_sha256=model_hashes)
+    else:
+        record["proposal_artifacts"] = {}
+    if relocated:
+        old_root = trial.ROOT / "old_project"
+        signature["inputs"] = {str(old_root / Path(path).relative_to(trial.ROOT)): digest
+                               for path, digest in inputs.items()}
+        trial._write_json(experiment / "intermediate/reproducibility/input_configs/iterative_generation.json",
+                          {"project_root": str(old_root)})
+        if compact:
+            record["terminal_checkpoint"] = str(old_root / checkpoint.parent.relative_to(trial.ROOT))
+        else:
+            proposal = experiment / "intermediate/proposal.csv"
+            proposal.write_text("frozen proposal\n", encoding="utf-8")
+            record["proposal_artifacts"] = {str(old_root / proposal.relative_to(trial.ROOT)): trial._file_digest(proposal)}
+    trial._write_json(root / "input_signature.json", signature)
+    if compact:
+        record["input_sha256"] = trial._file_digest(root / "input_signature.json")
+    trial._write_json(root / "generation.json", record)
+    if compact:
+        for name, message in (("input_signature.json", "inputs changed"),
+                              ("cohorts.fasta", "FASTA changed"), ("cohorts.csv", "cohort changed")):
+            path = root / name
+            saved = path.read_bytes()
+            path.write_bytes(saved + b"\n")
+            with pytest.raises(ValueError, match=message):
+                trial.evaluate_experiment(experiment, "final", "check")
+            path.write_bytes(saved)
+        assert not calls
+    checked = trial.evaluate_experiment(experiment, "final", "check")
+    assert checked["n_rows"] == 10000 and not calls
+    assert not (experiment / "analysis/mic_hc50").exists()
     result = trial.evaluate_experiment(experiment, "final")
     destination = experiment / "analysis/mic_hc50/mic_hc50_final.csv"
     assert result["outputs"] == [str(destination)]
     predictions = pd.read_csv(destination)
-    assert predictions.sample_id.tolist() == cohort.sample_id.tolist()
+    assert list(predictions.columns) == ["row_number", "sequence", "length", *trial.SCORE_COLUMNS]
+    assert predictions.sequence.tolist() == cohort.sequence.tolist()
+    assert predictions.row_number.tolist() == list(range(1, 10001))
+    assert predictions.length.tolist() == cohort.sequence.str.len().tolist()
+    assert pd.api.types.is_integer_dtype(predictions.length)
+    assert predictions.hc50_um.eq(120.).all()
+    assert "F1" not in predictions and "mean_stch_score" not in predictions
     assert "cycle" not in predictions
     assert "scored_sequence" not in predictions
     assert len(calls) == 2
+    assert trial._file_digest(root / "cohorts.csv") == record["cohort_sha256"]
     checkpoint.write_bytes(b"changed checkpoint")
     with pytest.raises(ValueError, match="checkpoint changed"):
         trial.evaluate_experiment(experiment, "final")
@@ -1645,20 +1688,20 @@ def test_selected_external_predictions_refuse_changed_fingerprints(external_pred
     assert not calls
 
 
-@pytest.mark.parametrize("selector", ["cycle", "cycle_5", "final"])
-def test_selected_external_cli_resolves_experiment_and_selector(external_prediction_run, monkeypatch, selector):
+@pytest.mark.parametrize("selector", ["01-all", "01-5", "01-final", "third"])
+def test_selected_external_cli_resolves_config(external_prediction_run, monkeypatch, selector):
     import sys
 
-    trial, experiment, _ = external_prediction_run
+    trial, _, _ = external_prediction_run
     calls = []
-    monkeypatch.setattr(trial, "evaluate_experiment", lambda *args, **kwargs:
-                        calls.append((args, kwargs)) or {"status": "complete"})
-    monkeypatch.setattr(sys, "argv", ["stch_eval", "--experiment", "experiment_01", "--cycle", selector])
+    monkeypatch.setattr(trial, "evaluate_config", lambda *args:
+                        calls.append(args) or {"status": "complete"})
+    monkeypatch.setattr(sys, "argv", ["stch_eval", "--config", selector])
     trial.main()
-    assert calls[0][0] == (experiment, selector, "all")
+    assert calls == [(selector, "score")]
 
 
-@pytest.mark.parametrize("failure", ["zero", "nan", "reordered"])
+@pytest.mark.parametrize("failure", ["zero", "nan", "reordered", "length", "row_number"])
 def test_selected_external_predictions_reject_incomplete_or_misaligned_scores(external_prediction_run, monkeypatch, failure):
     trial, experiment, _ = external_prediction_run
 
@@ -1666,7 +1709,10 @@ def test_selected_external_predictions_reject_incomplete_or_misaligned_scores(ex
         predictions = rows.assign(**{c: 120.0 for c in trial.SCORE_COLUMNS})
         if failure == "reordered":
             return predictions.iloc[::-1]
-        predictions.loc[0, "hc50_um"] = 0.0 if failure == "zero" else np.nan
+        if failure in {"length", "row_number"}:
+            predictions.loc[0, failure] += 1
+        else:
+            predictions.loc[0, "hc50_um"] = 0.0 if failure == "zero" else np.nan
         return predictions
 
     monkeypatch.setattr(trial, "_external_score_rows", score)
@@ -1706,3 +1752,202 @@ def test_selected_external_pending_run_reuses_retained_batches(tmp_path, monkeyp
     assert not calls
     trial._external_query(context, sequences, kind="mic", purpose="cycle_0")
     assert not calls
+
+
+@pytest.fixture
+def configured_external_run(external_prediction_run):
+    from itertools import islice, product
+
+    trial, experiment, calls = external_prediction_run
+    config_dir = trial.ROOT / "stch_amp/configs"
+    config_dir.mkdir()
+    templates = {}
+    for name in ("experiment", "third_party"):
+        template = json.loads((PROJECT_DIR / f"configs/external_eval_{name}.json").read_text())
+        template["activity_config"] = "activity.json"
+        if name == "experiment":
+            template["source"].update(experiment="experiment_01", cycle="all")
+        path = config_dir / f"external_eval_{name}.json"
+        trial._write_json(path, template)
+        templates[name] = path
+    sequences = ["AC" + "".join(tail) for tail in islice(product("ACDEFGHIKLMNPQRSTVWY", repeat=4), 10000)]
+    config = json.loads(templates["third_party"].read_text())
+    comparison = {"baselines": []}
+    for method in config["source"]["methods"]:
+        path = trial.ROOT / "cohorts" / method / "final_sequences.csv"
+        path.parent.mkdir(parents=True)
+        pd.DataFrame({"sequence": sequences}).to_csv(path, index=False)
+        comparison["baselines"].append({"method": method, "path": str(path.relative_to(trial.ROOT))})
+    comparison_path = trial.ROOT / config["source"]["comparison_config"]
+    trial._write_json(comparison_path, comparison)
+    return trial, experiment, calls, templates, sequences
+
+
+@pytest.mark.parametrize("selection,cycle", [
+    ("01-all", "cycle"), ("1-all", "cycle"), ("01-final", "final"),
+    ("01-5", "cycle_5"), ("1-005", "cycle_5"),
+])
+def test_config_selectors_share_project_template(configured_external_run, monkeypatch, selection, cycle):
+    trial, experiment, _, _, _ = configured_external_run
+    calls = []
+    monkeypatch.setattr(trial, "_prediction_sources", lambda path, target:
+                        calls.append((path, target)) or [])
+    task = trial._load_task(selection)
+    assert calls == [(experiment, cycle)]
+    assert task["root"] == experiment / "analysis/mic_hc50"
+    assert not task["third_party"]
+
+
+def test_config_json_path_and_custom_output_are_project_relative(configured_external_run):
+    trial, experiment, _, templates, _ = configured_external_run
+    path = templates["experiment"]
+    config = trial._read_json(path)
+    config["output_dir"] = "custom_results/{experiment}"
+    trial._write_json(path, config)
+    task = trial._load_task(str(path.relative_to(trial.ROOT)))
+    assert task["root"] == trial.ROOT / "custom_results/experiment_01"
+    assert [label for label, _ in task["sources"]] == ["cycle_2", "cycle_10"]
+
+
+@pytest.mark.parametrize("selection", ["third_party", "-1-final", "02--1", "02-cycle_5", "02", "unknown"])
+def test_config_rejects_invalid_selectors(configured_external_run, selection):
+    trial, _, calls, _, _ = configured_external_run
+    with pytest.raises(ValueError, match="--config"):
+        trial.evaluate_config(selection)
+    assert not calls
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--experiment", "experiment_01"], ["--experiment-dir", "."], ["--cycle", "final"],
+    ["--output-dir", "results"], ["--activity-config", "activity.json"], ["--stage", "all"],
+])
+def test_config_cli_removes_old_arguments(monkeypatch, arguments):
+    import sys
+    from analysis import stch_eval as trial
+
+    monkeypatch.setattr(trial, "evaluate_config", lambda *args: pytest.fail("Invalid CLI must not predict"))
+    monkeypatch.setattr(sys, "argv", ["stch_eval", "--config", "third", *arguments])
+    with pytest.raises(SystemExit) as error:
+        trial.main()
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("failure", ["missing", "short", "duplicate", "invalid", "missing_column"])
+def test_third_party_validates_all_cohorts_before_writing(configured_external_run, failure):
+    trial, _, calls, _, _ = configured_external_run
+    task = trial._load_task("third")
+    path = task["sources"][-1][1]
+    data = pd.read_csv(path)
+    if failure == "missing":
+        path.rename(path.with_suffix(".retained.csv"))
+    else:
+        if failure == "short":
+            data = data.iloc[:-1]
+        elif failure == "duplicate":
+            data.loc[1, "sequence"] = data.loc[0, "sequence"]
+        elif failure == "invalid":
+            data.loc[0, "sequence"] = "ACX"
+        else:
+            data = data.rename(columns={"sequence": "wrong_column"})
+        data.to_csv(path, index=False)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        trial.evaluate_config("third")
+    assert not calls
+    assert not (task["root"] / "prediction_protocol.json").exists()
+
+
+def test_third_party_scores_100000_rows_with_shared_retained_caches(configured_external_run, monkeypatch):
+    trial, _, _, _, sequences = configured_external_run
+    task = trial._load_task("third")
+    root = task["root"]
+    markers = []
+    for name in ("analysis", "output", "figures"):
+        marker = root / name / "existing.txt"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("keep unchanged\n", encoding="utf-8")
+        markers.append(marker)
+    settings = trial._read_json(trial.ACTIVITY_CONFIG)
+    settings["external_evaluation"].update(query_batch_size=512, query_workers=2,
+        esampmic_model_dir="models/mic", prott5_weights_path="models/prott5/weights.bin",
+        hemopi2_model_path="models/hemopi2/Model/model.sav")
+    trial._write_json(trial.ACTIVITY_CONFIG, settings)
+    monkeypatch.setattr(trial, "_external_query", retained_external_query)
+    commands = []
+
+    def external(arguments):
+        output = Path(arguments[arguments.index("--output") + 1])
+        commands.append(output.name)
+        if "embed" in arguments:
+            output.write_bytes(b"retained embeddings")
+            return
+        data = pd.read_csv(Path(arguments[arguments.index("--input") + 1]))
+        columns = trial.SCORE_COLUMNS[:3] if output.name == "mic.csv" else trial.SCORE_COLUMNS[3:]
+        data.assign(**{column: 120.0 for column in columns}).to_csv(output, index=False)
+
+    monkeypatch.setattr(trial, "_external_command", external)
+    checked = trial.evaluate_config("third", "check")
+    assert checked["n_rows"] == 100000 and checked["n_cohorts"] == 10
+    assert not commands and not (root / "prediction_protocol.json").exists()
+    result = trial.evaluate_config("third")
+    assert result["n_scored"] == 100000 and len(result["outputs"]) == 10
+    assert commands.count("embeddings.npy") == 5
+    assert commands.count("mic.csv") == 5 and commands.count("hc50.csv") == 20
+    predictions = pd.read_csv(result["predictions_csv"])
+    assert list(predictions.columns) == ["method", "row_number", "sequence", "length", *trial.SCORE_COLUMNS]
+    assert len(predictions) == 100000 and not predictions.duplicated(["method", "row_number"]).any()
+    assert pd.api.types.is_integer_dtype(predictions.length)
+    assert predictions.length.equals(predictions.sequence.str.len())
+    assert predictions[list(trial.SCORE_COLUMNS)].eq(120.0).all().all()
+    assert predictions.groupby("method", sort=False).size().eq(10000).all()
+    for method, group in predictions.groupby("method", sort=False):
+        assert group.sequence.tolist() == sequences
+        assert group.row_number.tolist() == list(range(1, 10001))
+    for path in result["outputs"]:
+        individual = pd.read_csv(path)
+        pd.testing.assert_frame_equal(individual,
+            predictions.loc[predictions.method.eq(individual.method.iloc[0])].reset_index(drop=True))
+    assert all(marker.read_text() == "keep unchanged\n" for marker in markers)
+    before = {p: trial._file_digest(p) for p in root.rglob("*") if p.is_file()}
+    commands.clear()
+    trial.evaluate_config("third", "report")
+    trial.evaluate_config("third", "check")
+    assert before == {p: trial._file_digest(p) for p in root.rglob("*") if p.is_file()}
+    trial.evaluate_config("third")
+    assert not commands
+    combined = root / "predictions.csv"
+    combined.write_bytes(combined.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="artifact changed"):
+        trial.evaluate_config("third")
+
+
+@pytest.mark.parametrize("name", ["external_mic_cache.csv", "mic_hc50_orphan.csv", "external_queries"])
+def test_prediction_managed_files_require_protocol(external_prediction_run, name):
+    trial, experiment, calls = external_prediction_run
+    root = experiment / "analysis/mic_hc50"
+    root.mkdir(parents=True)
+    if name == "external_queries":
+        (root / name).mkdir()
+    else:
+        (root / name).write_text("unverified\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no protocol fingerprint"):
+        trial.evaluate_experiment(experiment, "cycle")
+    assert not calls
+
+
+def test_configured_scoring_resumes_pending_cohort(external_prediction_run, monkeypatch):
+    trial, experiment, calls = external_prediction_run
+    score = trial._external_score_rows
+
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("simulated interruption")
+
+    monkeypatch.setattr(trial, "_external_score_rows", interrupted)
+    with pytest.raises(RuntimeError, match="interruption"):
+        trial.evaluate_experiment(experiment, "cycle_2")
+    root = experiment / "analysis/mic_hc50"
+    record = trial._read_json(root / "mic_hc50_cycle_2.json")
+    assert record["status"] == "pending" and not calls
+    monkeypatch.setattr(trial, "_external_score_rows", score)
+    result = trial.evaluate_experiment(experiment, "cycle_2")
+    assert result["n_scored"] == 10000
+    assert trial._read_json(root / "mic_hc50_cycle_2.json")["status"] == "complete"

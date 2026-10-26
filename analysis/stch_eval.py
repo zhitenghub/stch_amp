@@ -1,4 +1,22 @@
-"""Predict external MIC/HC50 for selected experiment cycles or the final cohort."""
+"""Predict three-species MIC with frozen esAMPMIC and HC50 with HemoPI2.
+
+Usage (from the project root, after conda activate mic_hc50):
+  python -m analysis.stch_eval --config third
+  python -m analysis.stch_eval --config 02-final
+  python -m analysis.stch_eval --config 02-all
+  python -m analysis.stch_eval --config 02-5
+A JSON configuration path is also accepted. Cycle numbers start at zero.
+Append --stage check for read-only preflight or --stage report to verify results.
+
+Results (uM): outputs/{experiment}/analysis/mic_hc50/ for project cohorts;
+analysis/compare/results/mic_hc50/ for third-party cohorts.
+Each result includes row_number (one-based input order), sequence, and length (aa).
+Third-party results also include method; cycle results also include cycle.
+Sample IDs are validated in legacy inputs but omitted from prediction results.
+Input order and project-cohort duplicates are preserved. Repeat a command to resume.
+Existing results are not reformatted; changed code requires a new output directory
+specified in the JSON configuration.
+"""
 
 from __future__ import annotations
 
@@ -8,9 +26,8 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -25,20 +42,22 @@ from stch_amp.config_io import (
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTIVITY_CONFIG = ROOT / "stch_amp/configs/measured_activity.json"
-DEFAULT_BASELINE_SUMMARY = ROOT / "outputs/experiment_05/analysis/figure_04_10000/comparison_summary.csv"
 SCORE_COLUMNS = ("mic_sa_um", "mic_ec_um", "mic_pa_um", "hc50_um")
+
+
+def _check_external(context: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify frozen evaluators and the existing inference environment."""
+    assets = _external_assets(context, persist=False)
+    executable = Path(os.environ.get("CONDA_EXE", "<redacted-local-path>")).resolve()
+    if not (executable.parent.parent / "envs/mic_hc50/bin/python").is_file():
+        raise FileNotFoundError("External scoring requires the existing mic_hc50 conda environment.")
+    return assets
+
 
 def _run(command: list[str], *, cwd: Path, env: Mapping[str, str] | None = None) -> None:
     print("+", " ".join(command), flush=True)
     subprocess.run(command, cwd=cwd, env=dict(env) if env else None, check=True)
 
-def _joint_pass(frame: pd.DataFrame) -> np.ndarray:
-    return (
-        (frame["mic_sa_um"] <= 10.0)
-        & (frame["mic_ec_um"] <= 10.0)
-        & (frame["mic_pa_um"] <= 10.0)
-        & (frame["hc50_um"] >= 100.0)
-    ).to_numpy()
 
 def _external_command(arguments: list[str], *, environment: str = "mic_hc50") -> None:
     conda = os.environ.get("CONDA_EXE", "<redacted-local-path>")
@@ -47,6 +66,7 @@ def _external_command(arguments: list[str], *, environment: str = "mic_hc50") ->
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "TF_NUM_INTRAOP_THREADS", "TF_NUM_INTEROP_THREADS"):
         variables.setdefault(name, "2")
     _run([conda, "run", "--no-capture-output", "-n", environment, "python", *arguments], cwd=ROOT, env=variables)
+
 
 def _external_assets(context: Mapping[str, Any], *, persist: bool = True) -> dict[str, Any]:
     preparation = context["config"]["external_evaluation"]
@@ -71,6 +91,7 @@ def _external_assets(context: Mapping[str, Any], *, persist: bool = True) -> dic
     _write_json(path, result)
     return result
 
+
 def _external_hc_batches(context: Mapping[str, Any], sequences: list[str], batch_size: int) -> None:
     """Produce independent retained HC50 batches, bounding CPU concurrency."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -94,6 +115,7 @@ def _external_hc_batches(context: Mapping[str, Any], sequences: list[str], batch
         for i, future in enumerate(as_completed(futures), 1):
             future.result()
             print(f"HC50 retained batches ready: {i}/{len(chunks)}", flush=True)
+
 
 def _external_query(
     context: Mapping[str, Any], sequences: list[str], *, kind: str, purpose: str,
@@ -161,10 +183,11 @@ def _external_query(
         print(f"External {kind} {purpose}: {min(start + batch_size, len(missing))}/{len(missing)}", flush=True)
     return pd.DataFrame({"sequence": sequences}).merge(cache, on="sequence", validate="one_to_one")
 
+
 def _external_score_rows(context: Mapping[str, Any], rows: pd.DataFrame, purpose: str) -> pd.DataFrame:
-    """Cache unique external inferences, then backfill every sample_id including duplicates."""
-    if rows["sample_id"].duplicated().any():
-        raise ValueError("Audit sample_id must be unique.")
+    """Cache unique external inferences, then backfill every input row including duplicates."""
+    if rows["row_number"].duplicated().any():
+        raise ValueError("Audit row_number must be unique within each cohort.")
     valid = rows["sequence"].map(lambda s: isinstance(s, str) and 3 <= len(s) <= 40 and set(s).issubset(set("ACDEFGHIKLMNPQRSTVWY")))
     sequences = rows.loc[valid, "sequence"].tolist()
     if sequences:
@@ -173,6 +196,7 @@ def _external_score_rows(context: Mapping[str, Any], rows: pd.DataFrame, purpose
         lookup = mic.merge(hc, on="sequence", validate="one_to_one")
     else:
         lookup = pd.DataFrame(columns=["sequence", *SCORE_COLUMNS])
+    lookup["sequence"] = lookup["sequence"].astype(rows["sequence"].dtype)
     result = rows.merge(lookup, on="sequence", how="left", validate="many_to_one")
     for column in SCORE_COLUMNS:
         result[column] = pd.to_numeric(result[column], errors="raise").astype(float)
@@ -180,188 +204,92 @@ def _external_score_rows(context: Mapping[str, Any], rows: pd.DataFrame, purpose
     result["scored"] = result[list(SCORE_COLUMNS)].notna().all(axis=1)
     return result
 
-def _copy_verified_file(source: Path, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        if _file_digest(destination) != _file_digest(source):
-            raise ValueError(f"Refusing to overwrite a different experiment artifact: {destination}")
-        return
-    shutil.copy2(source, destination)
-
-def _score_cohorts(context: Mapping[str, Any], rows: pd.DataFrame) -> pd.DataFrame:
-    """Use unique query IDs across arms, then restore the unchanged pairing IDs."""
-    queries = rows.copy()
-    queries["paired_sample_id"] = queries["sample_id"]
-    queries["sample_id"] = queries["arm"].astype(str) + ":" + queries["sample_id"].astype(str)
-    result = _external_score_rows(context, queries, "iteration_diagnostic")
-    result["sample_id"] = result.pop("paired_sample_id")
-    return result
-
-
-def _check_external(context: Mapping[str, Any]) -> dict[str, Any]:
-    """Verify frozen evaluators and any explicitly enabled historical comparison."""
-    config, base = context["config"], context["base"]
-    preparation = config["external_evaluation"]
-    assets = _external_assets(context, persist=False)
-    if preparation.get("historical_comparison", True):
-        for path in (DEFAULT_BASELINE_SUMMARY,
-                     ROOT / "outputs/experiment_05/analysis/figure_04_10000/scoring/experiment_05/predictions.csv"):
-            if not path.is_file():
-                raise FileNotFoundError(f"Unified external comparison reference missing: {path}")
-        if _read_json(resolve_path(base, preparation["reference_assets"]))["fingerprint"] != assets["fingerprint"]:
-            raise ValueError("External models differ from the saved unified comparison.")
-        for value in preparation["reference_caches"].values():
-            if not resolve_path(base, value).is_file():
-                raise FileNotFoundError("External score cache missing: " + value)
-    executable = Path(os.environ.get("CONDA_EXE", "<redacted-local-path>")).resolve()
-    if not (executable.parent.parent / "envs/mic_hc50/bin/python").is_file():
-        raise FileNotFoundError("External scoring requires the existing mic_hc50 conda environment.")
-    return assets
-
-
-def _record_acceptance(source_dir: Path, output: Path, result: Mapping[str, Any]) -> bool:
-    """Record final acceptance while preserving the iteration-best checkpoint."""
-    if output != (source_dir / "analysis/measured_activity/full_10000").resolve():
-        return False
-    selected = _read_json(source_dir / "training/measured_activity/after_fine_tuning.json")
-    generation_signature = _read_json(output / "input_signature.json")
-    for kind in ("encoder", "decoder"):
-        path = Path(selected[kind])
-        digest = _file_digest(path)
-        if selected[f"{kind}_sha256"] != digest or generation_signature["inputs"].get(str(path)) != digest:
-            raise ValueError("Evaluated cohort does not use the predeclared terminal checkpoint.")
-    passed = result["passed"]
-    promoted = passed is True
-    acceptance = {"status": "complete", "passed": passed, "promoted": promoted,
-                  "report": str(output / "report.json"), "candidate_checkpoint": selected,
-                  "interpretation": result["interpretation"]}
-    _write_json(source_dir / "analysis/measured_activity/acceptance.json", acceptance)
-    if promoted:
-        _write_json(source_dir / "generation/measured_activity_checkpoint.json",
-                    {**selected, "acceptance": str(output / "report.json")})
-    return promoted
-
 
 def _read_final_cohort(root: Path, model_fingerprint: str) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Read the sealed cohort and verify its proposals and frozen checkpoint."""
+    """Verify sealed legacy or compact final rows and their frozen checkpoint."""
     cohort_path = root / "cohorts.csv"
     if not cohort_path.is_file():
         raise ValueError("Generate the full cohort with stch_amp.gen_iter before evaluating.")
+    saved_root = None
+    experiment = root.parents[2]
+    for relative in ("intermediate/reproducibility/input_configs/iterative_generation.json",
+                     "intermediate/resolved_config.json"):
+        snapshot = experiment / relative
+        if snapshot.is_file():
+            recorded = _read_json(snapshot).get("project_root")
+            if isinstance(recorded, str) and Path(recorded).is_absolute():
+                saved_root = Path(recorded)
+                break
+
+    def artifact_path(recorded: str) -> Path:
+        path = Path(recorded)
+        if not path.is_absolute():
+            return ROOT / path
+        if saved_root is not None and path.is_relative_to(saved_root):
+            return ROOT / path.relative_to(saved_root)
+        return path
+
     record = _read_json(root / "generation.json")
-    for artifact, digest in record["proposal_artifacts"].items():
-        if _file_digest(Path(artifact)) != digest:
-            raise ValueError("Proposal audit artifact changed.")
+    signature_path = root / "input_signature.json"
+    generated = _read_json(signature_path)
+    schema = generated.get("output_schema")
+    if schema not in {None, "compact_final_v2"}:
+        raise ValueError(f"Unsupported final cohort output schema: {schema}")
+    compact = schema == "compact_final_v2"
+    if compact:
+        if _file_digest(signature_path) != record["input_sha256"]:
+            raise ValueError("Final generation inputs changed.")
+        if _file_digest(root / "cohorts.fasta") != record["fasta_sha256"]:
+            raise ValueError("Final FASTA changed after generation.")
+        for kind in ("encoder", "decoder"):
+            checkpoint = Path(record["terminal_checkpoint"]) / f"{kind}.keras"
+            if generated["inputs"].get(str(checkpoint)) != record["model_sha256"][kind]:
+                raise ValueError("Final checkpoint differs from the generation inputs.")
+    else:
+        for artifact, digest in record["proposal_artifacts"].items():
+            if _file_digest(artifact_path(artifact)) != digest:
+                raise ValueError("Proposal audit artifact changed.")
     if _file_digest(cohort_path) != record["cohort_sha256"]:
         raise ValueError("Full cohort changed after generation.")
-    rows = pd.read_csv(cohort_path, keep_default_na=False)
-    required = {"sample_id", "sequence", "scored_sequence"}
-    if (not required.issubset(rows) or len(rows) != 10000
-            or rows.sample_id.duplicated().any() or not rows.sequence.equals(rows.scored_sequence)):
-        raise ValueError("Incomplete or mismatched full output cohort.")
-    generated = _read_json(root / "input_signature.json")
+    rows = pd.read_csv(cohort_path, keep_default_na=False, dtype={"sequence": str, "sample_id": str})
+    if compact:
+        from stch_amp.generation.candidate_io import FINAL_COLUMNS
+
+        if tuple(rows.columns) != FINAL_COLUMNS or len(rows) != 10000:
+            raise ValueError("Final result must have exactly 10000 rows and nine columns.")
+    else:
+        required = {"sample_id", "sequence", "scored_sequence"}
+        if (not required.issubset(rows) or len(rows) != 10000
+                or rows.sample_id.duplicated().any() or not rows.sequence.equals(rows.scored_sequence)):
+            raise ValueError("Incomplete or mismatched full output cohort.")
     if generated.get("external_models", model_fingerprint) != model_fingerprint:
         raise ValueError("External model version differs from the generation reference.")
     for artifact, digest in generated["inputs"].items():
-        if Path(artifact).suffix == ".keras" and _file_digest(Path(artifact)) != digest:
+        if Path(artifact).suffix == ".keras" and _file_digest(artifact_path(artifact)) != digest:
             raise ValueError("Frozen generation checkpoint changed.")
     return rows, record
 
 
-def evaluate_full_batch(
-    source_dir: Path, output: Path, stage: str = "all", *, activity_config: Path | None = None,
-) -> dict[str, Any]:
-    """Score every sealed final row, optionally applying historical comparisons.
-
-    Repeated sequences keep their original sample IDs and contribute to all statistics.
-    This entry never trains, decodes, resamples, filters or changes sequence order.
-    """
-    if stage not in {"check", "score", "report", "all"}:
-        raise ValueError("Evaluation supports check/score/report/all only.")
-    source_dir, root = source_dir.resolve(), output.resolve()
-    activity_config = activity_config.resolve() if activity_config is not None else ACTIVITY_CONFIG
-    config, base = load_config(activity_config)
-    historical_comparison = config["external_evaluation"].get("historical_comparison", True)
-    context = {"config": config, "base": base, "root": root, "source_dir": source_dir}
-    assets = _check_external(context)
-    if stage == "check":
-        return {"status": "ready", "stage": stage, "external_model_fingerprint": assets["fingerprint"]}
-    rows, record = _read_final_cohort(root, assets["fingerprint"])
-    cohort_path = root / "cohorts.csv"
-    inputs = [Path(__file__), activity_config, ROOT / "stch_amp/config_io.py", cohort_path,
-              root / "generation.json", root / "input_signature.json"]
-    if historical_comparison:
-        inputs += [DEFAULT_BASELINE_SUMMARY,
-                   ROOT / "outputs/experiment_05/analysis/figure_04_10000/scoring/experiment_05/predictions.csv"]
-    signature = {"protocol": "stch_external_evaluation_v1", "external_models": assets["fingerprint"],
-                 "historical_comparison": historical_comparison,
-                 "inputs": {str(p): _file_digest(p) for p in inputs}}
-    signature_path = root / "evaluation_signature.json"
-    if signature_path.exists() and _read_json(signature_path) != signature:
-        raise ValueError("Evaluation inputs changed; use a new output directory.")
-    _write_json(signature_path, signature)
-    _external_assets(context)
-    if stage in {"score", "all"}:
-        if historical_comparison:
-            for name in ("external_mic_cache.csv", "external_hc50_cache.csv"):
-                if not (root / name).exists():
-                    _copy_verified_file(resolve_path(base, config["external_evaluation"]["reference_caches"][name]), root / name)
-        predictions = _score_cohorts(context, rows)
-        predictions.to_csv(root / "predictions.csv", index=False)
-        _write_json(root / "scoring.json", {"predictions_sha256": _file_digest(root / "predictions.csv")})
-    if stage in {"report", "all"}:
-        prediction_path = root / "predictions.csv"
-        if _file_digest(prediction_path) != _read_json(root / "scoring.json")["predictions_sha256"]:
-            raise ValueError("Prediction artifact changed.")
-        scored = pd.read_csv(prediction_path, keep_default_na=False)
-        pd.testing.assert_frame_equal(scored[rows.columns], rows)
-        scores = scored[list(SCORE_COLUMNS)].to_numpy(dtype=float)
-        if not scored.scored.all() or not np.isfinite(scores).all() or (scores <= 0).any():
-            raise ValueError("All 10000 outputs must have complete positive external scores.")
-        medians = {c: float(scored[c].median()) for c in SCORE_COLUMNS}
-        joint = float(_joint_pass(scored).mean())
-        unique_fraction = float(rows.sequence.nunique()/10000)
-        result = {"status": "complete", "n_scored": 10000, "vae_updates": 0,
-            "median_um": medians, "gates": {}, "passed": None,
-            "historical_comparison": historical_comparison, "unique_fraction": unique_fraction,
-            "joint_pass_fraction": joint, "hc50_pass_fraction": float((scored.hc50_um >= 100).mean()),
-            "charge_above_8_fraction": float(rows.charge_above_8.mean()),
-            "generation": record, "interpretation": "本次实验的冻结外部预测统计；未进行历史比较，不判定历史性能验收"}
-        summary = pd.DataFrame([{"method": "STCH-AMP_activity_ep6_charge_descriptive", "n_scored": 10000,
-            **{f"median_{c}": medians[c] for c in SCORE_COLUMNS}, "n_joint_pass": int(_joint_pass(scored).sum()),
-            "joint_pass_percent": joint*100}])
-        if historical_comparison:
-            baseline = pd.read_csv(DEFAULT_BASELINE_SUMMARY)
-            old = baseline.loc[baseline.method.eq("OurMethod")].iloc[0]
-            third = baseline.loc[~baseline.method.isin(["OurMethod", "Random", "HMAMP", "SoftPrompt-MCLAMP"])]
-            best = {c: {"method": str(third.loc[third[f"median_{c}"].idxmin(), "method"]),
-                        "median_um": float(third[f"median_{c}"].min())} for c in SCORE_COLUMNS[:3]}
-            original = pd.read_csv(ROOT / "outputs/experiment_05/analysis/figure_04_10000/scoring/experiment_05/predictions.csv")
-            original = original.loc[original.method.eq("OurMethod")]
-            gates = {"unique_fraction_at_least_baseline": unique_fraction >= original.sequence.nunique()/len(original),
-                     "all_mic_better_than_best_third_party": all(medians[c] < best[c]["median_um"] for c in best),
-                     "hc50_median_at_least_100": medians["hc50_um"] >= 100.,
-                     "joint_rate_at_least_baseline": joint >= float(old.joint_pass_percent)/100.}
-            result.update(best_third_party_per_species=best, gates=gates, passed=all(gates.values()),
-                          interpretation="外部预测下的开发比较；电荷上限仅记录，其他基础规则保留")
-            summary = pd.concat([baseline, summary], ignore_index=True)
-        summary.to_csv(root / "comparison_summary.csv", index=False)
-        _write_json(root / "report.json", result)
-        result["promoted"] = _record_acceptance(source_dir, root, result)
-        result["report_path"] = str(root / "report.json")
-        return result
-    return {"status": "complete", "stage": stage, "vae_updates": 0}
-
-
 def _prediction_sources(source_dir: Path, cycle: str) -> list[tuple[str, Path]]:
-    """Resolve all cycles, one numeric cycle, or the post-fine-tuning final cohort."""
+    """Resolve cycles or the committed new/legacy final cohort."""
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Experiment directory not found: {source_dir}")
     if cycle == "final":
-        sources = [("final", source_dir / "analysis/measured_activity/full_10000/cohorts.csv")]
+        generation = source_dir / "generation"
+        if (generation / "final_candidates.json").exists():
+            from stch_amp.generation.candidate_io import validate_final_candidates
+            validate_final_candidates(generation)
+            sources = [("final", generation / "final_candidates.csv")]
+        else:
+            summary_path = generation / "run_summary.json"
+            summary = _read_json(summary_path) if summary_path.exists() else {}
+            if (generation / "final_candidates.csv").exists() or summary.get("final_candidate_protocol"):
+                raise ValueError("Final best-cycle candidates lack committed provenance.")
+            sources = [("final", source_dir / "analysis/measured_activity/full_10000/cohorts.csv")]
     else:
         requested = re.fullmatch(r"cycle_([0-9]+)", cycle)
         if cycle != "cycle" and requested is None:
-            raise ValueError("--cycle must be cycle, final, or cycle_N (N >= 0).")
+            raise ValueError("Invalid cycle selector: expected final, cycle, or cycle_N (N >= 0).")
         folders: dict[int, Path] = {}
         for folder in (source_dir / "intermediate/cycles").glob("cycle_*"):
             match = re.fullmatch(r"cycle_([0-9]+)", folder.name)
@@ -385,10 +313,18 @@ def _prediction_sources(source_dir: Path, cycle: str) -> list[tuple[str, Path]]:
     return sources
 
 
-def _prediction_rows(source: Path, label: str, model_fingerprint: str) -> pd.DataFrame:
-    """Keep row identities and sequences, excluding internal predictor columns."""
-    if label == "final":
-        _read_final_cohort(source.parent, model_fingerprint)
+def _prediction_rows(
+    source: Path, label: str, model_fingerprint: str, *, third_party: bool = False,
+) -> pd.DataFrame:
+    """Keep input order and sequences, computing lengths without internal predictor columns."""
+    if label == "final" and not third_party:
+        if source.name == "final_candidates.csv":
+            from stch_amp.generation.candidate_io import validate_final_candidates
+            record = validate_final_candidates(source.parent)
+            if record["final_candidate_count"] != 10000:
+                raise ValueError("Final best-cycle cohort must have 10000 candidates.")
+        else:
+            _read_final_cohort(source.parent, model_fingerprint)
     original = pd.read_csv(source, keep_default_na=False, dtype={"sequence": str, "sample_id": str})
     if len(original) != 10000 or "sequence" not in original:
         raise ValueError(f"Expected exactly 10000 sequence rows: {source}")
@@ -398,13 +334,19 @@ def _prediction_rows(source: Path, label: str, model_fingerprint: str) -> pd.Dat
     if not valid.all():
         row_number = int(np.flatnonzero(~valid.to_numpy())[0]) + 1
         raise ValueError(f"Invalid sequence at data row {row_number}: {source}")
-    row_numbers = np.arange(1, len(original) + 1)
-    sample_ids = original["sample_id"] if "sample_id" in original else [f"{label}:row:{i}" for i in row_numbers]
-    rows = pd.DataFrame({"sample_id": sample_ids, "row_number": row_numbers, "sequence": sequences})
-    if rows["sample_id"].duplicated().any() or rows["sample_id"].eq("").any():
-        raise ValueError(f"Sample IDs must be unique and nonempty: {source}")
-    if label != "final":
-        rows.insert(2, "cycle", int(label.split("_")[1]))
+    if third_party and sequences.duplicated().any():
+        raise ValueError(f"Third-party cohort contains duplicate sequences: {source}")
+    if source.name == "final_candidates.csv" and sequences.duplicated().any():
+        raise ValueError(f"Best-cycle cohort contains duplicate sequences: {source}")
+    if not third_party and "sample_id" in original:
+        if original["sample_id"].duplicated().any() or original["sample_id"].eq("").any():
+            raise ValueError(f"Sample IDs must be unique and nonempty: {source}")
+    rows = pd.DataFrame({"row_number": np.arange(1, len(original) + 1),
+                         "sequence": sequences, "length": sequences.str.len().astype(int)})
+    if third_party:
+        rows.insert(0, "method", label)
+    elif label != "final":
+        rows.insert(0, "cycle", int(label.split("_")[1]))
     return rows
 
 
@@ -412,10 +354,10 @@ def _validate_predictions(predictions: pd.DataFrame, rows: pd.DataFrame) -> None
     """Require every original row, in order, to have four positive finite scores."""
     columns = [*rows.columns, *SCORE_COLUMNS]
     if list(predictions.columns) != columns or not predictions[rows.columns].equals(rows):
-        raise ValueError("Prediction rows, sample IDs, or sequence order differ from the input.")
+        raise ValueError("Prediction rows, row numbers, sequences, or lengths differ from the input.")
     scores = predictions[list(SCORE_COLUMNS)].to_numpy(dtype=float)
     if not np.isfinite(scores).all() or (scores <= 0).any():
-        raise ValueError("All 10000 rows require complete positive finite MIC/HC50 predictions.")
+        raise ValueError("All rows require complete positive finite MIC/HC50 predictions.")
 
 
 def _write_prediction_record(path: Path, record: Mapping[str, Any]) -> None:
@@ -425,111 +367,230 @@ def _write_prediction_record(path: Path, record: Mapping[str, Any]) -> None:
     temporary.replace(path)
 
 
-def evaluate_experiment(
-    source_dir: Path, cycle: str, stage: str = "all", *,
-    activity_config: Path | None = None, output_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Predict selected 10000-row cohorts with shared, fingerprinted resume caches.
+def _load_task(selection: str) -> dict[str, Any]:
+    """Resolve a short selector or a JSON task using project-relative paths."""
+    selected = re.fullmatch(r"([0-9]+)-(final|all|[0-9]+)", selection)
+    if selection == "third":
+        path = ROOT / "stch_amp/configs/external_eval_third_party.json"
+    elif selected:
+        path = ROOT / "stch_amp/configs/external_eval_experiment.json"
+    else:
+        path = Path(selection).expanduser()
+        if not path.is_absolute():
+            path = ROOT / path
+        if path.suffix.lower() != ".json":
+            raise ValueError("--config expects third, N-final, N-all, N-cycle_number, or a JSON path.")
+    task, base = load_config(path)
+    source = dict(task["source"])
+    if selected:
+        source.update(type="experiment", experiment=f"experiment_{int(selected[1]):02d}", cycle=selected[2])
+    if selection == "third" and source.get("type") != "third_party":
+        raise ValueError("The third configuration must select third_party inputs.")
+    third_party = source.get("type") == "third_party"
+    output = task["output_dir"]
+    if not isinstance(output, str) or not output.strip():
+        raise ValueError("output_dir must be a nonempty project-relative or absolute path.")
+    if third_party:
+        comparison = _read_json(resolve_path(base, source["comparison_config"]))
+        methods = source["methods"]
+        if (not isinstance(methods, list) or not methods
+                or any(not isinstance(m, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", m) is None for m in methods)
+                or len(set(methods)) != len(methods)):
+            raise ValueError("Third-party methods must be a nonempty list of unique method names.")
+        baselines = comparison["baselines"]
+        paths = {item["method"]: item["path"] for item in baselines}
+        if len(paths) != len(baselines):
+            raise ValueError("Comparison configuration contains duplicate methods.")
+        unknown = set(methods).difference(paths)
+        if unknown:
+            raise ValueError(f"Unknown third-party methods: {sorted(unknown)}")
+        sources = [(method, resolve_path(base, paths[method])) for method in methods]
+    elif source.get("type") == "experiment":
+        experiment = source["experiment"]
+        if not isinstance(experiment, str) or re.fullmatch(r"experiment_[0-9]+", experiment) is None:
+            raise ValueError("source.experiment must have the form experiment_NN.")
+        experiment = f"experiment_{int(experiment.removeprefix('experiment_')):02d}"
+        target = str(source["cycle"])
+        if target not in {"final", "all"} and re.fullmatch(r"[0-9]+", target) is None:
+            raise ValueError("source.cycle must be final, all, or a non-negative cycle number.")
+        cycle = "cycle" if target == "all" else "final" if target == "final" else f"cycle_{int(target)}"
+        sources = _prediction_sources(base / "outputs" / experiment, cycle)
+        output = output.format(experiment=experiment)
+    else:
+        raise ValueError("source.type must be experiment or third_party.")
+    activity_config = resolve_path(base, task["activity_config"])
+    config, model_base = load_config(activity_config)
+    return {"config": config, "base": model_base, "root": resolve_path(base, output),
+            "activity_config": activity_config, "sources": sources, "third_party": third_party}
 
-    ``check`` validates without writing; ``report`` validates completed predictions.
-    ``score`` and ``all`` both save the requested MIC/HC50 CSVs and resume records.
-    """
-    if stage not in {"check", "score", "report", "all"}:
-        raise ValueError("Evaluation supports check/score/report/all only.")
-    source_dir = source_dir.resolve()
-    sources = _prediction_sources(source_dir, cycle)
-    root = output_dir.resolve() if output_dir is not None else source_dir / "analysis/mic_hc50"
-    activity_config = activity_config.resolve() if activity_config is not None else ACTIVITY_CONFIG
-    config, base = load_config(activity_config)
-    context = {"config": config, "base": base, "root": root, "source_dir": source_dir}
-    assets = _check_external(context)
-    protocol = {"protocol": "stch_mic_hc50_predictions_v1", "external_models": assets["fingerprint"],
-                "inputs": {str(path): _file_digest(path) for path in
-                           (Path(__file__), ROOT / "stch_amp/config_io.py", activity_config)}}
-    protocol_path = root / "prediction_protocol.json"
-    if protocol_path.exists():
-        if _read_json(protocol_path) != protocol:
+
+def _check_output_protocol(root: Path, protocol: Mapping[str, Any], assets: Mapping[str, Any]) -> None:
+    """Protect managed artifacts while allowing unrelated directories to coexist."""
+    if root.exists() and not root.is_dir():
+        raise ValueError(f"Prediction output is not a directory: {root}")
+    path = root / "prediction_protocol.json"
+    if path.exists():
+        if _read_json(path) != protocol:
             raise ValueError("Prediction code, configuration, or models changed; refusing to reuse existing results.")
-    elif root.exists() and any(root.iterdir()):
-        raise ValueError(f"Existing prediction directory has no protocol fingerprint: {root}")
-    # Validate every selected input before spending time on external inference.
-    cohorts = [(label, source, _prediction_rows(source, label, assets["fingerprint"]))
-               for label, source in sources]
+    else:
+        managed = [root / name for name in (
+            "external_assets.json", "external_mic_cache.csv", "external_hc50_cache.csv",
+            "external_mic_cache.pending.csv", "external_hc50_cache.pending.csv",
+            "query_ledger.json", "external_queries", "predictions.csv", "predictions.json",
+            "predictions.pending.csv", "prediction_protocol.pending.json",
+        )]
+        managed.extend(root.glob("mic_hc50_*.csv"))
+        managed.extend(root.glob("mic_hc50_*.json"))
+        if any(item.exists() for item in managed):
+            raise ValueError(f"Managed prediction artifacts have no protocol fingerprint: {root}")
+    path = root / "external_assets.json"
+    if path.exists() and _read_json(path) != assets:
+        raise ValueError("External model assets changed; refusing to reuse existing results.")
+
+
+def _completed_prediction(
+    path: Path, signature: Mapping[str, Any], rows: pd.DataFrame,
+) -> pd.DataFrame | None:
+    """Validate signed completed predictions, or identify a resumable pending job."""
+    record_path = path.with_suffix(".json")
+    record = _read_json(record_path) if record_path.exists() else None
+    if record is None:
+        if path.exists():
+            raise ValueError(f"Prediction file has no input fingerprint: {path}")
+        return None
+    if record.get("signature") != signature:
+        raise ValueError(f"Prediction input changed; refusing to overwrite {record_path}")
+    if record.get("status") == "pending":
+        return None
+    if record.get("status") != "complete":
+        raise ValueError(f"Invalid prediction completion record: {record_path}")
+    if not path.is_file() or _file_digest(path) != record.get("predictions_sha256"):
+        raise ValueError(f"Prediction artifact changed or is missing: {path}")
+    predictions = pd.read_csv(path, keep_default_na=False, dtype={"sequence": str})
+    _validate_predictions(predictions, rows)
+    if record.get("n_scored") != len(rows):
+        raise ValueError(f"Prediction row count changed: {path}")
+    return predictions
+
+
+def _save_predictions(path: Path, predictions: pd.DataFrame, signature: Mapping[str, Any]) -> None:
+    """Commit a pending CSV and its completion record without deleting files."""
+    temporary = path.with_suffix(".pending.csv")
+    predictions.to_csv(temporary, index=False)
+    temporary.replace(path)
+    _write_prediction_record(path.with_suffix(".json"), {"status": "complete", "signature": signature,
+        "n_scored": len(predictions), "predictions_sha256": _file_digest(path)})
+
+
+def _evaluate_cohorts(
+    context: Mapping[str, Any], sources: Sequence[tuple[str, Path]], stage: str,
+    *, third_party: bool = False,
+) -> dict[str, Any]:
+    """Preflight every cohort, then resume shared frozen external predictions."""
+    if stage not in {"check", "score", "report"}:
+        raise ValueError("Evaluation supports check/score/report only.")
+    root = context["root"]
+    assets = _check_external(context)
+    protocol = {"protocol": "stch_mic_hc50_predictions_v2",
+                "kind": "third_party" if third_party else "experiment",
+                "external_models": assets["fingerprint"],
+                "inputs": {str(path): _file_digest(path) for path in
+                           (Path(__file__), ROOT / "stch_amp/config_io.py", context["activity_config"])}}
+    _check_output_protocol(root, protocol, assets)
+    cohorts = [(label, path, _prediction_rows(path, label, assets["fingerprint"], third_party=third_party))
+               for label, path in sources]
     signatures = {}
-    for label, source, _ in cohorts:
-        paths = [source]
-        if label == "final":
-            paths += [source.parent / "generation.json", source.parent / "input_signature.json"]
-        signatures[label] = {"protocol": protocol, "inputs": {str(p): _file_digest(p) for p in paths}}
-        record_path = root / f"mic_hc50_{label}.json"
-        if record_path.exists() and _read_json(record_path).get("signature") != signatures[label]:
-            raise ValueError(f"Prediction input changed; refusing to overwrite {record_path}")
+    completed = {}
+    for label, path, rows in cohorts:
+        inputs = [path]
+        if label == "final" and not third_party:
+            if path.name == "final_candidates.csv":
+                inputs += [path.parent / "final_candidates.json", path.parent / "best_checkpoint.json"]
+            else:
+                inputs += [path.parent / "generation.json", path.parent / "input_signature.json"]
+        signatures[label] = {"protocol": protocol, "inputs": {str(p): _file_digest(p) for p in inputs}}
+        completed[label] = _completed_prediction(root / f"mic_hc50_{label}.csv", signatures[label], rows)
+    aggregate_signature = {"protocol": protocol, "cohorts": signatures}
+    aggregate_rows = pd.concat([rows for _, _, rows in cohorts], ignore_index=True) if third_party else None
+    aggregate = (_completed_prediction(root / "predictions.csv", aggregate_signature, aggregate_rows)
+                 if third_party else None)
+    if aggregate is not None and any(frame is None for frame in completed.values()):
+        raise ValueError("Completed aggregate has incomplete individual predictions.")
     if stage == "check":
         return {"status": "ready", "n_cohorts": len(cohorts), "n_rows": len(cohorts) * 10000,
                 "output_dir": str(root), "external_model_fingerprint": assets["fingerprint"]}
-    if stage != "report":
+    if stage == "report" and (any(frame is None for frame in completed.values())
+                              or (third_party and aggregate is None)):
+        raise FileNotFoundError("Complete predictions missing; run --stage score first.")
+    if stage == "score":
         root.mkdir(parents=True, exist_ok=True)
-        _write_prediction_record(protocol_path, protocol)
-        _external_assets(context)
+        if not (root / "prediction_protocol.json").exists():
+            _write_prediction_record(root / "prediction_protocol.json", protocol)
+        if not (root / "external_assets.json").exists():
+            _write_prediction_record(root / "external_assets.json", assets)
     outputs = []
+    frames = []
     for index, (label, source, rows) in enumerate(cohorts, 1):
         destination = root / f"mic_hc50_{label}.csv"
-        record_path = destination.with_suffix(".json")
-        record = _read_json(record_path) if record_path.exists() else {}
-        if destination.exists() and record.get("status") == "complete":
-            if _file_digest(destination) != record.get("predictions_sha256"):
-                raise ValueError(f"Prediction artifact changed: {destination}")
-            predictions = pd.read_csv(destination, keep_default_na=False, dtype={"sample_id": str, "sequence": str})
-            _validate_predictions(predictions, rows)
-            print(f"Reused {label}: 10000/10000 ({index}/{len(cohorts)})", flush=True)
-        else:
-            if stage == "report":
-                raise FileNotFoundError(f"Complete predictions missing: {destination}; run --stage score first.")
-            if destination.exists() and not record:
-                raise ValueError(f"Prediction file has no input fingerprint: {destination}")
+        predictions = completed[label]
+        if predictions is None:
             print(f"Scoring {label}: {index}/{len(cohorts)}, 10000 rows", flush=True)
-            _write_prediction_record(record_path, {"status": "pending", "signature": signatures[label]})
+            _write_prediction_record(destination.with_suffix(".json"),
+                                     {"status": "pending", "signature": signatures[label]})
             predictions = _external_score_rows(context, rows, label)[[*rows.columns, *SCORE_COLUMNS]]
             _validate_predictions(predictions, rows)
-            for path, digest in signatures[label]["inputs"].items():
+            for path, digest in {**protocol["inputs"], **signatures[label]["inputs"]}.items():
                 if _file_digest(Path(path)) != digest:
                     raise ValueError(f"Prediction input changed during inference: {path}")
-            temporary = destination.with_suffix(".pending.csv")
-            predictions.to_csv(temporary, index=False)
-            temporary.replace(destination)
-            _write_prediction_record(record_path, {"status": "complete", "signature": signatures[label],
-                "n_scored": len(predictions), "predictions_sha256": _file_digest(destination)})
+            _save_predictions(destination, predictions, signatures[label])
             print(f"Saved {destination}: 10000/10000", flush=True)
+        else:
+            print(f"Reused {label}: 10000/10000 ({index}/{len(cohorts)})", flush=True)
         outputs.append(str(destination))
-    return {"status": "complete", "n_scored": len(cohorts) * 10000, "outputs": outputs}
+        frames.append(predictions)
+    result = {"status": "complete", "n_scored": len(cohorts) * 10000, "outputs": outputs}
+    if third_party:
+        combined = pd.concat(frames, ignore_index=True)
+        if aggregate is not None:
+            pd.testing.assert_frame_equal(aggregate, combined)
+        elif stage == "score":
+            _write_prediction_record(root / "predictions.json", {"status": "pending", "signature": aggregate_signature})
+            _save_predictions(root / "predictions.csv", combined, aggregate_signature)
+        result["predictions_csv"] = str(root / "predictions.csv")
+    return result
+
+
+def evaluate_experiment(
+    source_dir: Path, cycle: str, stage: str = "score", *,
+    activity_config: Path | None = None, output_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate selected project cohorts using the shared prediction runner."""
+    source_dir = source_dir.resolve()
+    activity_config = activity_config.resolve() if activity_config is not None else ACTIVITY_CONFIG
+    config, base = load_config(activity_config)
+    context = {"config": config, "base": base,
+               "root": output_dir.resolve() if output_dir is not None else source_dir / "analysis/mic_hc50",
+               "activity_config": activity_config}
+    return _evaluate_cohorts(context, _prediction_sources(source_dir, cycle), stage)
+
+
+def evaluate_config(selection: str, stage: str = "score") -> dict[str, Any]:
+    """Run one short selector or explicit task configuration."""
+    task = _load_task(selection)
+    return _evaluate_cohorts(task, task["sources"], stage, third_party=task["third_party"])
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    experiment = parser.add_mutually_exclusive_group(required=True)
-    experiment.add_argument("--experiment", help="Experiment name under outputs/, for example experiment_01.")
-    experiment.add_argument("--experiment-dir", type=Path, help="Explicit experiment path (legacy interface).")
-    parser.add_argument("--cycle", help="cycle: all cycles; cycle_N: one numeric cycle; final: post-fine-tuning cohort.")
-    parser.add_argument("--output-dir", type=Path, help="Prediction output directory; legacy calls use a sealed cohort directory.")
-    parser.add_argument("--activity-config", type=Path)
-    parser.add_argument("--stage", choices=("check", "score", "report", "all"), default="all")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", required=True,
+                        help="third, N-final, N-all, N-cycle_number, or a JSON task path.")
+    parser.add_argument("--stage", choices=("check", "score", "report"), default="score")
     args = parser.parse_args()
-    if args.experiment is not None:
-        if re.fullmatch(r"experiment_[0-9]+", args.experiment) is None:
-            parser.error("--experiment must be an experiment_N name, for example experiment_01.")
-        if args.cycle is None:
-            parser.error("--experiment requires --cycle cycle, --cycle cycle_N, or --cycle final.")
-        source_dir = ROOT / "outputs" / args.experiment
-    else:
-        source_dir = args.experiment_dir
-    if args.cycle is not None:
-        result = evaluate_experiment(source_dir, args.cycle, args.stage,
-                                     activity_config=args.activity_config, output_dir=args.output_dir)
-    else:
-        output = args.output_dir or source_dir / "analysis/measured_activity/full_10000"
-        result = evaluate_full_batch(source_dir, output, args.stage, activity_config=args.activity_config)
-    summary = {key: value for key, value in result.items() if key not in {"generation", "signature", "inputs"}}
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    try:
+        result = evaluate_config(args.config, args.stage)
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        parser.error(str(error))
+    print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

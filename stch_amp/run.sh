@@ -8,7 +8,6 @@ VAE_CONFIG="${SCRIPT_DIR}/configs/pretrain_vae.json"
 PROPERTY_DATA_CONFIG="${SCRIPT_DIR}/configs/property_data.json"
 PROPERTY_CONFIG="${SCRIPT_DIR}/configs/property_model.json"
 GENERATION_CONFIG="${SCRIPT_DIR}/configs/iterative_generation.json"
-ACTIVITY_CONFIG="${SCRIPT_DIR}/configs/measured_activity.json"
 RAW_UNIREF="${PROJECT_DIR}/data/pretraining/uniref-cropped.csv"
 DBAASP_PATH="${PROJECT_DIR}/data/dbaasp.json"
 PROPERTY_FILES=(
@@ -26,12 +25,11 @@ RESUME=0
 EXPERIMENT_NAME=""
 PREDICTOR_RUN=""
 MASTER_SEED=""
-FINAL_SEED=194297
 
 usage() {
   printf '%s\n' \
     "Usage: $0 [--experiment NAME] [--predictor-run PATH] [--seed INTEGER] [--generation-config PATH] [--with-tests] [--dry-run] [--resume]" \
-    "Run training, iterative generation, fine-tuning and final sampling." \
+    "Train predictors and VAE, iterate, then export the best cycle's original candidates." \
     "Without --experiment, the next experiment_NN is selected."
 }
 
@@ -139,27 +137,27 @@ import sys
 from stch_amp.config_io import derive_generator_seeds
 try:
     master = int(sys.argv[1])
-    seeds = derive_generator_seeds(master)
+    derive_generator_seeds(master, include_activity=False)
 except ValueError as error:
     raise SystemExit(f"Invalid --seed: {error}")
-print(master, seeds["final_sampling"])
+print(master)
 PY_SEED
 )"
-  read -r MASTER_SEED FINAL_SEED <<< "${seed_values}"
+  read -r MASTER_SEED <<< "${seed_values}"
   export PYTHONHASHSEED="${MASTER_SEED}"
 fi
 
 prepare_predictors() {
-  python - "${PREDICTOR_RUN}" "${OUTPUT_ROOT}" "${GENERATION_CONFIG}" "${MASTER_SEED}" "${VAE_CONFIG}" "${ACTIVITY_CONFIG}" "${PROPERTY_CONFIG}" "$1" <<'PY'
+  python - "${PREDICTOR_RUN}" "${OUTPUT_ROOT}" "${GENERATION_CONFIG}" "${MASTER_SEED}" "${VAE_CONFIG}" "${PROPERTY_CONFIG}" "$1" <<'PY'
 import sys
 from stch_amp.config_io import load_config, prepare_predictor_run, validate_feedback_config
 config, _ = load_config(sys.argv[3])
 validate_feedback_config(config.get("generation", {}), config.get("vae_update", {}))
 result = prepare_predictor_run(sys.argv[1] or None, *sys.argv[2:4],
-    write=sys.argv[8] == "write",
+    write=sys.argv[7] == "write",
     master_seed=int(sys.argv[4]) if sys.argv[4] else None,
-    vae_config=sys.argv[5], activity_config=sys.argv[6], property_config=sys.argv[7])
-if sys.argv[8] == "check":
+    vae_config=sys.argv[5], property_config=sys.argv[6])
+if sys.argv[7] == "check":
     print("Predictors:", result["predictor_run"] if result["predictors_reused"] else "train new MIC/HC50 models")
     if result["relocated_paths"]:
         print("Resolved predictor paths:", result["relocated_paths"])
@@ -234,23 +232,18 @@ with open(sys.argv[1], encoding='utf-8') as handle:
     saved = json.load(handle)
 if sys.argv[2] and int(sys.argv[2]) != saved['master_seed']:
     raise SystemExit('Resume --seed differs from the saved master seed.')
-print(saved['master_seed'], saved['stage_seeds']['final_sampling'])
+print(saved['master_seed'])
 PY_RESUME
 )"
-  read -r MASTER_SEED FINAL_SEED <<< "${saved_seeds}"
+  read -r MASTER_SEED <<< "${saved_seeds}"
   export PYTHONHASHSEED="${MASTER_SEED}"
   GENERATION_CONFIG="${CONFIG_SNAPSHOT_DIR}/iterative_generation.json"
-  ACTIVITY_CONFIG="${CONFIG_SNAPSHOT_DIR}/measured_activity.json"
-  require_files "${GENERATION_CONFIG}" "${ACTIVITY_CONFIG}"
+  require_files "${GENERATION_CONFIG}"
   python -m stch_amp.gen_iter --config "${GENERATION_CONFIG}" --resume-check
   if ((RUN_TESTS == 1)); then
     run_command "${SCRIPT_DIR}/validation/run_tests.sh"
   fi
   run_command python -m stch_amp.gen_iter --config "${GENERATION_CONFIG}" --resume
-  run_command python -m stch_amp.train --measured-activity-from "${OUTPUT_ROOT}" \
-    --stage all --final-seed "${FINAL_SEED}" --activity-config "${ACTIVITY_CONFIG}"
-  run_command python -m stch_amp.gen_iter --activity-from "${OUTPUT_ROOT}" \
-    --final-seed "${FINAL_SEED}" --activity-config "${ACTIVITY_CONFIG}"
   if ((DRY_RUN == 1)); then
     printf 'Resume dry run completed.\n'
   else
@@ -259,16 +252,21 @@ PY_RESUME
   exit 0
 fi
 
+# Fresh default runs reproduce experiment_02's stage seeds; resume uses saved seeds.
+if [[ -z "${MASTER_SEED}" ]]; then
+  MASTER_SEED=1688
+  export PYTHONHASHSEED="${MASTER_SEED}"
+fi
+
 require_files \
   "${VAE_CONFIG}" \
-  "${PROPERTY_DATA_CONFIG}" \
-  "${PROPERTY_CONFIG}" \
   "${GENERATION_CONFIG}" \
-  "${ACTIVITY_CONFIG}" \
-  "${RAW_UNIREF}" \
-  "${ESAMPMIC_INPUTS[@]}" \
-  "${PROJECT_DIR}/data/property_predictor/hemopi2/cross_val_dataset.csv" \
-  "${PROJECT_DIR}/data/property_predictor/hemopi2/independent_dataset.csv"
+  "${RAW_UNIREF}"
+if [[ -z "${PREDICTOR_RUN}" ]]; then
+  require_files "${PROPERTY_DATA_CONFIG}" "${PROPERTY_CONFIG}" "${ESAMPMIC_INPUTS[@]}" \
+    "${PROJECT_DIR}/data/property_predictor/hemopi2/cross_val_dataset.csv" \
+    "${PROJECT_DIR}/data/property_predictor/hemopi2/independent_dataset.csv"
+fi
 prepare_predictors check
 
 printf 'Experiment output: %s\n' "${OUTPUT_ROOT}"
@@ -288,10 +286,14 @@ if ((RUN_TESTS == 1)); then
   run_command "${SCRIPT_DIR}/validation/run_tests.sh"
 fi
 
-prepare_property_data
+if [[ -z "${PREDICTOR_RUN}" ]]; then
+  prepare_property_data
+fi
 
 if ((DRY_RUN == 0)); then
-  require_files "${PROPERTY_FILES[@]}"
+  if [[ -z "${PREDICTOR_RUN}" ]]; then
+    require_files "${PROPERTY_FILES[@]}"
+  fi
   require_fresh_output
   mkdir -p "${CONFIG_SNAPSHOT_DIR}"
   printf '%s\n' "${EXPERIMENT_NAME}" > "${REPRO_DIR}/experiment_name.txt"
@@ -300,10 +302,8 @@ if ((DRY_RUN == 0)); then
   conda list --json > "${REPRO_DIR}/conda_packages.json"
   checksum_inputs=(
     "${VAE_CONFIG}"
-    "${PROPERTY_DATA_CONFIG}"
     "${PROPERTY_CONFIG}"
     "${GENERATION_CONFIG}"
-    "${ACTIVITY_CONFIG}"
     stch_amp/train.py
     stch_amp/train_properties.py
     stch_amp/prepare_property_data.py
@@ -314,12 +314,15 @@ if ((DRY_RUN == 0)); then
     stch_amp/predictors/property_model.py
     stch_amp/generation/candidate_evaluator.py
     "${RAW_UNIREF}"
-    "${PROPERTY_FILES[@]}"
     "${DBAASP_PATH}"
-    "${ESAMPMIC_INPUTS[@]}"
   )
+  if [[ -z "${PREDICTOR_RUN}" ]]; then
+    checksum_inputs+=("${PROPERTY_DATA_CONFIG}" "${PROPERTY_FILES[@]}" "${ESAMPMIC_INPUTS[@]}")
+  fi
   sha256sum "${checksum_inputs[@]}" > "${CHECKSUMS_PATH}"
-  cp "${PROPERTY_DATA_CONFIG}" "${CONFIG_SNAPSHOT_DIR}/property_data.json"
+  if [[ -z "${PREDICTOR_RUN}" ]]; then
+    cp "${PROPERTY_DATA_CONFIG}" "${CONFIG_SNAPSHOT_DIR}/property_data.json"
+  fi
   if [[ -n "${PREDICTOR_RUN}" ]]; then
     cp "${PREDICTOR_RUN}/training_summary.json" "${CONFIG_SNAPSHOT_DIR}/predictor_training_summary.json"
     sha256sum "${PREDICTOR_RUN}/training_summary.json" >> "${CHECKSUMS_PATH}"
@@ -329,10 +332,9 @@ fi
 run_command prepare_predictors write
 GENERATION_CONFIG="${CONFIG_SNAPSHOT_DIR}/iterative_generation.json"
 VAE_CONFIG="${CONFIG_SNAPSHOT_DIR}/pretrain_vae.json"
-ACTIVITY_CONFIG="${CONFIG_SNAPSHOT_DIR}/measured_activity.json"
 PROPERTY_CONFIG="${CONFIG_SNAPSHOT_DIR}/property_model.json"
 if ((DRY_RUN == 0)); then
-  sha256sum "${VAE_CONFIG}" "${ACTIVITY_CONFIG}" "${PROPERTY_CONFIG}" >> "${CHECKSUMS_PATH}"
+  sha256sum "${VAE_CONFIG}" "${PROPERTY_CONFIG}" >> "${CHECKSUMS_PATH}"
   if [[ -n "${MASTER_SEED}" ]]; then
     sha256sum "${REPRO_DIR}/generator_seeds.json" >> "${CHECKSUMS_PATH}"
   fi
@@ -354,12 +356,6 @@ fi
 
 run_command python -m stch_amp.gen_iter \
   --config "${GENERATION_CONFIG}"
-
-run_command python -m stch_amp.train \
-  --measured-activity-from "${OUTPUT_ROOT}" --stage all --final-seed "${FINAL_SEED}" --activity-config "${ACTIVITY_CONFIG}"
-
-run_command python -m stch_amp.gen_iter \
-  --activity-from "${OUTPUT_ROOT}" --final-seed "${FINAL_SEED}" --activity-config "${ACTIVITY_CONFIG}"
 
 if ((DRY_RUN == 1)); then
   printf 'Dry run completed.\n'

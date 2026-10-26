@@ -52,7 +52,7 @@ from ..vae.vae_update import (
     update_vae,
 )
 from .candidate_evaluator import CandidateEvaluator, EvaluationBatch
-from .candidate_io import FINAL_COLUMNS, atomic_json, compact_frame, mean_stch_scores, read_candidate_frame, write_compact_selection
+from .candidate_io import FINAL_COLUMNS, atomic_json, compact_frame, mean_stch_scores, read_candidate_frame, write_compact_selection, export_best_candidates
 from .candidate_quality import CandidateQualityConfig
 from .candidate_quality import mic_uncertainty_quality_mask, ood_quality_mask
 from .candidate_selection import (
@@ -1980,7 +1980,7 @@ def _run_pipeline(config_path: str | Path, *, resume_report: dict | None = None,
         "config": str(Path(config_path).resolve()),
         "objective_count": 2,
         "objectives": [
-            "F1=pessimistic MIC target loss with support penalty",
+            "F1=linear smooth-worst robust log10 MIC relative to a calibrated reference with support penalty",
             "F2=pessimistic HC50 target loss with support penalty",
         ],
         "robust_objective_config": asdict(objective_config),
@@ -2040,6 +2040,13 @@ def _run_pipeline(config_path: str | Path, *, resume_report: dict | None = None,
         "evaluator_cache_key_payload": evaluator.cache_key_payload,
     }
     if fixed_count is not None:
+        final = export_best_candidates(output_dir, cycles_dir, best_checkpoint, expected_count=fixed_count)
+        best_checkpoint = json.loads((output_dir / "best_checkpoint.json").read_text())
+        summary.update(final_candidate_count=final["final_candidate_count"],
+                       final_candidates_csv=final["final_candidates_csv"],
+                       final_candidates_fasta=final["final_candidates_fasta"],
+                       final_candidate_protocol=final["protocol"],
+                       final_candidate_provenance=final, best_checkpoint=best_checkpoint)
         summary["cycles"] = [{"cycle": item["cycle"], "summary_path": str(
             cycles_dir / f"cycle_{int(item['cycle']):03d}" / "summary.json")} for item in cycle_summaries]
         summary["all_candidates_csv"] = summary["all_candidates_fasta"] = None

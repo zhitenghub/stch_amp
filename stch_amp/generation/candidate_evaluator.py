@@ -44,7 +44,7 @@ def _to_jsonable(value: Any) -> Any:
 class CandidateEvaluator:
     """Frozen two-objective evaluator independent of the VAE.
 
-    Both objectives are minimized target losses. Ensemble uncertainty and
+    Both objectives are minimized: linear MIC and saturating HC50 losses. Ensemble uncertainty and
     representation-space extrapolation are already included in each objective.
     Sequence validity remains a separate constraint.
     """

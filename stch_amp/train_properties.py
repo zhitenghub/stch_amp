@@ -1876,7 +1876,8 @@ def main() -> None:
     generation["predictor"].update(mic_model_paths=final["mic_models"],
         hc50_model_paths=final["hc50_models"], mic_metadata_path=final["mic_metadata"],
         hc50_metadata_path=final["hc50_metadata"], support_path=final["support_artifact"],
-        prott5_dtype="float32", prott5_microbatch=32, prott5_matmul_precision="highest")
+        prott5_dtype="float32", prott5_microbatch=generation["predictor"].get("prott5_microbatch", 8),
+        prott5_matmul_precision="highest")
     write_json(snapshot, generation)
     write_json(output_dir / "generation_config.json", generation)
     write_json(output_dir / "property_support_metadata.json", {

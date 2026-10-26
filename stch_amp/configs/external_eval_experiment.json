@@ -1,0 +1,10 @@
+{
+  "project_root": "../..",
+  "activity_config": "stch_amp/configs/measured_activity.json",
+  "source": {
+    "type": "experiment",
+    "experiment": "experiment_02",
+    "cycle": "final"
+  },
+  "output_dir": "outputs/{experiment}/analysis/mic_hc50"
+}

@@ -4,14 +4,98 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
+
+from ..config_io import file_digest
+from ..sequence.fasta_utils import is_standard_sequence
+
+
+BEST_CANDIDATES_PROTOCOL = "best_cycle_candidates_v1"
+
+
+def export_best_candidates(
+    output: Path, cycles: Path, best: Mapping[str, object] | None, *, expected_count: int = 10000,
+) -> dict[str, object]:
+    """Copy the selected cycle verbatim; commit provenance after both exports exist."""
+    if not best:
+        raise ValueError("No qualified best checkpoint; cannot export final candidates.")
+    cycle = int(best["evaluation_cycle"] if "evaluation_cycle" in best else best["cycle"])
+    source = (cycles / f"cycle_{cycle:03d}" / "candidates_10000.csv").resolve()
+    rows = pd.read_csv(source, keep_default_na=False)
+    if "sequence" not in rows or len(rows) != expected_count:
+        raise ValueError(f"Best cycle must contain exactly {expected_count} candidates: {source}")
+    sequences = rows["sequence"].tolist()
+    if len(set(sequences)) != expected_count or not all(
+        isinstance(seq, str) and is_standard_sequence(seq) and len(seq) <= 40 for seq in sequences
+    ):
+        raise ValueError("Best cycle candidates must be unique standard peptide sequences.")
+    for kind in ("encoder", "decoder"):
+        if file_digest(Path(str(best[kind]))) != best[f"{kind}_sha256"]:
+            raise ValueError(f"Best checkpoint {kind} checksum mismatch.")
+    destination = (output / "final_candidates.csv").resolve()
+    fasta = (output / "final_candidates.fasta").resolve()
+    fasta_bytes = "".join(f">candidate_{i:05d}\n{seq}\n" for i, seq in enumerate(sequences, 1)).encode()
+    record = {
+        "protocol": BEST_CANDIDATES_PROTOCOL, "evaluation_cycle": cycle,
+        "weights_training_cycle": best.get("weights_training_cycle"),
+        "candidate_source": str(source), "candidate_source_sha256": file_digest(source),
+        "final_candidate_count": expected_count, "final_candidates_csv": str(destination),
+        "final_candidates_csv_sha256": file_digest(source),
+        "final_candidates_fasta": str(fasta), "final_candidates_fasta_sha256": sha256(fasta_bytes).hexdigest(),
+        **{key: best[key] for key in ("encoder", "decoder", "encoder_sha256", "decoder_sha256")},
+    }
+    marker = output / "final_candidates.json"
+    if marker.exists() and json.loads(marker.read_text()) != record:
+        raise ValueError("Existing final candidate provenance differs from the selected best cycle.")
+    # Validate every existing destination before writing anything.
+    for path, digest in ((destination, record["final_candidates_csv_sha256"]),
+                         (fasta, record["final_candidates_fasta_sha256"])):
+        if path.exists() and file_digest(path) != digest:
+            raise ValueError(f"Existing final candidate output differs: {path}")
+    output.mkdir(parents=True, exist_ok=True)
+    for path, data in ((destination, None), (fasta, fasta_bytes)):
+        if not path.exists():
+            with tempfile.NamedTemporaryFile(dir=output, delete=False) as handle:
+                temporary = Path(handle.name)
+                if data is not None:
+                    handle.write(data)
+            if data is None:
+                shutil.copyfile(source, temporary)
+            if file_digest(temporary) != record[f"final_candidates_{'csv' if data is None else 'fasta'}_sha256"]:
+                raise ValueError("Candidate source changed during export.")
+            os.replace(temporary, path)
+    atomic_json(output / "best_checkpoint.json", {**best, **record})
+    atomic_json(marker, record)
+    return record
+
+
+def validate_final_candidates(output: Path) -> dict[str, object]:
+    """Verify the committed final cohort without loading prediction models."""
+    record = json.loads((output / "final_candidates.json").read_text())
+    if record.get("protocol") != BEST_CANDIDATES_PROTOCOL:
+        raise ValueError("Unsupported final candidate protocol.")
+    best = json.loads((output / "best_checkpoint.json").read_text())
+    for key in ("evaluation_cycle", "weights_training_cycle", "candidate_source", "encoder", "decoder",
+                "encoder_sha256", "decoder_sha256"):
+        if best.get(key) != record.get(key):
+            raise ValueError(f"Final candidates differ from best checkpoint: {key}")
+    paths = {"candidate_source": Path(record["candidate_source"]),
+             "final_candidates_csv": output / "final_candidates.csv",
+             "final_candidates_fasta": output / "final_candidates.fasta"}
+    for key, path in paths.items():
+        if file_digest(path) != record[f"{key}_sha256"]:
+            raise ValueError(f"Final candidate checksum mismatch: {path}")
+    return record
+
 
 if TYPE_CHECKING:
     from .candidate_selection import CandidateSelection

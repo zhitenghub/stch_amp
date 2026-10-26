@@ -197,10 +197,41 @@ def test_predictor_preflight_does_not_require_or_copy_old_vae(completed_predicto
     assert not output.exists()
 
 
+def test_predictor_bundle_has_independent_manifests_and_checksums(completed_predictor):
+    run, output, config = completed_predictor
+    summary_path = run / "training_summary.json"
+    summary = json.loads(summary_path.read_text())
+    for kind in ("mic", "hc50"):
+        manifest = run / f"{kind}_split_manifest.csv"
+        manifest.write_text("Sequence,Split\nACDE,train\n")
+        summary[f"{kind}_split_manifest"] = str(manifest)
+    summary["source_experiment"] = str(run / "unavailable_original_experiment")
+    summary_path.write_text(json.dumps(summary))
+    manifest_path = run / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "protocol": "internal_predictor_bundle_v1", "shared_files": {},
+        "files": {p.name: {"sha256": file_digest(p)} for p in run.iterdir() if p.is_file()},
+    }))
+    vae = config.parent / "vae.json"
+    vae.write_text(json.dumps({"project_root": ".", "training": {"seed": 7}}))
+    prepare_predictor_run(run, output, config, write=True, master_seed=1688, vae_config=vae)
+    assert (output / "training/properties/mic_split_manifest.csv").read_bytes() == (
+        run / "mic_split_manifest.csv").read_bytes()
+    assert not (output / "intermediate/reproducibility/input_configs/measured_activity.json").exists()
+    (run / "adapter.npz").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        prepare_predictor_run(run, output, config)
+
+
+@pytest.mark.parametrize("microbatch", [None, 8])
 def test_predictor_setup_binds_fresh_vae_and_copies_independent_manifests(
-    completed_predictor, monkeypatch,
+    completed_predictor, monkeypatch, microbatch,
 ):
     run, output, config = completed_predictor
+    if microbatch is not None:
+        template = json.loads(config.read_text())
+        template["predictor"]["prott5_microbatch"] = microbatch
+        config.write_text(json.dumps(template))
     monkeypatch.setenv("AMP_OUTPUT_ROOT", "/wrong/caller/experiment")
     original = file_digest(run / "training_summary.json")
     result = prepare_predictor_run(run, output, config, write=True)
@@ -214,7 +245,7 @@ def test_predictor_setup_binds_fresh_vae_and_copies_independent_manifests(
     assert predictor["mic_model_paths"] == [str(run / "mic.keras")]
     assert predictor["prott5_dtype"] == "float32"
     assert predictor["prott5_matmul_precision"] == "highest"
-    assert predictor["prott5_microbatch"] == 32
+    assert predictor["prott5_microbatch"] == 8
     assert (output / "training/properties/mic_split_manifest.csv").is_file()
     assert predictor["objective_calibration"]["mic_manifest_path"] == str(
         output / "training/properties/mic_split_manifest.csv"
@@ -251,6 +282,12 @@ def test_generator_seed_derivation_is_stable_and_handles_boundaries():
     assert derive_generator_seeds(0)["final_sampling"] == 9
     assert derive_generator_seeds(2**31 - 1)["vae_training"] == 2**31 - 1
     assert derive_generator_seeds(2**31 - 1)["final_sampling"] == 8
+
+
+def test_iteration_seeds_do_not_require_unused_final_sampling_seeds():
+    seeds = derive_generator_seeds(3192, include_activity=False)
+    assert list(seeds) == ["vae_training", "generation", "tchebycheff", "vae_update", "monitor"]
+    assert list(seeds.values()) == list(range(3192, 3197))
 
 
 @pytest.mark.parametrize("seed", [True, 1.5, "42", -1, 2**31, 3192, 3193, 3194])
@@ -305,9 +342,9 @@ def test_full_setup_uses_seeded_snapshots_and_preserves_source_inputs(
     assert {path: file_digest(path) for path in original_paths} == before
 
 
-def test_seeded_setup_requires_all_stage_templates(completed_predictor):
+def test_seeded_setup_requires_vae_template(completed_predictor):
     run, output, config = completed_predictor
-    with pytest.raises(ValueError, match="both VAE and measured-activity"):
+    with pytest.raises(ValueError, match="VAE config template"):
         prepare_predictor_run(run, output, config, master_seed=42)
     assert not output.exists()
 
@@ -444,6 +481,7 @@ def test_fresh_predictor_setup_needs_no_historical_models_and_keeps_training_see
     assert prop["training"]["output_dir"] == str(output / "training/properties")
     generation = json.loads((snapshots / "iterative_generation.json").read_text())
     assert generation["generation"]["seed"] == 20261016
+    assert generation["predictor"]["prott5_microbatch"] == 8
     assert all("prott5_baseline" in path for path in generation["predictor"]["mic_model_paths"])
     assert not (output / "training/properties").exists()
     assert json.loads((output / "intermediate/reproducibility/predictor_training.json").read_text())["predictor_run"] is None

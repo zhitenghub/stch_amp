@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 
 import numpy as np
 
@@ -134,3 +134,28 @@ def test_cache_key_tracks_property_model_signature():
     finally:
         first.close()
         second.close()
+
+
+def test_cache_reuses_only_matching_objective_reference_and_scales(tmp_path):
+    from stch_amp.predictors.property_model import RobustObjectiveConfig
+    from stch_amp.sequence.sequence_constraints import ConstraintConfig
+
+    original = RobustObjectiveConfig(mic_reference_log10=-2., mic_scale=1.5)
+    configs = (original, original, replace(original, mic_reference_log10=-3.),
+               replace(original, mic_scale=2.), replace(original, hc50_scale=.5))
+    calls = []
+    keys = []
+    for config in configs:
+        predictor = FakePropertyPredictor()
+        predictor.cache_signature["robust_objectives"] = asdict(config)
+        evaluator = CandidateEvaluator(property_predictor=predictor,
+            constraint_config=ConstraintConfig(), cache_path=tmp_path / "predictions.sqlite")
+        try:
+            evaluator.evaluate(["ACDEFG"])
+            calls.append(predictor.calls)
+            keys.append(evaluator.evaluator_key)
+        finally:
+            evaluator.close()
+    assert calls == [1, 0, 1, 1, 1]
+    assert keys[0] == keys[1]
+    assert len(set(keys)) == 4

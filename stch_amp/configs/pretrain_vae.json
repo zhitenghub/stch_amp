@@ -27,7 +27,7 @@
     "early_stopping_min_delta": 0.0005,
     "learning_rate": 0.0003,
     "validation_fraction": 0.02,
-    "seed": 7,
+    "seed": 1688,
     "output_dir": "${AMP_OUTPUT_ROOT}/training/vae"
   }
 }

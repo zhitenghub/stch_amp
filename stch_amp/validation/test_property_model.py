@@ -654,7 +654,7 @@ def test_robust_objectives_are_pessimistic_smooth_and_differentiable(
     )
     assert result.log10_hc50[0] == pytest.approx(2.0, abs=1e-5)
     assert result.robust_log10_hc50[0] == pytest.approx(1.0, abs=1e-5)
-    assert result.mic_target_loss[0] == pytest.approx(0.2 * np.logaddexp(0, 2.5), abs=1e-5)
+    assert result.mic_target_loss[0] == pytest.approx(0.5, abs=1e-5)
     assert result.hc50_target_loss[0] == pytest.approx(0.2 * np.logaddexp(0, -10), abs=1e-7)
     assert result.mic_ood_penalty[0] > 0.0
     assert result.hc50_ood_penalty[0] > 0.0
@@ -694,6 +694,45 @@ def test_smooth_target_loss_keeps_gradient_beyond_target_and_is_stable():
     assert np.all(np.diff(losses.numpy()) > 0)
 
 
+def test_linear_mic_gradients_cross_target_and_hc50_keeps_saturation(monkeypatch):
+    import tensorflow as tf
+
+    mic_logs = tf.Variable(np.repeat([[2.], [1.], [0.], [-1.]], 3, axis=1), dtype=tf.float32)
+    hc50_logs = tf.Variable([1., 2., 3., 4.], dtype=tf.float32)
+    predictor = DifferentiablePropertyPredictor.__new__(DifferentiablePropertyPredictor)
+    predictor.objective_config = RobustObjectiveConfig(
+        mic_scale=2., mic_reference_log10=-.5, hc50_scale=.5, ood_penalty_weight=.25,
+    )
+    predictor._objective_species_indices = (0, 1, 2)
+    predictor.mic_means, predictor.mic_scales = np.zeros(3), np.ones(3)
+    predictor.hc50_mean, predictor.hc50_scale = 0., 1.
+    predictor.mean_weight, predictor.weakest_weight = .7, .3
+    for name in ("_mic_feature_extractors", "_hc50_feature_extractors", "_mic_support",
+                 "_hc50_support", "_mic_support_thresholds", "_hc50_support_thresholds"):
+        setattr(predictor, name, None)
+    monkeypatch.setattr(predictor, "_member_standardized_mic", lambda *args: mic_logs[None, :, :])
+    monkeypatch.setattr(predictor, "_member_standardized_hc50", lambda *args: hc50_logs[None, :])
+    monkeypatch.setattr(predictor, "_support_distance", lambda *args, **kwargs:
+                        (tf.zeros(4), tf.ones(4)))
+    with tf.GradientTape(persistent=True) as tape:
+        components = predictor.objective_components(tf.zeros((4, 1, 21)), tf.ones(4, tf.int32))
+        mic_loss = tf.reduce_sum(components["objectives"][:, 0])
+        hc50_loss = tf.reduce_sum(components["objectives"][:, 1])
+    mic_gradients = tape.gradient(mic_loss, mic_logs).numpy()
+    hc50_gradients = tape.gradient(hc50_loss, hc50_logs).numpy()
+    np.testing.assert_allclose(mic_gradients.sum(axis=1), [.5] * 4, atol=1e-6)
+    np.testing.assert_allclose(np.diff(components["objectives"][:, 0]), [-.5] * 3, atol=1e-6)
+    assert components["objectives"][-1, 0] < 0  # No clipping past the calibrated reference.
+    gap = (2. - components["robust_hc50_log"].numpy()) / .5 / .2
+    np.testing.assert_allclose(components["hc50_target_loss"], .2 * np.logaddexp(0, gap), atol=1e-6)
+    np.testing.assert_allclose(components["objectives"][:, 1], .2 * np.logaddexp(0, gap) + .5, atol=1e-6)
+    np.testing.assert_allclose(hc50_gradients, -2. / (1. + np.exp(-gap)), atol=1e-6)
+    assert np.all(np.diff(np.abs(hc50_gradients)) < 0)
+    predictor.objective_config = replace(predictor.objective_config, mic_target_um=100.)
+    other = predictor.objective_components(tf.zeros((4, 1, 21)), tf.ones(4, tf.int32))
+    np.testing.assert_array_equal(other["objectives"], components["objectives"])
+
+
 def test_smooth_worst_mic_gap_focuses_the_weakest_species():
     import tensorflow as tf
 
@@ -716,13 +755,14 @@ def test_calibration_uses_only_validation_and_freezes_scales(tmp_path):
         def __init__(self):
             self.max_length = 40
             self.objective_config = RobustObjectiveConfig()
+            self._objective_species_indices = (0, 1, 2)
             self.cache_signature = {"model": "test-model"}
             self.seen = []
 
         def predict(self, sequences):
             self.seen.append(list(sequences))
             return SimpleNamespace(
-                robust_broad_log10_mic=np.array([1., 3.]),
+                robust_log10_mic_by_species=np.repeat([[1.], [3.]], 3, axis=1),
                 robust_log10_hc50=np.array([2., 2.]),
             )
 
@@ -742,6 +782,7 @@ def test_calibration_uses_only_validation_and_freezes_scales(tmp_path):
     )
     assert predictor.seen == [["ACD", "ACE"], ["KKK", "RRR"]]
     assert predictor.objective_config.mic_scale == pytest.approx(1.)
+    assert predictor.objective_config.mic_reference_log10 == pytest.approx(0.)
     assert predictor.objective_config.hc50_scale == pytest.approx(0.1)
     assert record["calibration"]["mic"]["excluded_test_overlap"] == 1
     assert record["calibration"]["hc50"]["scale_floor_applied"]
@@ -761,13 +802,14 @@ def test_mic_calibration_excludes_cross_species_training_sequences(tmp_path):
         def __init__(self):
             self.max_length = 40
             self.objective_config = RobustObjectiveConfig()
+            self._objective_species_indices = (0, 1, 2)
             self.cache_signature = {"model": "test-model"}
             self.seen = []
 
         def predict(self, sequences):
             self.seen.append(list(sequences))
             return SimpleNamespace(
-                robust_broad_log10_mic=np.array([1., 3.]),
+                robust_log10_mic_by_species=np.repeat([[1.], [3.]], 3, axis=1),
                 robust_log10_hc50=np.array([2., 2.]),
             )
 
@@ -797,6 +839,81 @@ def test_mic_calibration_excludes_cross_species_training_sequences(tmp_path):
         Predictor().calibrate_objective_scales(
             mic_manifest_path=mic, hc50_manifest_path=hc50,
         )
+
+
+@pytest.fixture
+def objective_calibration_case(tmp_path):
+    class Predictor(DifferentiablePropertyPredictor):
+        def __init__(self):
+            self.max_length = 40
+            self.objective_config = RobustObjectiveConfig()
+            self._objective_species_indices = (1, 2)
+            self.cache_signature = {"model": "test-model"}
+            self.mic_values = np.array([[50., value, value] for value in (-1., 0., 1., 2.)])
+            self.hc50_value = 2.
+
+        def predict(self, sequences):
+            return SimpleNamespace(
+                robust_log10_mic_by_species=self.mic_values,
+                robust_broad_log10_mic=np.full(len(sequences), 1000.),
+                robust_log10_hc50=np.full(len(sequences), self.hc50_value),
+            )
+
+    mic, hc50 = tmp_path / "mic.csv", tmp_path / "hc50.csv"
+    pd.DataFrame({"Sequence": ["ACD", "ACE", "ACF", "ACG"],
+                  "Split": ["validation"] * 4}).to_csv(mic, index=False)
+    pd.DataFrame({"Sequence": ["KKK", "RRR"],
+                  "Split": ["validation"] * 2}).to_csv(hc50, index=False)
+    return Predictor(), mic, hc50
+
+
+@pytest.mark.parametrize("constant", [False, True])
+def test_mic_calibration_uses_optimized_species_and_freezes_reference(objective_calibration_case, constant):
+    predictor, mic, hc50 = objective_calibration_case
+    if constant:
+        predictor.mic_values[:, 1:] = 1.
+    record = predictor.calibrate_objective_scales(mic_manifest_path=mic, hc50_manifest_path=hc50)
+    expected_scale, expected_minimum = (.1, 1.) if constant else (1.5, -1.)
+    expected_reference = expected_minimum - expected_scale
+    assert predictor.objective_config.mic_scale == pytest.approx(expected_scale)
+    assert predictor.objective_config.mic_reference_log10 == pytest.approx(expected_reference)
+    assert record["calibration"]["mic"]["minimum"] == pytest.approx(expected_minimum)
+    assert record["calibration"]["mic"]["reference_log10"] == pytest.approx(expected_reference)
+    assert record["calibration"]["mic"]["scale_floor_applied"] == constant
+    assert record["predictor_signature"]["robust_objectives"]["mic_reference_log10"] == pytest.approx(expected_reference)
+    assert predictor.objective_config.hc50_scale == pytest.approx(.1)
+    with pytest.raises(RuntimeError, match="frozen"):
+        predictor.calibrate_objective_scales(mic_manifest_path=mic, hc50_manifest_path=hc50)
+
+
+@pytest.mark.parametrize("kind", ["mic", "hc50"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_calibration_rejects_nonfinite_predictions(objective_calibration_case, kind, value):
+    predictor, mic, hc50 = objective_calibration_case
+    before = predictor.objective_config
+    if kind == "mic":
+        predictor.mic_values[0, 1] = value
+    else:
+        predictor.hc50_value = value
+    with pytest.raises(ValueError, match="Non-finite"):
+        predictor.calibrate_objective_scales(mic_manifest_path=mic, hc50_manifest_path=hc50)
+    assert predictor.objective_config == before
+
+
+@pytest.mark.parametrize("kind", ["mic", "hc50"])
+def test_calibration_rejects_insufficient_validation(objective_calibration_case, kind):
+    predictor, mic, hc50 = objective_calibration_case
+    path = mic if kind == "mic" else hc50
+    frame = pd.read_csv(path).iloc[:1]
+    frame.to_csv(path, index=False)
+    with pytest.raises(ValueError, match=f"Insufficient eligible {kind}"):
+        predictor.calibrate_objective_scales(mic_manifest_path=mic, hc50_manifest_path=hc50)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_mic_reference_requires_finite_value(value):
+    with pytest.raises(ValueError, match="mic_reference_log10 must be finite"):
+        RobustObjectiveConfig(mic_reference_log10=value)
 
 
 @pytest.mark.parametrize("name", ["mic_scale", "hc50_scale", "target_softplus_temperature", "mic_worst_temperature"])

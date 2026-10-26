@@ -53,9 +53,15 @@ def inspect_resume(config_path: str | Path) -> dict:
     if (output / 'run_summary.json').exists():
         raise ValueError('Generation already completed; resume is unnecessary.')
     saved = read_json(intermediate / 'resolved_config.json')
+    calibration = read_json(intermediate / 'objective_calibration.json')
+    saved_objectives = saved['predictor']['robust_objectives']
+    calibrated_objectives = calibration.get('objectives', {})
+    if 'mic_reference_log10' in saved_objectives or 'mic_reference_log10' in calibrated_objectives:
+        if saved_objectives != calibrated_objectives:
+            raise ValueError('Saved objective reference/scales disagree with the calibrated run.')
     incoming = json.loads(json.dumps(config))
     for value in (saved, incoming):
-        for name in ('mic_scale', 'hc50_scale'):
+        for name in ('mic_scale', 'hc50_scale', 'mic_reference_log10'):
             value['predictor']['robust_objectives'].pop(name, None)
     if incoming != saved:
         raise ValueError('Resume requires the original generation configuration.')
@@ -88,7 +94,6 @@ def inspect_resume(config_path: str | Path) -> dict:
         for name in ('active_encoder_after_cycle', 'active_decoder_after_cycle'):
             if not Path(summaries[-1][name]).is_file():
                 raise FileNotFoundError(summaries[-1][name])
-    calibration = read_json(intermediate / 'objective_calibration.json')
     if not isinstance(calibration.get('predictor_signature'), dict):
         raise ValueError('Saved objective calibration lacks its predictor signature.')
     cache_path = resolve_path(base, config['pipeline']['prediction_cache'])

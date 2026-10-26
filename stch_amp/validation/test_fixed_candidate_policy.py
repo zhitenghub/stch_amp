@@ -201,13 +201,14 @@ def synthetic_iteration(tmp_path, monkeypatch, request):
     """Run the orchestration with fake predictors/trainers and real temporary cache/IO."""
     initial = tmp_path / "initial.keras"
     initial.write_bytes(b"initial")
-    objective = pipeline.RobustObjectiveConfig()
+    objective = pipeline.RobustObjectiveConfig(mic_reference_log10=-2.5, mic_scale=1.5, hc50_scale=.5)
     frozen_signature = {"robust_objectives": asdict(objective), "objective_calibration": {}}
     config = {
         "project_root": str(tmp_path),
         "pipeline": {"output_dir": str(tmp_path / "generation"), "intermediate_dir": str(tmp_path / "intermediate"),
                      "prediction_cache": str(tmp_path / "predictions.sqlite"), "show_progress": False},
-        "predictor": {"objective_calibration": {"mic_manifest_path": "mic.csv", "hc50_manifest_path": "hc50.csv"}},
+        "predictor": {"robust_objectives": asdict(pipeline.RobustObjectiveConfig()),
+                      "objective_calibration": {"mic_manifest_path": "mic.csv", "hc50_manifest_path": "hc50.csv"}},
         "vae": {"encoder_path": str(initial), "decoder_path": str(initial), "latent_dim": 2},
         "generation": {"fixed_candidate_count": 30, "target_selected": 10, "historical_feedback_count": 5,
             "high_performance_feedback_count": 0, "max_proposals": 1, "proposal_batch_size": 11,
@@ -282,9 +283,14 @@ def synthetic_iteration(tmp_path, monkeypatch, request):
                                {"training_sequences": list(sequences)})
 
     monkeypatch.setattr(pipeline, "update_vae", train)
-    result = pipeline.run_pipeline(path)
+    if getattr(request, "param", False) in (True, "timeout"):
+        with pytest.raises(ValueError, match="No qualified best checkpoint"):
+            pipeline.run_pipeline(path)
+        result = None
+    else:
+        result = pipeline.run_pipeline(path)
     return SimpleNamespace(root=tmp_path, config=config, config_path=path, result=result,
-                           calls=calls, trained=trained, initial=initial)
+                           calls=calls, trained=trained, initial=initial, predictor=predictor)
 
 
 def test_fixed_pipeline_caps_by_admission_order_and_keeps_rejected_models(synthetic_iteration):
@@ -329,8 +335,12 @@ def test_fixed_pipeline_caps_by_admission_order_and_keeps_rejected_models(synthe
 ], indirect=["synthetic_iteration"])
 def test_fixed_cohort_shortfall_stops_without_more_generation_or_training(synthetic_iteration, expected_reason):
     run = synthetic_iteration
-    assert run.result["cycles_completed"] == 1
-    assert run.result["stop_reason"] == expected_reason
+    assert run.result is None
+    assert not (run.root / "generation/final_candidates.csv").exists()
+    assert len(list((run.root / "intermediate/cycles").glob("cycle_*"))) == 1
+    summary = json.loads((run.root / "intermediate/cycles/cycle_000/summary.json").read_text())
+    assert summary["candidate_collection"]["feedback_update_candidates"]["solver_status"] == (
+        2 if expected_reason == "constrained_feedback_shortfall_in_fixed_cohort" else 1)
     assert len(run.calls) == 3
     assert not run.trained
     folder = run.root / "intermediate/cycles/cycle_000"
@@ -370,6 +380,64 @@ def test_compact_restore_rebuilds_archive_usage_and_rejects_tampering(synthetic_
     weights.write_bytes(b"tampered")
     with pytest.raises(ValueError, match="inputs changed"):
         restore_history(**kwargs)
+
+
+def test_resume_final_export_does_not_generate_or_train_again(synthetic_iteration, monkeypatch):
+    run = synthetic_iteration
+    generation = run.root / "generation"
+    original_hash = file_digest(generation / "final_candidates.csv")
+    generated_count, trained_count = len(run.calls), len(run.trained)
+    # Simulate interruption between the committed export and final run summary.
+    (generation / "run_summary.json").rename(generation / "interrupted_run_summary.json")
+    monkeypatch.setattr(run.predictor, "calibrate_objective_scales", lambda **kwargs:
+                        pytest.fail("Resume must load the frozen calibration"))
+    recovered = pipeline.run_pipeline(run.config_path, resume=True)
+    assert len(run.calls) == generated_count
+    assert len(run.trained) == trained_count
+    assert file_digest(generation / "final_candidates.csv") == original_hash
+    assert recovered["best_checkpoint"]["evaluation_cycle"] == run.result["best_checkpoint"]["evaluation_cycle"]
+    assert recovered["final_candidate_count"] == 30
+    assert recovered["robust_objective_config"] == run.result["robust_objective_config"]
+    assert recovered["robust_objective_config"]["mic_reference_log10"] == -2.5
+    assert recovered["robust_objective_config"]["mic_scale"] == 1.5
+
+
+@pytest.mark.parametrize("field", ["mic_reference_log10", "mic_scale", "hc50_scale"])
+@pytest.mark.parametrize("target", ["resolved_config.json", "objective_calibration.json"])
+def test_resume_rejects_inconsistent_frozen_calibration(synthetic_iteration, field, target):
+    run = synthetic_iteration
+    generation = run.root / "generation"
+    (generation / "run_summary.json").rename(generation / "interrupted_run_summary.json")
+    path = run.root / "intermediate" / target
+    saved = json.loads(path.read_text())
+    objectives = saved["objectives"] if target == "objective_calibration.json" else saved["predictor"]["robust_objectives"]
+    objectives[field] += 1.
+    path.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="reference/scales disagree"):
+        inspect_resume(run.config_path)
+
+
+def test_signed_objectives_have_consistent_stch_scores():
+    import tensorflow as tf
+    from stch_amp.vae.tchebycheff import preference_tensor, smooth_tchebycheff_loss
+
+    values = np.asarray([[2., 1.], [1., .2], [0., .1], [-1., .01]], dtype=np.float32)
+    sequences = sequence_pool(4)
+    records = [prediction(sequence) for sequence in sequences]
+    guidance = TchebycheffConfig()
+    pool = CandidatePool()
+    pool.add(sequences, values, records, np.arange(4) % 5, guidance)
+    selected_scores = pool.arrays()[-1]
+    training_loss = smooth_tchebycheff_loss(values, preference_tensor(4, guidance),
+        ideal_point=guidance.ideal_point, temperature=guidance.smooth_temperature)
+    assert float(training_loss) == pytest.approx(selected_scores.mean(), abs=1e-6)
+    all_preference_losses = [float(smooth_tchebycheff_loss(values,
+        tf.repeat([weights], len(values), axis=0), ideal_point=guidance.ideal_point,
+        temperature=guidance.smooth_temperature)) for weights in guidance.preference_vectors]
+    frame = compact_frame(sequences, values, records, guidance)
+    monitor = pipeline._monitor_tchebycheff_metrics(values, np.ones(4, dtype=bool), guidance)
+    assert frame.mean_stch_score.mean() == pytest.approx(np.mean(all_preference_losses), abs=1e-6)
+    assert monitor["monitor_tchebycheff_loss"] == pytest.approx(frame.mean_stch_score.mean(), abs=1e-6)
 
 
 def test_compact_final_preserves_frozen_duplicates_and_scores_after_sealing(tmp_path, monkeypatch):
