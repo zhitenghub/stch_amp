@@ -79,7 +79,7 @@ def export_best_candidates(
 
 
 def validate_final_candidates(output: Path) -> dict[str, object]:
-    """Verify the committed final cohort without loading prediction models."""
+    """Verify the final cohort, resolving internal sources in the current experiment."""
     record = json.loads((output / "final_candidates.json").read_text())
     if record.get("protocol") != BEST_CANDIDATES_PROTOCOL:
         raise ValueError("Unsupported final candidate protocol.")
@@ -88,7 +88,11 @@ def validate_final_candidates(output: Path) -> dict[str, object]:
                 "encoder_sha256", "decoder_sha256"):
         if best.get(key) != record.get(key):
             raise ValueError(f"Final candidates differ from best checkpoint: {key}")
-    paths = {"candidate_source": Path(record["candidate_source"]),
+    source = Path(record["candidate_source"])
+    saved_experiment = Path(record["final_candidates_csv"]).parent.parent
+    if saved_experiment in source.parents:
+        source = output.parent / source.relative_to(saved_experiment)
+    paths = {"candidate_source": source,
              "final_candidates_csv": output / "final_candidates.csv",
              "final_candidates_fasta": output / "final_candidates.fasta"}
     for key, path in paths.items():
