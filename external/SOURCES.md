@@ -1,7 +1,7 @@
 # Third-party sources
 
-Third-party data, model weights, and source code are excluded from Git.
-Obtain them from the sources below.
+The default workflow uses the datasets and ProtT5 encoder listed below.
+See the [README](../README.md#data-and-model-files) for their local paths.
 
 ## AMPSphere
 
@@ -14,8 +14,8 @@ of at most 20 amino acids.
 
 ## HemoPI2
 
-HC50 training data and a frozen regression model for post-generation scoring.
-The external model is not used for candidate selection.
+The default workflow uses the HC50 training tables. The frozen HemoPI2
+regression model is used for optional post-generation scoring.
 
 - Source: <https://github.com/raghavagps/HemoPI2>.
 - Commit: `2b67a5c85422b25ae847100ebaa81ad586950928`.
@@ -24,8 +24,9 @@ The external model is not used for candidate selection.
 
 ## esAMPMIC / ProtT5
 
-External MIC scoring with esAMPMIC and sequence embeddings with
-`Rostlab/prot_t5_xl_half_uniref50-enc`.
+The default workflow uses the esAMPMIC training tables and the
+`Rostlab/prot_t5_xl_half_uniref50-enc` encoder. The upstream esAMPMIC
+predictor weights are used for optional post-generation scoring.
 
 - Source: <https://github.com/cbbl-skku-org/AMP-MIC_Prediction>.
 - esAMPMIC commit: `3ff207b27821282ea0b0f5189a5857f636545bd1`.

@@ -33,7 +33,8 @@ usage() {
   printf '%s\n' \
     "Usage: $0 [--experiment NAME] [--predictor-run PATH] [--seed INTEGER] [--generation-config PATH] [--with-tests] [--dry-run] [--resume]" \
     "Train predictors and VAE, iterate, then export the best cycle's original candidates." \
-    "Without --experiment, the next experiment_NN is selected."
+    "Without --experiment, the next experiment_NN is selected." \
+    "--with-tests requires the local stch_amp/validation suite and pytest."
 }
 
 next_experiment_name() {
@@ -86,6 +87,11 @@ while (($#)); do
   shift
 done
 
+if ((RUN_TESTS == 1)) && [[ ! -f "${SCRIPT_DIR}/validation/run_tests.sh" ]]; then
+  printf '%s\n' 'The --with-tests option requires the local stch_amp/validation suite.' >&2
+  exit 1
+fi
+
 if [[ -n "${PREDICTOR_RUN}" ]] && [[ "${PREDICTOR_RUN}" != /* ]]; then
   PREDICTOR_RUN="${PROJECT_DIR}/${PREDICTOR_RUN}"
 fi
@@ -116,7 +122,8 @@ if [[ "${CONDA_DEFAULT_ENV:-}" != "iter" ]]; then
   printf 'Activate the iter environment first: conda activate iter\n' >&2
   exit 1
 fi
-for executable in python conda; do
+CONDA_COMMAND="${CONDA_EXE:-conda}"
+for executable in python "${CONDA_COMMAND}"; do
   if ! command -v "${executable}" >/dev/null 2>&1; then
     printf 'Required command is missing: %s\n' "${executable}" >&2
     exit 1
@@ -155,6 +162,8 @@ prepare_predictors() {
 import sys
 from stch_amp.config_io import load_config, prepare_predictor_run, validate_feedback_config
 config, _ = load_config(sys.argv[3])
+if config.get("final_harvest", {}).get("enabled", False) is not False:
+    raise SystemExit("final_harvest has been retired. Remove the setting or set enabled to false.")
 validate_feedback_config(config.get("generation", {}), config.get("vae_update", {}))
 result = prepare_predictor_run(sys.argv[1] or None, *sys.argv[2:4],
     write=sys.argv[7] == "write",
@@ -302,7 +311,7 @@ if ((DRY_RUN == 0)); then
   printf '%s\n' "${EXPERIMENT_NAME}" > "${REPRO_DIR}/experiment_name.txt"
   printf '%s\n' "${OUTPUT_ROOT}" > "${REPRO_DIR}/output_root.txt"
   printf '%s\n' "${CUDA_VISIBLE_DEVICES}" > "${REPRO_DIR}/cuda_visible_devices.txt"
-  conda list --json > "${REPRO_DIR}/conda_packages.json"
+  "${CONDA_COMMAND}" list --json > "${REPRO_DIR}/conda_packages.json"
   checksum_inputs=(
     "${VAE_CONFIG}"
     "${PROPERTY_CONFIG}"

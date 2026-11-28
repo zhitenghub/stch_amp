@@ -191,6 +191,15 @@ def resolve_experiment_paths(value: Any, output_root: Path) -> Any:
     return value
 
 
+def resolve_mic_hc50_python() -> Path:
+    """Locate the ProtT5 interpreter under the selected Conda installation."""
+    conda_executable = os.environ.get("CONDA_EXE") or shutil.which("conda")
+    if not conda_executable:
+        raise FileNotFoundError("Conda executable not found. Activate iter or set CONDA_EXE.")
+    conda_root = Path(conda_executable).resolve().parent.parent
+    return conda_root / "envs" / "mic_hc50" / "bin" / "python"
+
+
 def prepare_predictor_run(
     predictor_run: str | Path | None,
     output_root: str | Path,
@@ -262,9 +271,8 @@ def prepare_predictor_run(
                 raise ValueError(f"{kind}_ensemble_seeds must contain unique integer seeds.")
             directory = property_dir / "prott5_baseline" if kind == "mic" else property_dir
             models[kind] = [str(directory / f"{kind}_model_seed_{seed}.keras") for seed in member_seeds]
-        conda = Path(os.environ.get("CONDA_EXE", "<redacted-local-path>")).resolve()
         required = [property_base / "external/esampmic/prot_t5_xl_half_uniref50_enc/pytorch_model.bin",
-                    conda.parent.parent / "envs/mic_hc50/bin/python"]
+                    resolve_mic_hc50_python()]
         missing = [str(path) for path in required if not path.is_file()]
         if missing:
             raise FileNotFoundError("Missing ProtT5 training inputs: " + ", ".join(missing))

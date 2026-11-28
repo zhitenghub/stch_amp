@@ -68,7 +68,6 @@ def _known_kwargs(cls: type, values: Mapping[str, Any]) -> dict[str, Any]:
             "mic_guidance_aggregation": "smooth_worst",
             "mic_uncertainty_gradient": True,
         },
-        "FinalHarvestConfig": {"automatic_global_selection": False},
         "IterationStopConfig": {"monitor_mode": "legacy", "monitor_queue_path": None},
         "CandidateGenerationConfig": {
             "species_resolved_high_performance": True, "feedback_composition_limits": True,
@@ -831,18 +830,9 @@ def main() -> None:
             Path(__file__).resolve().parent / "configs" / "iterative_generation.json"
         ),
     )
-    parser.add_argument(
-        "--harvest-only-from", type=Path,
-        help="Completed experiment root; reuse its best checkpoint without training.",
-    )
     parser.add_argument('--resume', action='store_true', help='Recover complete history and restart the interrupted outer cycle.')
     parser.add_argument('--resume-check', action='store_true', help='Read-only inspection of recovery inputs; no GPU work.')
     parser.add_argument('--resume-prepare', action='store_true', help='Build and validate resume checkpoints without advancing generation.')
-    parser.add_argument("--harvest-output", type=Path, help="New output directory for harvest-only mode.")
-    parser.add_argument("--harvest-sampling", choices=("global", "mixed"), default="mixed")
-    parser.add_argument("--harvest-target-count", type=int)
-    parser.add_argument("--harvest-seed", type=int)
-    parser.add_argument("--harvest-max-proposals", type=int)
     parser.add_argument("--activity-from", type=Path, help="Completed experiment for original frozen final sampling.")
     parser.add_argument("--checkpoint-dir", type=Path)
     parser.add_argument("--output-dir", type=Path)
@@ -851,21 +841,14 @@ def main() -> None:
     parser.add_argument("--final-seed", type=int, default=194297)
     args = parser.parse_args()
     if args.resume or args.resume_check or args.resume_prepare:
-        if (args.activity_from is not None or args.harvest_only_from is not None
-            or args.harvest_output is not None or args.harvest_sampling != 'mixed'
-            or args.harvest_target_count is not None or args.harvest_seed is not None
-            or args.harvest_max_proposals is not None or args.checkpoint_dir is not None
+        if (args.activity_from is not None or args.checkpoint_dir is not None
             or args.output_dir is not None or args.activity_stage != 'all'
             or args.activity_config is not None or args.final_seed != 194297):
-            parser.error('Resume options cannot be combined with harvest or activity sampling.')
+            parser.error('Resume options cannot be combined with activity sampling.')
         print(json.dumps(run_pipeline(args.config, resume=args.resume, resume_check=args.resume_check,
                                       resume_prepare=args.resume_prepare), indent=2))
         return
     if args.activity_from is not None:
-        if (args.harvest_only_from is not None or args.harvest_output is not None
-            or args.harvest_sampling != "mixed" or args.harvest_target_count is not None
-            or args.harvest_seed is not None or args.harvest_max_proposals is not None):
-            parser.error("Frozen activity sampling cannot be combined with harvest options.")
         from .generation.pipeline import generate_activity_batch
         output = args.output_dir or args.activity_from / "analysis/measured_activity/full_10000"
         result = generate_activity_batch(args.activity_from, output, checkpoint_dir=args.checkpoint_dir,
@@ -876,26 +859,7 @@ def main() -> None:
     if (args.checkpoint_dir is not None or args.output_dir is not None
         or args.activity_stage != "all" or args.activity_config is not None or args.final_seed != 194297):
         parser.error("Activity sampling options require --activity-from.")
-    if args.harvest_only_from is not None:
-        if args.harvest_output is None:
-            parser.error("--harvest-output is required with --harvest-only-from.")
-        from .generation.pipeline import run_final_harvest
-
-        run_final_harvest(
-            args.harvest_only_from, args.harvest_output,
-            sampling_mode=args.harvest_sampling,
-            target_count=args.harvest_target_count,
-            seed=args.harvest_seed,
-            max_proposals=args.harvest_max_proposals,
-        )
-    elif (
-        args.harvest_output is not None or args.harvest_sampling != "mixed"
-        or args.harvest_target_count is not None or args.harvest_seed is not None
-        or args.harvest_max_proposals is not None
-    ):
-        parser.error("Harvest options require --harvest-only-from.")
-    else:
-        run_pipeline(args.config)
+    run_pipeline(args.config)
 
 
 if __name__ == "__main__":

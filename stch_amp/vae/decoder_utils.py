@@ -114,7 +114,7 @@ def sample_decoder(
             raise TypeError("row_seeds must contain integers.")
         row_rngs = [np.random.default_rng(int(value)) for value in row_seeds_array]
     else:
-        row_rngs = [np.random.default_rng(seed)] * len(logits)
+        row_rngs = [rng] * len(logits)
     if lengths is None:
         decoded_lengths = infer_decoder_lengths(logits)
     else:

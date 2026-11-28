@@ -69,6 +69,7 @@ wandb/
 
 # Local analysis code, resources, comparison cohorts and figures
 /analysis/
+/picture/
 /stch_amp/configs/external_eval_*.json
 
 # Local tests and optional validation tools

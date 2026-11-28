@@ -6,7 +6,7 @@ import json
 import math
 import os
 from time import perf_counter
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -70,33 +70,6 @@ from .candidate_selection import (
 )
 from .parallel_guidance import GuidanceWorker
 from .progress import IterationStopConfig, assess_iteration_stop
-
-
-@dataclass(frozen=True)
-class FinalHarvestConfig:
-    """One final candidate collection after normal outer-cycle convergence."""
-
-    enabled: bool = False
-    target_candidates: int = 5_000
-    max_proposals: int = 30_000
-    only_on_converged: bool = True
-    sampling_mode: str = "mixed"
-
-    def __post_init__(self) -> None:
-        if self.sampling_mode not in {"global", "mixed"}:
-            raise ValueError("final_harvest.sampling_mode must be global or mixed.")
-        if not isinstance(self.enabled, bool):
-            raise TypeError("final_harvest.enabled must be a boolean.")
-        if not isinstance(self.only_on_converged, bool):
-            raise TypeError("final_harvest.only_on_converged must be a boolean.")
-        for name in ("target_candidates", "max_proposals"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(f"final_harvest.{name} must be a positive integer.")
-        if self.max_proposals < self.target_candidates:
-            raise ValueError(
-                "final_harvest.max_proposals must be at least target_candidates."
-            )
 
 
 def _validate_decoder_length_mode(
@@ -509,36 +482,6 @@ def _load_dbaasp_composition_reference(
     return unique_sequences, report
 
 
-def _write_candidate_selection(
-    cycle_dir: Path,
-    selection: CandidateSelection,
-    *,
-    stem: str,
-    fasta_prefix: str,
-) -> None:
-    violations = np.asarray(
-        [
-            float(record.get("constraint_violation", 0.0))
-            for record in selection.records
-        ],
-        dtype=np.float64,
-    )
-    _write_candidate_csv(
-        cycle_dir / f"{stem}.csv",
-        selection.sequences,
-        selection.objectives,
-        violations,
-        selection.records,
-    )
-    write_fasta(
-        (
-            (f"{fasta_prefix}_{index + 1:05d}", sequence)
-            for index, sequence in enumerate(selection.sequences)
-        ),
-        cycle_dir / f"{stem}.fasta",
-    )
-
-
 def _build_property_predictor(
     base_dir: Path,
     predictor_config: Mapping[str, Any],
@@ -627,19 +570,6 @@ def _choose_latent_centres(
     return sequences, origins
 
 
-def _final_harvest_should_run(
-    config: FinalHarvestConfig,
-    *,
-    stop_reason: str | None,
-) -> bool:
-    """Return whether the configured terminal collection is applicable."""
-
-    return bool(
-        config.enabled
-        and (not config.only_on_converged or stop_reason == "converged")
-    )
-
-
 def _select_final_harvest_centres(
     feedback_path: Path,
     *,
@@ -686,240 +616,6 @@ def _select_final_harvest_centres(
     return centres
 
 
-def _collect_final_harvest(
-    *,
-    output_dir: Path,
-    config: FinalHarvestConfig,
-    generation_config: CandidateGenerationConfig,
-    guidance_config: TchebycheffConfig,
-    update_config: VAEUpdateConfig,
-    vae_config: Mapping[str, object],
-    encoder_path: Path,
-    decoder_path: Path,
-    encoder: object,
-    decoder: object,
-    property_predictor: DifferentiablePropertyPredictor,
-    evaluator: CandidateEvaluator,
-    guidance_workers: Sequence[GuidanceWorker],
-    history_sequences: set[str],
-    recent_feedback_sequences: Sequence[str],
-    quality_config: CandidateQualityConfig,
-    feedback_candidates_path: Path | None = None,
-    feedback_cycle: int | None = None,
-) -> dict[str, object]:
-    """Collect terminal candidates without ranking or updating the VAE.
-
-    The historical archive is used only for exact deduplication. The recent
-    feedback window supplies the bounded similarity control adopted during
-    outer iteration; applying it to every historical sequence would change the
-    final sampling domain substantially.
-    """
-
-    centres = pd.DataFrame()
-    if feedback_candidates_path is not None:
-        if feedback_cycle is None:
-            raise ValueError("Feedback cycle is required with a feedback source.")
-        centres = _select_final_harvest_centres(
-            feedback_candidates_path,
-            cycle=feedback_cycle,
-            count=int(vae_config.get("latent_center_count", 256)),
-            quality_config=quality_config,
-            similarity_threshold=generation_config.diversity_identity_threshold,
-        )
-    if config.sampling_mode == "mixed" and centres.empty:
-        raise ValueError("Mixed final harvest requires best-checkpoint feedback centres.")
-    local_fraction = float(vae_config.get("local_fraction", 0.5))
-    if config.sampling_mode == "mixed" and not 0.0 < local_fraction < 1.0:
-        raise ValueError("Mixed final harvest requires 0 < vae.local_fraction < 1.")
-    centre_sequences = tuple(centres["sequence"]) if not centres.empty else ()
-    centre_origins = tuple(centres["latent_origin_id"]) if not centres.empty else ()
-    excluded_sequences = history_sequences | set(centre_sequences)
-    harvest_dir = output_dir / "final_harvest"
-    harvest_dir.mkdir(parents=True, exist_ok=False)
-    if not centres.empty:
-        centres.to_csv(harvest_dir / "sampling_centres.csv", index=False)
-    pool = CandidatePool()
-    diversity = _DiversityIndex(generation_config.diversity_identity_threshold)
-    for sequence in recent_feedback_sequences:
-        diversity.add(sequence)
-
-    raw_count = 0
-    batch_index = 0
-    raw_lengths: list[int] = []
-    rejection_counts = {
-        "basic_constraints": 0,
-        "historical_exact_duplicate": 0,
-        "similarity": 0,
-    }
-    batch_metrics: list[dict[str, object]] = []
-    guidance_summaries: list[dict[str, object]] = []
-    guidance_history: list[dict[str, object]] = []
-    harvest_seed = generation_config.seed + 10_000_000
-    while len(pool) < config.target_candidates and raw_count < config.max_proposals:
-        batch_size = min(
-            generation_config.proposal_batch_size,
-            config.max_proposals - raw_count,
-        )
-        started = perf_counter()
-        generation = _generate_vae_population_result(
-            decoder_path,
-            property_predictor=property_predictor,
-            guidance_config=guidance_config,
-            encoder_path=encoder_path,
-            latent_center_sequences=(
-                centre_sequences if config.sampling_mode == "mixed" else ()
-            ),
-            latent_center_origin_ids=(
-                centre_origins if config.sampling_mode == "mixed" else ()
-            ),
-            latent_dim=int(vae_config["latent_dim"]),
-            population_size=batch_size,
-            max_length=update_config.max_length,
-            feedback_max_length=update_config.feedback_max_length,
-            temperature=float(vae_config.get("temperature", 0.85)),
-            oversample_factor=1,
-            local_fraction=local_fraction,
-            local_scale=float(vae_config.get("local_scale", 0.35)),
-            max_batches=1,
-            seed=harvest_seed + batch_index,
-            preference_offset=raw_count,
-            loaded_encoder=encoder,
-            loaded_decoder=decoder,
-            guidance_workers=guidance_workers,
-            guidance_batch_size=generation_config.guidance_batch_size,
-            independent_row_seeds=generation_config.decoder_rng_mode == "per_row",
-        )
-        decoded_count = int(generation.latent_guidance["decoded_count"])
-        if decoded_count != batch_size:
-            raise RuntimeError("Final harvest decoder batch size does not match budget.")
-        raw_count += decoded_count
-        for length, count in generation.latent_guidance[
-            "decoded_length_distribution"
-        ].items():
-            raw_lengths.extend([int(length)] * int(count))
-
-        batch = evaluator.evaluate(generation.sequences)
-        origins_by_sequence = dict(zip(generation.sequences, generation.latent_origin_ids))
-        accepted_indices: list[int] = []
-        accepted_records: list[dict[str, object]] = []
-        remaining_needed = config.target_candidates - len(pool)
-        for index, (sequence, record) in enumerate(zip(batch.sequences, batch.records)):
-            if not record.get("basic_feasible", False):
-                rejection_counts["basic_constraints"] += 1
-                continue
-            if sequence in excluded_sequences:
-                rejection_counts["historical_exact_duplicate"] += 1
-                continue
-            if not diversity.accepts(sequence):
-                rejection_counts["similarity"] += 1
-                continue
-            diversity.add(sequence)
-            accepted_indices.append(index)
-            accepted_records.append(
-                {
-                    **record,
-                    "source_stage": "final_harvest",
-                    "harvest_batch": batch_index,
-                    "latent_origin_id": origins_by_sequence[sequence],
-                    "sample_id": (
-                        f"seed={generation_config.seed}:"
-                        f"{origins_by_sequence[sequence]}"
-                    ),
-                }
-            )
-            if len(accepted_indices) == remaining_needed:
-                break
-        indices = np.asarray(accepted_indices, dtype=np.int32)
-        if len(indices):
-            pool.add(
-                tuple(batch.sequences[index] for index in indices),
-                batch.objectives[indices],
-                accepted_records,
-                np.asarray(generation.preference_indices)[indices],
-                guidance_config,
-            )
-        elapsed = perf_counter() - started
-        batch_metrics.append(
-            {
-                "batch": batch_index,
-                "requested_count": batch_size,
-                "decoded_count": decoded_count,
-                "local_proposal_count": generation.latent_guidance["local_proposal_count"],
-                "global_proposal_count": generation.latent_guidance["global_proposal_count"],
-                "accepted_count": len(indices),
-                "pool_count": len(pool),
-                "elapsed_seconds": elapsed,
-            }
-        )
-        guidance_summaries.append(
-            {"proposal_batch": batch_index, **generation.latent_guidance}
-        )
-        guidance_history.extend(
-            {**row, "batch": batch_index}
-            for row in generation.latent_history
-        )
-        batch_index += 1
-
-    sequences, objectives, records, preferences, scores = pool.arrays()
-    selection = CandidateSelection(
-        sequences=sequences,
-        objectives=objectives,
-        records=records,
-        preference_indices=preferences,
-        scores=scores,
-        metrics={"harvest_candidate_count": len(sequences)},
-    )
-    _write_candidate_selection(
-        harvest_dir,
-        selection,
-        stem="final_harvest_candidates",
-        fasta_prefix="final_harvest",
-    )
-    _write_json(harvest_dir / "latent_guidance.json", guidance_summaries)
-    _write_guidance_history(
-        harvest_dir / "latent_guidance_history.csv",
-        guidance_history,
-    )
-    summary: dict[str, object] = {
-        "config": asdict(config),
-        "completed": True,
-        "target_candidate_count": config.target_candidates,
-        "accepted_candidate_count": len(sequences),
-        "target_reached": len(sequences) >= config.target_candidates,
-        "sampling": {
-            "mode": config.sampling_mode,
-            "local_fraction": local_fraction if config.sampling_mode == "mixed" else 0.0,
-            "local_scale": float(vae_config.get("local_scale", 0.35)),
-            "centre_count": len(centre_sequences),
-            "feedback_cycle": feedback_cycle,
-            "feedback_csv": str(feedback_candidates_path) if feedback_candidates_path else None,
-            "feedback_sha256": (
-                _file_sha256(feedback_candidates_path) if feedback_candidates_path else None
-            ),
-            "centre_selection": "internal_four_target_score_then_sequence_diversity",
-            "centres_csv": str(harvest_dir / "sampling_centres.csv") if centre_sequences else None,
-            "local_proposal_count": sum(int(row["local_proposal_count"]) for row in batch_metrics),
-            "global_proposal_count": sum(int(row["global_proposal_count"]) for row in batch_metrics),
-        },
-        "raw_decoded_count": raw_count,
-        "batch_count": batch_index,
-        "rejection_counts": rejection_counts,
-        "historical_exact_deduplication_count": len(history_sequences),
-        "recent_feedback_similarity_reference_count": len(recent_feedback_sequences),
-        "diversity_identity_threshold": generation_config.diversity_identity_threshold,
-        "raw_length_metrics": _summarize_decoded_lengths(
-            raw_lengths,
-            feedback_max_length=update_config.feedback_max_length,
-            decoder_max_length=update_config.max_length,
-        ),
-        "batches": batch_metrics,
-        "candidate_csv": str(harvest_dir / "final_harvest_candidates.csv"),
-        "candidate_fasta": str(harvest_dir / "final_harvest_candidates.fasta"),
-    }
-    _write_json(harvest_dir / "final_harvest_summary.json", summary)
-    return summary
-
-
 def run_pipeline(config_path: str | Path, *, resume: bool = False,
                  resume_check: bool = False, resume_prepare: bool = False) -> dict[str, object]:
     """Run generation or recover only after validating the saved experiment."""
@@ -944,6 +640,8 @@ def _run_pipeline(config_path: str | Path, *, resume_report: dict | None = None,
     """Run iterative generation and periodic property-aware VAE updates."""
 
     config, base_dir = load_config(config_path)
+    if config.get("final_harvest", {}).get("enabled", False) is not False:
+        raise ValueError("final_harvest has been retired. Remove the setting or set enabled to false.")
     if config.get("rank_correction", {}).get("enabled", False):
         raise ValueError("Rank correction is retired; use internal ProtT5-LoRA predictions.")
     pipeline_config = config["pipeline"]
@@ -968,12 +666,6 @@ def _run_pipeline(config_path: str | Path, *, resume_report: dict | None = None,
         )
     )
     fixed_count = generation_config.fixed_candidate_count
-    final_harvest_config = FinalHarvestConfig(
-        **_known_kwargs(
-            FinalHarvestConfig,
-            config.get("final_harvest", {}),
-        )
-    )
     stopping_config = IterationStopConfig(
         **_known_kwargs(IterationStopConfig, config.get("stopping", {}))
     )
@@ -1171,8 +863,6 @@ def _run_pipeline(config_path: str | Path, *, resume_report: dict | None = None,
         raise ValueError('Evaluator identity differs from the original cache; resume refused.')
     current_encoder = resolve_path(base_dir, vae_config["encoder_path"])
     current_decoder = resolve_path(base_dir, vae_config["decoder_path"])
-    initial_encoder = current_encoder
-    initial_decoder = current_decoder
     active_weights_training_cycle: int | None = None
     metadata_path = (
         resolve_path(base_dir, str(vae_config["metadata_path"]))
@@ -1197,7 +887,6 @@ def _run_pipeline(config_path: str | Path, *, resume_report: dict | None = None,
         latent_centres = tuple(initial_centres["sequence"].astype(str))
         latent_centre_origins = tuple(initial_centres["latent_origin_id"].astype(str))
     best_checkpoint: dict[str, object] | None = None
-    final_harvest_summary: dict[str, object] | None = None
     previous_tchebycheff_loss: float | None = None
     stagnant_count = 0
     stop_reason: str | None = None
@@ -1916,64 +1605,10 @@ def _run_pipeline(config_path: str | Path, *, resume_report: dict | None = None,
         if best_checkpoint is not None:
             current_encoder = Path(str(best_checkpoint["encoder"]))
             current_decoder = Path(str(best_checkpoint["decoder"]))
-        if fixed_count is None and _final_harvest_should_run(
-            final_harvest_config,
-            stop_reason=stop_reason,
-        ):
-            with tf.device(guidance_devices[0]):
-                harvest_encoder, harvest_decoder = _load_vae_models(
-                    current_encoder,
-                    current_decoder,
-                    latent_dim=int(vae_config["latent_dim"]),
-                    max_length=update_config.max_length,
-                )
-            if not guidance_workers:
-                decoders = [harvest_decoder]
-                for device in guidance_devices[1:]:
-                    with tf.device(device):
-                        _, replica_decoder = _load_vae_models(None, current_decoder,
-                            latent_dim=int(vae_config['latent_dim']), max_length=update_config.max_length)
-                    decoders.append(replica_decoder)
-                guidance_workers = tuple(GuidanceWorker(device, decoder, predictor)
-                    for device, decoder, predictor in zip(guidance_devices, decoders, guidance_predictors, strict=True))
-            decoder_weights = harvest_decoder.get_weights()
-            for worker in guidance_workers:
-                with tf.device(worker.device):
-                    worker.decoder.set_weights(decoder_weights)
-            final_harvest_summary = _collect_final_harvest(
-                output_dir=output_dir,
-                config=final_harvest_config,
-                generation_config=generation_config,
-                guidance_config=guidance_config,
-                update_config=update_config,
-                vae_config=vae_config,
-                encoder_path=current_encoder,
-                decoder_path=current_decoder,
-                encoder=harvest_encoder,
-                decoder=guidance_workers[0].decoder,
-                property_predictor=property_predictor,
-                evaluator=evaluator,
-                guidance_workers=guidance_workers,
-                history_sequences=set(archive.arrays()[0]),
-                recent_feedback_sequences=tuple(
-                    sequence
-                    for feedback in recent_feedback
-                    for sequence in feedback
-                ),
-                quality_config=quality_config,
-                feedback_candidates_path=(
-                    _cycle_feedback_path(cycles_dir / f"cycle_{int(best_checkpoint['cycle']):03d}")
-                    if best_checkpoint is not None else None
-                ),
-                feedback_cycle=(int(best_checkpoint["cycle"]) if best_checkpoint else None),
-            )
     finally:
         evaluator.close()
 
     last_encoder, last_decoder = current_encoder, current_decoder
-    if best_checkpoint is not None:
-        current_encoder = Path(str(best_checkpoint["encoder"]))
-        current_decoder = Path(str(best_checkpoint["decoder"]))
     if fixed_count is None:
         _write_all_candidates(output_dir, archive)
     summary = {
@@ -1990,7 +1625,7 @@ def _run_pipeline(config_path: str | Path, *, resume_report: dict | None = None,
         "global_selection": None,
         "selected_candidate_count": None,
         "selected_candidates_csv": None,
-        "final_harvest": final_harvest_summary,
+        "final_harvest": None,
         "final_candidate_count": None,
         "all_candidates_fasta": str(output_dir / "all_candidates.fasta"),
         "all_candidates_csv": str(output_dir / "all_candidates.csv"),
@@ -2053,214 +1688,6 @@ def _run_pipeline(config_path: str | Path, *, resume_report: dict | None = None,
         summary["output_schema"] = "compact_v2"
     _write_json(output_dir / "run_summary.json", summary)
     return summary
-
-
-def _load_final_harvest_source(
-    source_dir: Path,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, object]]:
-    """Resolve the saved experiment and verify frozen predictor artifacts."""
-
-    source_dir = source_dir.resolve()
-    snapshot_path = source_dir / "intermediate" / "resolved_config.json"
-    summary_path = source_dir / "generation" / "run_summary.json"
-    calibration_path = source_dir / "intermediate" / "objective_calibration.json"
-    # The snapshot retains AMP_OUTPUT_ROOT placeholders. Bind them to the source,
-    # never to a caller's current training/output environment.
-    snapshot = snapshot_path.read_text(encoding="utf-8")
-    source_json_path = json.dumps(str(source_dir))[1:-1]
-    config = json.loads(snapshot.replace("${AMP_OUTPUT_ROOT}", source_json_path))
-    summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    calibration = json.loads(calibration_path.read_text(encoding="utf-8"))
-    best = summary.get("best_checkpoint")
-    if not best:
-        raise ValueError("Harvest-only mode requires a qualified best_checkpoint.")
-    if config.get("rank_correction", {}).get("enabled", False):
-        raise ValueError("Harvest-only comparison requires an internal-predictor source run.")
-    if config["predictor"]["robust_objectives"] != calibration["objectives"]:
-        raise ValueError("Saved objective scales disagree with the calibrated source run.")
-    base_dir = Path(__file__).resolve().parents[2]
-    config["project_root"] = str(base_dir)
-    predictor = config["predictor"]
-    signature = calibration["predictor_signature"]
-    predictor_source = Path(__file__).resolve().parents[1] / "predictors" / "property_model.py"
-    if _file_sha256(predictor_source) != signature["adapter_source_sha256"]:
-        raise ValueError("Predictor implementation differs from the frozen source run.")
-    artifacts: dict[str, object] = {}
-    for kind in ("mic", "hc50"):
-        paths = [resolve_path(base_dir, value) for value in predictor[f"{kind}_model_paths"]]
-        hashes = [_file_sha256(path) for path in paths]
-        if hashes != signature[f"{kind}_model_sha256"]:
-            raise ValueError(f"Frozen {kind} predictor weights differ from the source run.")
-        artifacts[f"{kind}_models"] = [
-            {"path": str(path), "sha256": digest} for path, digest in zip(paths, hashes)
-        ]
-    for kind in ("mic_metadata", "hc50_metadata", "support"):
-        path = resolve_path(base_dir, predictor[f"{kind}_path"])
-        digest = _file_sha256(path)
-        if digest != signature[f"{kind}_sha256"]:
-            raise ValueError(f"Frozen {kind} differs from the source run.")
-        artifacts[kind] = {"path": str(path), "sha256": digest}
-    for kind in ("encoder", "decoder"):
-        path = resolve_path(base_dir, best[kind])
-        actual_hash = _file_sha256(path)
-        expected_hash = best.get(f"{kind}_sha256")
-        if expected_hash is not None and actual_hash != expected_hash:
-            raise ValueError(f"Frozen VAE {kind} weights differ from the selected checkpoint.")
-        artifacts[kind] = {"path": str(path), "sha256": actual_hash}
-    feedback_path = Path(best.get(
-        "feedback_candidates_csv",
-        _cycle_feedback_path(source_dir / "intermediate" / "cycles" / f"cycle_{int(best['cycle']):03d}"),
-    ))
-    provenance = {
-        "source_experiment": str(source_dir),
-        "source_config_sha256": _file_sha256(snapshot_path),
-        "best_checkpoint": best,
-        "feedback_candidates_csv": str(feedback_path),
-        "feedback_sha256": _file_sha256(feedback_path),
-        "artifacts": artifacts,
-        "code_sha256": {
-            path.name: _file_sha256(path)
-            for path in (
-                Path(__file__), Path(__file__).resolve().parents[1] / "gen_iter.py",
-                predictor_source,
-            )
-        },
-    }
-    return config, summary, provenance
-
-
-def run_final_harvest(
-    source_dir: str | Path,
-    output_dir: str | Path,
-    *,
-    sampling_mode: str = "mixed",
-    target_count: int | None = None,
-    seed: int | None = None,
-    max_proposals: int | None = None,
-) -> dict[str, object]:
-    """Replay only final collection with saved weights, scales and budgets."""
-
-    source_dir, output_dir = Path(source_dir).resolve(), Path(output_dir).resolve()
-    if output_dir.exists():
-        raise FileExistsError(f"Use a new harvest output directory: {output_dir}")
-    config, source_summary, provenance = _load_final_harvest_source(source_dir)
-    base_dir = Path(config["project_root"])
-    harvest_config = replace(
-        FinalHarvestConfig(**_known_kwargs(FinalHarvestConfig, config["final_harvest"])),
-        sampling_mode=sampling_mode,
-        **({"target_candidates": target_count} if target_count is not None else {}),
-        **({"max_proposals": max_proposals} if max_proposals is not None else {}),
-    )
-    if not _final_harvest_should_run(harvest_config, stop_reason=source_summary["stop_reason"]):
-        raise ValueError("Source run does not meet its saved final-harvest trigger.")
-    generation_config = CandidateGenerationConfig(
-        **_known_kwargs(CandidateGenerationConfig, config["generation"])
-    )
-    if seed is not None:
-        generation_config = replace(generation_config, seed=int(seed))
-    if max_proposals is not None:
-        generation_config = replace(
-            generation_config, max_proposals=int(max_proposals),
-        )
-    update_config = VAEUpdateConfig.from_config(config["vae_update"])
-    guidance_config = TchebycheffConfig(
-        **_known_kwargs(TchebycheffConfig, config["tchebycheff"])
-    )
-    quality_config = CandidateQualityConfig(
-        **_known_kwargs(CandidateQualityConfig, config["candidate_selection"])
-    )
-    constraints = ConstraintConfig(
-        **_known_kwargs(ConstraintConfig, config["constraints"])
-    )
-    objective_config = RobustObjectiveConfig(
-        **_known_kwargs(RobustObjectiveConfig, config["predictor"]["robust_objectives"])
-    )
-    best = source_summary["best_checkpoint"]
-    encoder_path = resolve_path(base_dir, best["encoder"])
-    decoder_path = resolve_path(base_dir, best["decoder"])
-    feedback_path = Path(str(provenance["feedback_candidates_csv"]))
-    # Validate centre selection before allocating models or creating output files.
-    _select_final_harvest_centres(
-        feedback_path, cycle=int(best["cycle"]),
-        count=int(config["vae"].get("latent_center_count", 256)),
-        quality_config=quality_config,
-        similarity_threshold=generation_config.diversity_identity_threshold,
-    )
-    history_path = source_dir / "generation" / "all_candidates.csv"
-    history = set(pd.read_csv(history_path, usecols=["sequence"])["sequence"].map(normalize_sequence))
-    recent: list[str] = []
-    recent_paths: list[dict[str, str]] = []
-    for cycle in source_summary["cycles"][-generation_config.recent_feedback_cycles:]:
-        path = _cycle_feedback_path(
-            source_dir / "intermediate" / "cycles" / f"cycle_{int(cycle['cycle']):03d}",
-        )
-        recent.extend(pd.read_csv(path, usecols=["sequence"])["sequence"].map(normalize_sequence))
-        recent_paths.append({"path": str(path), "sha256": _file_sha256(path)})
-    provenance["history_sha256"] = _file_sha256(history_path)
-    provenance["recent_feedback"] = recent_paths
-
-    import tensorflow as tf
-
-    devices = configure_visible_gpus(tf) or ("/CPU:0",)
-    set_global_determinism(generation_config.seed, tf)
-    workers: list[GuidanceWorker] = []
-    encoder = None
-    for index, device in enumerate(devices):
-        with tf.device(device):
-            predictor = _build_property_predictor(
-                base_dir, config["predictor"], objective_config,
-            )
-            loaded_encoder, decoder = _load_vae_models(
-                encoder_path if index == 0 else None, decoder_path,
-                latent_dim=int(config["vae"]["latent_dim"]),
-                max_length=update_config.max_length,
-            )
-        if index == 0:
-            encoder = loaded_encoder
-        workers.append(GuidanceWorker(device=device, decoder=decoder, predictor=predictor))
-    output_dir.mkdir(parents=True, exist_ok=False)
-    config["final_harvest"] = asdict(harvest_config)
-    config["generation"] = asdict(generation_config)
-    config["run_mode"] = "final_harvest_only"
-    config.setdefault("pipeline", {}).update(
-        output_dir=str(output_dir),
-        intermediate_dir=str(output_dir),
-        prediction_cache=str(output_dir / "predictions.sqlite"),
-        update_vae=False,
-    )
-    config["vae"].update(
-        encoder_path=str(encoder_path), decoder_path=str(decoder_path),
-    )
-    _write_json(output_dir / "resolved_config.json", config)
-    _write_json(output_dir / "source_manifest.json", provenance)
-    evaluator = CandidateEvaluator(
-        property_predictor=workers[0].predictor, constraint_config=constraints,
-        cache_path=output_dir / "predictions.sqlite",
-    )
-    try:
-        result = _collect_final_harvest(
-            output_dir=output_dir, config=harvest_config,
-            generation_config=generation_config, guidance_config=guidance_config,
-            update_config=update_config, vae_config=config["vae"],
-            encoder_path=encoder_path, decoder_path=decoder_path,
-            encoder=encoder, decoder=workers[0].decoder,
-            property_predictor=workers[0].predictor, evaluator=evaluator,
-            guidance_workers=workers, history_sequences=history,
-            recent_feedback_sequences=recent, quality_config=quality_config,
-            feedback_candidates_path=feedback_path, feedback_cycle=int(best["cycle"]),
-        )
-    finally:
-        evaluator.close()
-    result["source_manifest"] = str(output_dir / "source_manifest.json")
-    result["predictors_frozen_during_generation"] = True
-    result["vae_updated"] = False
-    result["guidance_devices"] = list(devices)
-    _write_json(output_dir / "run_summary.json", result)
-    print(
-        f"Final harvest: {result['accepted_candidate_count']}/{harvest_config.target_candidates}; "
-        f"proposals={result['raw_decoded_count']}; mode={sampling_mode}; output={output_dir}"
-    )
-    return result
 
 
 def _save_activity_queue(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
@@ -2580,4 +2007,4 @@ def generate_activity_batch(
             "output": str(root), "cohort_sha256": record["cohort_sha256"]}
 
 
-__all__ = ["run_pipeline", "run_final_harvest", "generate_activity_batch"]
+__all__ = ["run_pipeline", "generate_activity_batch"]

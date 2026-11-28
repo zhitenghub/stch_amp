@@ -101,13 +101,6 @@
     "seed": 1689,
     "high_performance_feedback_count": 0
   },
-  "final_harvest": {
-    "sampling_mode": "mixed",
-    "enabled": false,
-    "target_candidates": 10000,
-    "max_proposals": 30000,
-    "only_on_converged": true
-  },
   "candidate_selection": {
     "max_robust_broad_log10_mic": 1,
     "max_broad_log10_mic_uncertainty": 0.35,

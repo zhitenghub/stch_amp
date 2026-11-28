@@ -19,7 +19,14 @@ import pandas as pd
 import tensorflow as tf
 from tensorflow import keras
 
-from .config_io import file_digest, load_config, read_json, resolve_path, write_json
+from .config_io import (
+    file_digest,
+    load_config,
+    read_json,
+    resolve_mic_hc50_python,
+    resolve_path,
+    write_json,
+)
 from .predictors.property_model import (
     DEFAULT_SPECIES,
     build_hc50_model,
@@ -1376,7 +1383,7 @@ def _train_prott5_lora(config, base_dir: Path, baseline: Path, output: Path):
     metrics = {}
     for role, frame in splits.items():
         frame.attrs["prott5_embeddings"] = store
-        mean, std = _predict_standardized_ensemble(models, frame, max_length=40, batch_size=128, species_to_index=mapping)
+        mean, _ = _predict_standardized_ensemble(models, frame, max_length=40, batch_size=128, species_to_index=mapping)
         prediction = mean * frame.RankingScale.to_numpy() + frame.RankingMean.to_numpy()
         metrics[role] = {"overall": regression_metrics(frame.Log10MIC_uM.to_numpy(), prediction),
             "by_species": {name: regression_metrics(frame.loc[frame.Species.eq(name), "Log10MIC_uM"].to_numpy(),
@@ -1399,7 +1406,6 @@ def _train_prott5_lora(config, base_dir: Path, baseline: Path, output: Path):
 
 def _train_prott5_mic(config, base_dir: Path, source_experiment: Path, output: Path, *, finalize=False):
     """Frozen ProtT5 baseline; measured MIC labels, original splits and head ensemble."""
-    from .config_io import file_digest, read_json, write_json
     from .predictors.prott5 import prepare_embedding_store, build_mic_head
 
     configure_visible_gpus(tf)
@@ -1418,7 +1424,7 @@ def _train_prott5_mic(config, base_dir: Path, source_experiment: Path, output: P
               for role, frame in splits.items()}
     old = read_json(source_experiment / "training/properties/training_summary.json")
     metadata = read_json(source_experiment / "training/properties/mic_metadata.json")
-    python = Path(os.environ.get("CONDA_EXE", "<redacted-local-path>")).resolve().parent.parent / "envs/mic_hc50/bin/python"
+    python = resolve_mic_hc50_python()
     settings = {"model_path": str(resolve_path(base_dir, "external/esampmic/prot_t5_xl_half_uniref50_enc")),
                 "python_executable": str(python), "dtype": "float16", "microbatch": 64}
     signature = {"config": config, "source": str(source_experiment),
@@ -1484,8 +1490,8 @@ def _train_prott5_mic(config, base_dir: Path, source_experiment: Path, output: P
         models.append(model); members.append(member); model_paths.append(str(model_path))
     metrics = {}
     for role, frame in splits.items():
-        mean, std = _predict_standardized_ensemble(models, frame, max_length=40,
-                                                    batch_size=128, species_to_index=mapping)
+        mean, _ = _predict_standardized_ensemble(models, frame, max_length=40,
+                                                  batch_size=128, species_to_index=mapping)
         prediction = mean * frame.RankingScale.to_numpy() + frame.RankingMean.to_numpy()
         metrics[role] = {"overall": regression_metrics(frame.Log10MIC_uM.to_numpy(), prediction),
             "by_species": {name: regression_metrics(frame.loc[frame.Species.eq(name), "Log10MIC_uM"].to_numpy(),
@@ -1706,9 +1712,6 @@ def main() -> None:
                 )
             )
         )
-    hc50_evaluation_splits = {
-        name: frame for name, frame in hc50_splits.items()
-    }
     hc50_metrics = {
         name: _hc50_metrics(
             hc50_models,
@@ -1719,7 +1722,7 @@ def main() -> None:
             batch_size=int(training_config["batch_size"]),
             include_stratified=name == "test",
         )
-        for name, frame in hc50_evaluation_splits.items()
+        for name, frame in hc50_splits.items()
     }
     hc50_manifest = _concat_without_attrs(tuple(hc50_splits.values()))
     hc50_manifest.to_csv(output_dir / "hc50_split_manifest.csv", index=False)

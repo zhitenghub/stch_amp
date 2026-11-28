@@ -250,21 +250,3 @@ def read_candidate_frame(path: Path, *, cache_path: Path | None = None, evaluato
             record["feedback_cycle"] = cycle
         rows.append(record)
     return pd.DataFrame(rows)
-
-
-def load_run_summary(experiment: Path) -> dict:
-    """Resolve compact per-cycle references while accepting legacy inline summaries."""
-    path = experiment / "generation/run_summary.json"
-    summary = json.loads(path.read_text(encoding="utf-8"))
-    cycles = []
-    for item in summary["cycles"]:
-        if "summary_path" not in item:
-            cycles.append(item)
-            continue
-        cycle_path = experiment / "intermediate/cycles" / f"cycle_{int(item['cycle']):03d}" / "summary.json"
-        cycle = json.loads(cycle_path.read_text(encoding="utf-8"))
-        if cycle.get("status") != "complete" or cycle["cycle"] != item["cycle"]:
-            raise ValueError(f"Incomplete or inconsistent cycle summary: {cycle_path}")
-        cycles.append(cycle)
-    summary["cycles"] = cycles
-    return summary
